@@ -168,7 +168,8 @@ export default function Galaxy(props: GalaxyProps) {
       const diameter = GALAXY_DIAMETER_LY / LIGHT_YEARS_PER_UNIT;
       const projectedHeight =
         diameter * (0.82 * Math.cos(orbitPitch) + 0.025 * Math.sin(orbitPitch));
-      fit = Math.min((w * 0.91) / diameter, (h * 0.86) / projectedHeight);
+      const widthFraction = w < 600 && h > w * 1.2 ? 1.04 : 0.91;
+      fit = Math.min((w * widthFraction) / diameter, (h * 0.86) / projectedHeight);
     }
     let baseCenter = zero(),
       center = zero(),

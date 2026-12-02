@@ -44,7 +44,7 @@ interface Props {
   onClear: () => void;
   onNavigate: (level: AtlasLevel, starId: string, worldIndex?: number) => void;
   onInspect: (target: AtlasTarget) => void;
-  onDispatch: (starId: string) => void;
+  onDispatch?: (starId: string) => void;
   onOverview: () => void;
 }
 export function eta(years: number) {
@@ -680,7 +680,7 @@ export default function AtlasInspector({
               <ArrowRight size={15} />
             </button>
           )}
-          {!star.destroyed && star.owner >= 0 && (
+          {onDispatch && !star.destroyed && star.owner >= 0 && (
             <button
               className="atlas-subaction"
               onClick={() => onDispatch(star.id)}
