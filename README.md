@@ -1,6 +1,6 @@
 # EPOCH — A galaxy in motion
 
-A playable 2D galaxy god simulation built with React, TypeScript, Vite and Canvas2D.
+A live galaxy observatory built with React, TypeScript, Vite and Canvas2D. Watch four autonomous civilizations settle worlds, move cargo and contest systems. The galactic atlas, fleet camera and chronicle all read from the same simulation.
 
 ## Desktop launchers
 
@@ -25,18 +25,18 @@ npm run dev
 
 The development server binds to `0.0.0.0:3000`. `npm run build` creates the production bundle in `dist/`.
 
-Choose **How to play** (the question-mark button) for the field guide.
+Open **Field guide** in the playback bar for the map controls. Each session starts in observer mode at 10× speed.
 
 - Scroll or pinch from the full galactic disk through sectors and stellar neighborhoods into star systems and worlds. The 1–5 keys jump between scales. In the wide view, **Viewing angle** tilts the disk from near face-on to near edge-on. Click the locator inset while zoomed in to travel to another sector. Double-click a stellar association to resolve its members, or select a catalogued star to explore its planets.
-- Select a ship on the map or in **Flight monitor** to inspect its cargo, route, ETA and destination. Choose **Track vessel** to keep the camera on it during flight. Panning or zooming releases the camera. **Industry** shows the facilities on the selected world.
+- Select a civilization on the **Observation deck** to see its population, vessels and inhabited systems. Choose a system to enter its planetary view. At galaxy scale the political and shipping charts spread nearby colonies apart to make ownership and fleet paths legible. Closer views use their physical coordinates.
+- Select a ship on the map or choose **Track** in **Fleets** to inspect its cargo, route, ETA and destination. Panning or zooming releases the camera. **Industry** shows the facilities on the selected world.
 - Drag the map to pan; scroll or use +/− to zoom. Home resets the camera. Search finds named stars.
 - Time advances at 0.25 simulated years per real second at 1×, up to 250 years per second at 1,000×. Space pauses.
 - Pause also freezes weather, engines and stellar activity. The atlas respects the device’s reduced-motion setting for camera travel and ambient animation. Ship positions and planetary orbits still track the simulation clock.
-- **Logistics** shows every ship and its crossing. Dispatch freighters to friendly systems, generation ships to unclaimed stars, or warships toward rival civilizations.
-- **Research** offers 18 technologies across four tiers. Costs must be present at Sol’s laboratory; prerequisites, material delivery and research time all matter. Improved propulsion affects newly launched vessels.
-- **God tools** can seed life, enrich a system or trigger a supernova. Four civilizations also colonize, ship cargo and fight without player intervention.
+- **Chronicle** records fleet movements, settlements, conflicts and discoveries. Filter by event type or select an event with a location to move the camera to that system.
+- Enable **sandbox controls** in Settings to dispatch vessels, fund research at Sol’s laboratory, seed life, enrich a system or trigger a supernova. Switch back to observer mode at any time. Both modes share the current universe and its save.
 - **Settings** generates a repeatable new galaxy from a numeric seed. This replaces the current save. The universe saves automatically every 15 seconds in browser storage; Save preserves it immediately.
-- On a phone, tap the system strip below the map to open the inspector. Tap its X to return to the full atlas. Pinch to zoom or use the five scale buttons.
+- On a phone, tap **Deck** to open the observation deck or the current object's inspector. Tap its X to return to the map. Pinch to zoom or use the five scale buttons.
 
 ## Simulation rules
 
@@ -63,7 +63,8 @@ The engine suite covers seeded generation, deterministic time stepping, cargo tr
 - `src/Galaxy.tsx`: Continuous camera, pointer and touch navigation.
 - `src/atlas/`: galaxy, orrery and world renderers, procedural planet surfaces, inspector and flight monitor.
 - `src/worlds.ts`: orbital elements, planet generation and facility assignments.
-- `src/App.tsx`: playable UI, inspectors, fleet dispatch, technology tree and chronicle.
+- `src/observatory/`: observer navigation, map controls, observation deck, civilization profiles, fleet tracking and chronicle.
+- `src/App.tsx`: simulation clock, camera navigation, inspectors and optional sandbox controls.
 - `src/persistence.ts`: local browser save/load and numeric formatting.
 - `public/assets`: planetary maps and stellar artwork.
 - `public/fonts`: self-hosted DM Sans and IBM Plex Mono.

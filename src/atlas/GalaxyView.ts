@@ -6,6 +6,7 @@ import { paintGalacticVessel } from "./GalacticVessel";
 import { drawInterstellarMedium, drawDustVeil } from "./InterstellarMedium";
 import { drawStellarDisk } from "./StellarDisk";
 import { drawSurveySystems } from "./SurveyCatalog";
+import { drawGalacticExposure } from "./GalacticExposure";
 
 const TAU = Math.PI * 2;
 const ABYSS = "#03070c";
@@ -68,10 +69,33 @@ interface DistantSource {
 }
 let skySeed = NaN;
 let distant: DistantSource[] = [];
+let skyExposure: HTMLImageElement | undefined;
 
 // These background sources are outside the charted disk. Their apparent motion
 // follows observer position, remaining stable even over a tiny local volume.
 function deepSky(ctx: CanvasRenderingContext2D, f: AtlasFrame) {
+  if (!skyExposure) {
+    skyExposure = new Image();
+    skyExposure.src = "/assets/observatory-sky.webp";
+  }
+  if (skyExposure.complete && skyExposure.naturalWidth) {
+    const fit = Math.max(
+      f.w / skyExposure.naturalWidth,
+      f.h / skyExposure.naturalHeight,
+    );
+    const width = skyExposure.naturalWidth * fit;
+    const height = skyExposure.naturalHeight * fit;
+    ctx.save();
+    ctx.globalAlpha *= 0.85;
+    ctx.drawImage(
+      skyExposure,
+      (f.w - width) / 2,
+      (f.h - height) / 2,
+      width,
+      height,
+    );
+    ctx.restore();
+  }
   if (skySeed !== f.sim.seed) {
     skySeed = f.sim.seed;
     let n = skySeed ^ 0xd176291f;
@@ -115,6 +139,51 @@ interface ChartGroup {
   capital: boolean;
   selected: boolean;
   priority: number;
+}
+
+// Nearby colonies can be less than a pixel apart on the galactic chart. Open
+// them along their true bearings in the two schematic layers. Boundaries,
+// ships, labels and hit targets must all use the same set of chart positions.
+function chartPositions(frame: AtlasFrame) {
+  const screen = new Map(
+    frame.sim.stars.map((star) => [star.id, frame.project(star.x, star.y)]),
+  );
+  if (frame.galaxyBand !== "galaxy" || frame.layer === "resources")
+    return screen;
+  const spread =
+    clamp((frame.spanLY - 14000) / 40000) * clamp(frame.scale * 2.5, 0, 1.15);
+  const byId = new Map(frame.sim.stars.map((star) => [star.id, star]));
+  const homes = new Map<string, Star>();
+  for (const faction of frame.sim.factions) {
+    const home = byId.get(faction.home);
+    if (home) homes.set(home.region, home);
+  }
+  const endpoints = new Set(
+    frame.sim.ships.flatMap((ship) => [ship.origin, ship.destination]),
+  );
+  for (const star of frame.sim.stars) {
+    const home = homes.get(star.region);
+    if (
+      !home ||
+      home.id === star.id ||
+      (star.owner < 0 && !endpoints.has(star.id))
+    )
+      continue;
+    const ly = distanceLY(star, home);
+    if (ly === 0 || ly > 150) continue;
+    const point = screen.get(star.id)!;
+    const center = screen.get(home.id)!;
+    const dx = point.x - center.x,
+      dy = point.y - center.y;
+    const separation = Math.hypot(dx, dy);
+    const radius = Math.log1p(ly) * 19 * spread;
+    if (separation > 0 && separation < radius)
+      screen.set(star.id, {
+        x: center.x + (dx / separation) * radius,
+        y: center.y + (dy / separation) * radius,
+      });
+  }
+  return screen;
 }
 
 function chartGroups(
@@ -309,7 +378,7 @@ function territories(
   f: AtlasFrame,
   screen: Map<string, Point>,
 ) {
-  if (f.layer !== "political" || f.galaxyBand === "galaxy") return;
+  if (f.layer !== "political") return;
   for (const faction of f.sim.factions) {
     const members = f.sim.stars.filter(
       (s) => s.owner === faction.id && !s.destroyed,
@@ -346,10 +415,11 @@ function territories(
         i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y),
       );
       ctx.closePath();
-      ctx.fillStyle = rgba(faction.color, 0.023);
+      const wide = f.galaxyBand === "galaxy";
+      ctx.fillStyle = rgba(faction.color, wide ? 0.15 : 0.055);
       ctx.fill();
-      ctx.strokeStyle = rgba(faction.color, 0.22);
-      ctx.lineWidth = 0.75;
+      ctx.strokeStyle = rgba(faction.color, wide ? 0.69 : 0.4);
+      ctx.lineWidth = wide ? 1.15 : 0.85;
       ctx.stroke();
     }
   }
@@ -481,7 +551,7 @@ function flights(
       const p = point(s),
         q = point(e);
       ctx.strokeStyle = rgba(color, opacity);
-      ctx.lineWidth = active ? 1.2 : 0.85;
+      ctx.lineWidth = active ? 1.5 : 1;
       ctx.setLineDash(dashed ? [2, 5] : []);
       ctx.beginPath();
       ctx.moveTo(p.x, p.y);
@@ -491,13 +561,13 @@ function flights(
     stroke(
       view.lo,
       Math.min(view.hi, progress),
-      active ? 0.9 : connected ? 0.58 : f.layer === "logistics" ? 0.43 : 0.17,
+      active ? 0.95 : connected ? 0.78 : f.layer === "logistics" ? 0.72 : 0.43,
       false,
     );
     stroke(
       Math.max(view.lo, progress),
       view.hi,
-      active ? 0.64 : connected ? 0.37 : f.layer === "logistics" ? 0.31 : 0.13,
+      active ? 0.8 : connected ? 0.62 : f.layer === "logistics" ? 0.55 : 0.37,
       true,
     );
     ctx.setLineDash([]);
@@ -565,11 +635,12 @@ function caption(
   boxes: Rect[],
 ) {
   const core = f.project(0, 0);
+  const wide = f.galaxyBand === "galaxy" && f.w >= 600;
   const titleFont = c.major
-    ? `500 ${c.selected ? 14 : 12}px ${SANS}`
+    ? `600 ${wide ? 15 : c.selected ? 13 : 11}px ${SANS}`
     : `450 ${c.selected ? 13 : 10}px ${SANS}`;
-  const detailFont = `400 8px ${MONO}`;
-  const tracking = c.major ? 0.95 : 0.1;
+  const detailFont = `400 ${wide ? 10 : 8}px ${MONO}`;
+  const tracking = c.major ? (wide ? 1.7 : 0.8) : 0.1;
   ctx.font = titleFont;
   const titleW = measureTracked(ctx, c.title, tracking);
   ctx.font = detailFont;
@@ -627,13 +698,13 @@ function caption(
     ctx.textAlign = "left";
     ctx.font = titleFont;
     ctx.shadowColor = "#04080d";
-    ctx.shadowBlur = 3.5;
-    ctx.fillStyle = c.selected ? "#fff4dc" : c.major ? "#e0e5e3" : "#afbabe";
+    ctx.shadowBlur = 4;
+    ctx.fillStyle = c.selected ? "#fff4dc" : c.major ? "#faf4e9" : "#bcc6c8";
     trackedText(ctx, c.title, x, y, tracking);
     if (c.detail) {
       ctx.font = detailFont;
-      ctx.fillStyle = c.selected ? "#d3c2a1" : "#9caeae";
-      ctx.fillText(c.detail, x, y + 16);
+      ctx.fillStyle = c.selected ? "#f3d9a9" : "#c9d4d8";
+      ctx.fillText(c.detail, x, y + (wide ? 19 : 16));
     }
     ctx.restore();
     boxes.push(rect);
@@ -666,9 +737,6 @@ function drawCaptions(
     { x: f.w - (narrow ? 112 : 190), y: 0, w: narrow ? 112 : 190, h: 70 },
     { x: 0, y: f.h - (narrow ? 103 : 65), w: f.w, h: narrow ? 103 : 65 },
   ];
-  if (broad && !narrow) {
-    boxes.push({ x: f.w - 280, y: f.h - 314, w: 270, h: 196 });
-  }
   const active = contacts.find((ship) => ship.active);
   if (active) {
     caption(
@@ -706,22 +774,23 @@ function drawCaptions(
         f.galaxyBand === "neighborhood";
     if (!permit || count >= (narrow ? 5 : 12)) continue;
     const cluster = g.members.length > 1;
-    const regionCaption = broad && cluster && g.capital;
+    const regionCaption = broad && g.capital;
+    const government =
+      f.layer === "political" && g.star.owner >= 0
+        ? f.sim.factions[g.star.owner]
+        : undefined;
     const title = regionCaption
-      ? g.star.regionName.toUpperCase()
+      ? (government?.name ?? g.star.regionName).toUpperCase()
       : g.selected
         ? g.star.name.toUpperCase()
         : g.star.name;
-    const detail =
-      regionCaption && !g.selected
-        ? `${g.star.name}  /  ${formatDistance(distanceLY(reference, g.star))} from ${reference.name}`
-        : regionCaption
-          ? `${g.star.name}  /  ${g.members.length} systems`
-          : cluster
-            ? `${g.members.length} systems`
-            : g.selected
-              ? `${g.star.type}  /  ${g.star.planets} worlds`
-              : undefined;
+    const detail = regionCaption
+      ? `${g.star.name}  ·  ${g.star.regionName}`
+      : cluster
+        ? `${g.members.length} systems`
+        : g.selected
+          ? `${g.star.type}  /  ${g.star.planets} worlds`
+          : undefined;
     const target = f.targets.find(
       (t) => t.id === g.star.id && t.kind === "star",
     );
@@ -789,16 +858,18 @@ export function drawGalaxy(ctx: CanvasRenderingContext2D, frame: AtlasFrame) {
   ctx.fillStyle = ABYSS;
   ctx.fillRect(0, 0, frame.w, frame.h);
   deepSky(ctx, frame);
+  const exposure = drawGalacticExposure(ctx, frame);
+  ctx.save();
+  ctx.globalAlpha *= 1 - 0.9 * exposure;
   drawInterstellarMedium(ctx, frame);
   drawStellarDisk(ctx, frame);
   drawDustVeil(ctx, frame);
+  ctx.restore();
   const reference =
     frame.sim.stars.find((s) => s.id === frame.selectedId) ?? frame.star;
   const rangeLabels = rangeGraticule(ctx, frame, reference);
   drawSurveySystems(ctx, frame);
-  const screen = new Map(
-    frame.sim.stars.map((s) => [s.id, frame.project(s.x, s.y)]),
-  );
+  const screen = chartPositions(frame);
   const fleet = frame.sim.ships.find((s) => s.id === frame.selectedVesselId);
   const groups = chartGroups(frame, screen, fleet);
   territories(ctx, frame, screen);
