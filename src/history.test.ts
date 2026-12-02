@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { lookupSurveySystem } from "./atlas/SurveyCatalog";
+import { relationFor } from "./diplomacy";
+import {
+  createSimulation,
+  dispatchShip,
+  intervene,
+  loadSimulation,
+  materialTotals,
+  RESOURCES,
+  saveSimulation,
+  SIMULATION_VERSION,
+  surveySystem,
+  tick,
+  type Ship,
+  type Simulation,
+} from "./sim";
+
+const observer = { autoPropulsion: true };
+
+function landNextStep(ship: Ship) {
+  ship.progress = 1 - 0.05 / ship.totalYears;
+}
+
+function assertMaterials(sim: Simulation) {
+  const totals = materialTotals(sim);
+  for (const r of RESOURCES) {
+    const { initial, produced, consumed } = sim.ledger;
+    assert.ok(Math.abs(totals[r] - (initial[r] + produced[r] - consumed[r])) < 1e-5, r);
+  }
+}
+
+test("every human settler at the start departs from Sol", () => {
+  for (const seed of [0, 7, 19, 142, 4135194632]) {
+    const sim = createSimulation(seed);
+    assert.deepEqual(sim.stars.filter(({ owner }) => owner >= 0).map(({ id }) => id), ["sol"]);
+    assert.equal(sim.factions.length, 1);
+    assert.equal(sim.stars[0].humanShare, 1);
+    assert.deepEqual(sim.ships.map(({ origin, humanShare }) => ({ origin, humanShare })), [{ origin: "sol", humanShare: 1 }]);
+    const pioneer = sim.ships[0];
+    const colony = sim.stars.find(({ id }) => id === pioneer.destination)!;
+    assert.equal(colony.population, 0);
+    tick(sim, 22, observer);
+    assert.equal(colony.owner, 0);
+    assert.equal(colony.humanShare, 1);
+    assert.equal(colony.settlement?.originId, "sol");
+    assert.match(colony.settlement!.event.message, /arrived from Sol aboard TSS Peregrine/);
+    assertMaterials(sim);
+  }
+});
+
+test("independent colonies create repeatable and distinct histories", () => {
+  const histories = [7, 19].map((seed) => {
+    const sim = createSimulation(seed);
+    tick(sim, 170, observer);
+    const first = sim.factions[1];
+    assert.ok(first);
+    const capital = sim.stars.find(({ id }) => id === first.home)!;
+    assert.equal(first.founding?.parentId, 0);
+    assert.equal(first.lineage, "human");
+    assert.equal(capital.settlement?.factionId, 0);
+    assert.equal(capital.owner, first.id);
+    assert.equal(capital.humanShare, 1);
+    assert.equal(sim.relations.length, sim.factions.length * (sim.factions.length - 1) / 2);
+    assertMaterials(sim);
+    const founding = first.founding!.event;
+    tick(sim, 270, observer);
+    assert.ok(!sim.events.some(({ id }) => id === founding.id));
+    const restored = loadSimulation(saveSimulation(sim))!;
+    assert.deepEqual(restored.factions[1].founding?.event, founding);
+    assert.deepEqual(restored, sim);
+    return founding.message;
+  });
+  assert.notEqual(histories[0], histories[1]);
+});
+
+test("sandbox founds alien empires and grants independence with distinct lineages", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = 1e10;
+  const sol = sim.stars[0];
+  const colony = sim.stars[4];
+  const frontier = surveySystem(sim, lookupSurveySystem(sim.seed, "survey-2008")!);
+  assert.equal(intervene(sim, sol.id, "seed").ok, false);
+  assert.ok(intervene(sim, frontier.id, "seed").ok);
+  assert.equal(intervene(sim, frontier.id, "seed").ok, false);
+  assert.equal(sim.factions[1].lineage, "alien");
+  assert.equal(frontier.humanShare, 0);
+  assert.ok(frontier.population > 0);
+  assert.ok(relationFor(sim, 0, 1));
+
+  tick(sim, 22, observer);
+  assert.ok(dispatchShip(sim, sol.id, colony.id, "freighter").ok);
+  const freighter = sim.ships.at(-1)!;
+  const manifest = { ...freighter.cargo };
+  const before = materialTotals(sim);
+  assert.equal(intervene(sim, sol.id, "independence").ok, false);
+  assert.ok(intervene(sim, colony.id, "independence").ok);
+  assert.equal(intervene(sim, colony.id, "independence").ok, false);
+  assert.equal(sim.factions[2].lineage, "human");
+  assert.equal(sim.factions[2].founding?.parentId, 0);
+  assert.deepEqual(materialTotals(sim), before);
+  assert.ok(relationFor(sim, 1, 2));
+  landNextStep(freighter);
+  tick(sim, 0.1);
+  assert.equal(freighter.destination, sol.id);
+  assert.deepEqual(freighter.cargo, manifest);
+
+  assert.ok(dispatchShip(sim, sol.id, frontier.id, "warship").ok);
+  frontier.defense = 0;
+  landNextStep(sim.ships.at(-1)!);
+  tick(sim, 0.1);
+  assert.equal(frontier.owner, 0);
+  assert.ok(frontier.humanShare > 0 && frontier.humanShare < 0.00001);
+  assertMaterials(sim);
+});
+
+test("version 4 saves keep existing accords and crossings when the new history loads", () => {
+  const sim = createSimulation();
+  tick(sim, 22, observer);
+  assert.ok(intervene(sim, sim.stars[4].id, "independence").ok);
+  const relation = relationFor(sim, 0, 1)!;
+  relation.status = "accord";
+  relation.sinceYear = 2217;
+  relation.exchanges = 5;
+  assert.ok(dispatchShip(sim, "sol", "arcturus", "colony").ok);
+  const legacy = JSON.parse(saveSimulation(sim));
+  legacy.version = 4;
+  for (const faction of legacy.factions) {
+    delete faction.lineage;
+    delete faction.founding;
+    delete faction.drive;
+  }
+  for (const star of legacy.stars) {
+    delete star.humanShare;
+    delete star.settlement;
+  }
+  for (const ship of legacy.ships) delete ship.humanShare;
+  const restored = loadSimulation(JSON.stringify(legacy))!;
+  assert.equal(restored.version, SIMULATION_VERSION);
+  assert.deepEqual(restored.relations, sim.relations);
+  assert.deepEqual(restored.ships, sim.ships);
+  assert.equal(restored.stars[4].owner, 1);
+  assert.equal(restored.stars[4].humanShare, 1);
+  assertMaterials(restored);
+});

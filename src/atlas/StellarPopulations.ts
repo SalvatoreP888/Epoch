@@ -1,4 +1,9 @@
-import { diskArmPoint, diskPoint, morphology } from "../galacticSpace";
+import {
+  diskArmPoint,
+  diskElevation,
+  diskPoint,
+  morphology,
+} from "../galacticSpace";
 
 const TAU = Math.PI * 2;
 
@@ -23,8 +28,6 @@ export const pigments: RGB[] = [
 ];
 const oldLight = [0, 0, 1, 1, 1, 2, 2, 3, 6];
 const youngLight = [1, 2, 2, 3, 3, 4, 4, 5, 5, 7];
-export const stellarCellSize = 85;
-export const stellarCellKey = (x: number, y: number) => x + 128 * y;
 
 const smooth = (a: number, b: number, v: number) => {
   const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
@@ -33,7 +36,6 @@ const smooth = (a: number, b: number, v: number) => {
 
 export interface StellarField {
   seed: number;
-  groups: Map<number, [number, number]>;
   /** Packed x, chart y, elevation, energy and pigment data. */
   stars: Float32Array;
 }
@@ -41,7 +43,7 @@ export interface StellarField {
 export function buildStellarField(seed: number, quality = 1): StellarField {
   const rng = randomSource(seed ^ 0x7cb78119);
   const shape = morphology(seed);
-  const cells = new Map<number, number[]>();
+  const stars: number[] = [];
   const bell = () => (rng() + rng() + rng() - 1.5) * 2;
   const choose = (choices: number[]) =>
     choices[Math.floor(rng() * choices.length)];
@@ -53,15 +55,9 @@ export function buildStellarField(seed: number, quality = 1): StellarField {
     thickness = 0.45,
   ) {
     const depth = bell() * thickness;
-    const elevation = 34 * Math.tanh(depth * 0.82);
     const px = x + depth * 2.6;
-    const key = stellarCellKey(Math.floor(px / stellarCellSize), Math.floor(y / stellarCellSize));
-    let cell = cells.get(key);
-    if (!cell) {
-      cell = [];
-      cells.set(key, cell);
-    }
-    cell.push(px, y, elevation, light, tint);
+    const elevation = diskElevation(px, y) + 32 * depth;
+    stars.push(px, y, elevation, light, tint);
   }
   // Old stellar populations occupy a broad ellipsoid, a mild bar and a tight nucleus.
   for (let i = 0; i < 37000 * quality; i++) {
@@ -78,12 +74,12 @@ export function buildStellarField(seed: number, quality = 1): StellarField {
       p.y,
       old,
       0.22 + 0.79 * rng() ** 2,
-      Math.min(1.5, radius / 140 + 0.12),
+      0.5 + 1.9 * Math.exp(-radius / 124),
     );
   }
   for (let i = 0; i < 9600 * quality; i++) {
     const p = diskPoint(shape, bell() * 113, bell() * 35);
-    add(p.x, p.y, choose(oldLight), 0.32 + rng() * 0.69, 0.44);
+    add(p.x, p.y, choose(oldLight), 0.32 + rng() * 0.69, 1.4);
   }
   // The thin old disk forms a sparse field between the high-density ridges.
   for (let i = 0; i < 73000 * quality; i++) {
@@ -188,14 +184,5 @@ export function buildStellarField(seed: number, quality = 1): StellarField {
       }
     }
   }
-  const size = Array.from(cells.values()).reduce((length, cell) => length + cell.length, 0);
-  const stars = new Float32Array(size);
-  const groups = new Map<number, [number, number]>();
-  let offset = 0;
-  for (const [key, cell] of cells) {
-    stars.set(cell, offset);
-    groups.set(key, [offset, offset + cell.length]);
-    offset += cell.length;
-  }
-  return { seed, stars, groups };
+  return { seed, stars: new Float32Array(stars) };
 }

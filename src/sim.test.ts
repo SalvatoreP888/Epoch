@@ -14,6 +14,7 @@ import {
   queueResearch,
   getStats,
   RESOURCES,
+  SIMULATION_VERSION,
   emptyCargo,
   type Simulation,
 } from "./sim";
@@ -47,7 +48,7 @@ function assertMaterials(sim: Simulation) {
   assert.equal(a.stars.length, 160);
   assert.deepEqual(a, b);
   assert.equal(a.stars[0].id, "sol");
-  assert.equal(a.stars[0].population, 8400 - 0.0004);
+  assert.equal(a.stars[0].population + a.ships[0].population, 8400);
   tick(a, 75);
   for (let i = 0; i < 300; i++) tick(b, 0.25);
   assert.deepEqual(
@@ -59,6 +60,8 @@ function assertMaterials(sim: Simulation) {
 }
 {
   const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  tick(sim, 22);
   const before = materialTotals(sim);
   const home = sim.stars[0],
     dest = sim.stars.find((s) => s.owner === 0 && s.id !== "sol")!;
@@ -92,12 +95,13 @@ function assertMaterials(sim: Simulation) {
   // A colony already claimed by the same faction accepts the arriving settlers.
   const target = sim.stars.find((s) => s.owner < 0)!;
   assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
-  const returning = sim.ships.at(-1)!;
-  intervene(sim, target.id, "seed");
-  returning.totalYears = 0.1;
+  const first = sim.ships.at(-1)!;
+  assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
+  const following = sim.ships.at(-1)!;
+  first.totalYears = following.totalYears = 0.1;
   tick(sim, 0.1);
-  assert.ok(!sim.ships.includes(returning));
-  assert.ok(target.population > 12.19);
+  assert.ok(!sim.ships.includes(following));
+  assert.equal(target.population, 0.4);
   assertMaterials(sim);
   // Too-small settlements cannot duplicate inhabitants to crew a new vessel.
   neutral.population = 0.2;
@@ -107,7 +111,8 @@ function assertMaterials(sim: Simulation) {
 {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
-  const target = sim.stars.find((s) => s.owner === 1)!;
+  const target = sim.stars[1];
+  assert.ok(intervene(sim, target.id, "seed").ok);
   assert.ok(dispatchShip(sim, "sol", target.id, "warship").ok);
   const ship = sim.ships.at(-1)!;
   target.owner = 0;
@@ -142,7 +147,7 @@ function assertMaterials(sim: Simulation) {
 {
   const sim = createSimulation();
   for (const yrs of [100, 200, 300, 400]) {
-    tick(sim, yrs);
+    tick(sim, yrs, { autoPropulsion: true });
     assertMaterials(sim);
   }
   const neutral = sim.stars.find((s) => s.owner < 0 && !s.destroyed)!;
@@ -152,11 +157,11 @@ function assertMaterials(sim: Simulation) {
   assertMaterials(sim);
   intervene(sim, neutral.id, "supernova");
   assertMaterials(sim);
-  tick(sim, 150);
+  tick(sim, 150, { autoPropulsion: true });
   assertMaterials(sim);
   assert.ok(
-    getStats(sim).conflicts > 0,
-    "Long-running autonomous factions should fight",
+    sim.factions.some((faction) => faction.founding?.parentId === 0),
+    "Long-running colonies should found new civilizations",
   );
   assert.ok(
     getStats(sim).inhabited > 24,
@@ -190,7 +195,7 @@ function assertMaterials(sim: Simulation) {
     tick(sim, 255, auto);
     assert.deepEqual(sim.research.completed, expected);
     assert.equal(shipSpeed(sim), 1500);
-    assert.equal(shipSpeed(sim, 1), 0.23);
+    assert.ok(sim.factions[1].drive && shipSpeed(sim, 1) < shipSpeed(sim));
     assert.equal(travelYears(sim, sim.stars[0], sim.stars[4]), 2);
     assertMaterials(sim);
     if (seed === 7) {
@@ -241,7 +246,7 @@ function assertMaterials(sim: Simulation) {
   assert.equal(ship.arrivalYear, departure.arrival);
   assert.equal(ship.totalYears, departure.duration);
   const cargo = { ...ship.cargo };
-  target.owner = 1;
+  assert.ok(intervene(sim, target.id, "seed").ok);
   ship.progress = 1 - 0.05 / ship.totalYears;
   const endings: { destination: string; outcome: string }[] = [];
   const options = {
@@ -275,7 +280,7 @@ function assertMaterials(sim: Simulation) {
     delete star.regionName;
   }
   const migrated = loadSimulation(JSON.stringify(old))!;
-  assert.equal(migrated.version, 3);
+  assert.equal(migrated.version, SIMULATION_VERSION);
   assert.equal(migrated.stars.length, 160);
   assert.deepEqual(migrated.ships, old.ships);
   assert.deepEqual(migrated.ledger, old.ledger);
@@ -313,7 +318,7 @@ function assertMaterials(sim: Simulation) {
   assert.equal(sim.rng, rng);
   assert.deepEqual(materialTotals(sim), before);
   assert.ok(intervene(sim, star.id, "seed").ok);
-  assert.equal(surveySystem(sim, descriptor).owner, 0);
+  assert.equal(surveySystem(sim, descriptor).owner, 1);
   assert.deepEqual(loadSimulation(saveSimulation(sim)), sim);
 }
 

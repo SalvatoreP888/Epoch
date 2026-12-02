@@ -1,6 +1,6 @@
 # EPOCH — A galaxy in motion
 
-A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch four autonomous civilizations settle worlds, move cargo and contest systems. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2.
+A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch humanity depart Sol, follow colonies as they form new civilizations, and see their fleets trade and contest systems. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2.
 
 ## Desktop launchers
 
@@ -27,24 +27,29 @@ The development server binds to `0.0.0.0:3000`. `npm run build` creates the prod
 
 Open **Field guide** in the playback bar for the map controls. Each session starts in observer mode at 10× speed.
 
-- Scroll or pinch from the full galactic disk through sectors and stellar neighborhoods into star systems and worlds. The 1–5 keys jump between scales. In the wide view, **Viewing angle** tilts the disk from near face-on to near edge-on. Click the locator inset while zoomed in to travel to another sector. Double-click a stellar association to resolve its members, or select a catalogued star to explore its planets.
-- Select a civilization on the **Observation deck** to see its population, vessels and inhabited systems. Choose a system to enter its planetary view. At galaxy scale the political and shipping charts spread nearby colonies apart to make ownership and fleet paths legible. Closer views use their physical coordinates.
-- Choose **Track** in **Fleets** to follow a crossing on the chart. Zoom in on the tracked vessel or use **Inspect ship** to see its exterior alongside the live flight plan and cargo manifest. Drag to orbit and scroll or pinch to zoom. **Back to chart** or Escape returns to the atlas. **Industry** shows the facilities on the selected world.
-- Drag the galactic map to pan and drag in a system or world view to orbit. Right-drag or Alt-drag rotates the galactic map. Scroll or use +/− to zoom. Home resets the camera. Search finds named stars.
+- Scroll or pinch from the full 3D disk through sectors and stellar neighborhoods into star systems and worlds. Use **Tilt galaxy** to view the disk edge-on. The 1–5 keys jump between scales. Double-click a catalogued star to enter its system and click the locator when zoomed in to travel to another sector.
+- Select a civilization on the **Observation deck** to see its population, vessels and inhabited systems. Choose **Hyperlanes** in Map layers to reveal the network and active crossings.
+- Scroll in over a ship marker or choose **Inspect ship** in Fleets to orbit its hull in deep space. **Track route** follows a crossing on the chart. Drag to orbit and scroll or pinch to zoom. **Back to chart** or Escape returns to the atlas. **Industry** shows the facilities on the selected world.
+- Drag the galactic map to pan. Right-drag or Alt-drag rotates the disk, and twisting two fingers rotates it on touchscreens. Scroll or use +/− to zoom and press Home to reset the camera. Search finds named stars and survey designations.
 - Time advances at 0.25 simulated years per real second at 1×, up to 250 years per second at 1,000×. Space pauses.
 - Pause also freezes weather, engines and stellar activity. The atlas respects the device’s reduced-motion setting for camera travel and ambient animation. Ship positions and planetary orbits still track the simulation clock.
-- **Chronicle** records fleet movements, settlements, conflicts and discoveries. Filter by event type or select an event with a location to move the camera to that system.
-- **Research** shows Sol’s propulsion projects. Observer mode automatically starts the next drive when the lab has enough supplies. Enable **sandbox controls** in Settings to choose research yourself, dispatch vessels, seed life, enrich a system or trigger a supernova. Both modes share the current universe and its save.
-- **Settings** generates a repeatable new galaxy from a numeric seed. This replaces the current save. The universe saves automatically every 15 seconds in browser storage; Save preserves it immediately.
+- **Chronicle** records fleet movements, settlements, diplomacy, conflicts and discoveries. The **Civilization origins** filter preserves founding stories. Select a located event to visit its system or track a linked ship that is still in flight.
+- Open **Relations** in Civilizations to see each accord, rivalry, war or truce and the event that caused it. **Diplomacy map** draws the links on the atlas. The **Trade voyages** filter in Fleets shows which freighters are taking an offer out or carrying imports home.
+- **Research** shows Sol’s propulsion projects. Observer mode automatically starts the next drive when the lab has enough supplies. Enable **sandbox controls** in Settings to choose research and dispatch fleets. The **God tools** menu can spawn an alien empire in an unclaimed system, grant a colony independence, enrich a system or trigger a supernova.
+- **Settings** starts a new history with a random seed. Enter a numeric seed to replay that galaxy. Beginning a new epoch replaces the current save. The universe saves automatically every 15 seconds in browser storage. **Save** preserves it immediately.
 - On a phone, tap **Deck** to open the observation deck or the current object's inspector. Tap its X to return to the map. Pinch to zoom or use the five scale buttons.
 
 ## Simulation rules
 
-The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Each chart unit represents 50 light-years. A Terran ship starts at 0.20 light-years per simulated year. At 10× playback, Sol to Proxima takes about 8.5 seconds.
+The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Sol is the only inhabited system at the start. The TSS Peregrine carries humanity’s first settlers to Proxima Centauri. A Terran ship starts at 0.20 light-years per simulated year. At 10× playback, the first crossing takes about 8.5 seconds.
 
 Sol’s lab can develop ion propulsion, nuclear pulse engines, fusion torches, antimatter drives, and warp in order. Warp covers 100,000 light-years in about 27 seconds at 10×. Each new leg uses the ship owner’s current drive, with a two-year minimum transit. Voyages already underway keep their scheduled arrival. Opening a survey system generates its worlds and preserves subsequent changes. Search for a designation such as EC-01917 to visit one directly.
 
 Every inhabited system has extraction, processing, agriculture, science and orbital facilities. Each holds a separate inventory. Local haulers have finite manifests and travel time. Ore leaves a mine aboard a hauler, reaches a refinery, becomes alloys and fuel, then travels to a starport or laboratory. Ships remove their manifest from their origin starport at launch and deliver it only on arrival. Colony ships carry real settlers and supplies; a settlement appears only on arrival. Fleets can return or dock when ownership changes during a crossing.
+
+Established colonies can declare independence when they have a mature settlement and the port supplies to operate on their own. The founding system keeps its population, facilities, and inventory, and the new civilization inherits its parent’s current drive. Its Civilizations profile links to its parent civilization and the system that sent its first settlers. Political ownership and population ancestry are tracked separately through wars and migration.
+
+Civilizations open trade as their ports come within reach. Freighters spend the outward leg carrying one commodity and load the agreed imports at the partner port if the accord and reserves hold. Border settlements and disputed claims can close trade and lead to war. Truces give neighbors time to reopen their routes. Older saves load with their established civilizations, cargo, and accords.
 
 Mass resources use kilotonnes (kt); research uses research points (RP). Mine reserves are finite. A production/consumption ledger tracks every resource, including destruction and god interventions. There is no shared galactic resource pool.
 
@@ -57,7 +62,7 @@ npm test
 npm run build
 ```
 
-The engine suite covers seeded generation, deterministic time stepping, cargo conservation, arrival and return legs, automatic propulsion research, save migration, colonization, autonomous expansion, and interventions. Browser playtests cover map controls, the ship camera, research, save and reload, and desktop and touch layouts.
+The engine suite covers deterministic time stepping, Sol’s first colony, divergent histories, independence, alien empires, trade and cargo conservation, diplomatic escalation, propulsion research, and save migration. Browser playtests cover map controls, the ship camera, research, trade voyages, event navigation, save and reload, and desktop and touch layouts.
 
 ## Code
 

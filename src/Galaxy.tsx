@@ -47,7 +47,7 @@ export default function Galaxy({
         aria-label={
           props.shipViewId
             ? "Interactive 3D ship exterior. Drag to orbit, scroll or pinch to zoom."
-            : "Interactive space atlas. Drag to pan or orbit, scroll or pinch to zoom, double-click a star or vessel to approach it."
+            : "Interactive 3D space atlas. Right-drag to rotate the galaxy, scroll or pinch to zoom, and double-click a star or vessel to approach it."
         }
       />
       <div ref={labels} className="atlas-space-labels" aria-hidden="true" />

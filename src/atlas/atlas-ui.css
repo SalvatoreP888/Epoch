@@ -166,8 +166,7 @@
   top: 130px;
 }
 .map-toolbar:not(.depth-galaxy) > button:last-of-type,
-.map-toolbar:not(.depth-galaxy) .toolbar-separator,
-.god-toolbar:not(.depth-galaxy) {
+.map-toolbar:not(.depth-galaxy) .toolbar-separator {
   display: none;
 }
 .atlas-levels {

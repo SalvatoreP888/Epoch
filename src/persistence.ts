@@ -3,6 +3,7 @@ import {
   createUnclaimedSystem,
   migrateSimulation,
   RESOURCES,
+  SIMULATION_VERSION,
 } from "./sim";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import type { Simulation, Star } from "./sim";
@@ -44,7 +45,7 @@ export function loadGame(): Simulation {
     if (raw) {
       const data = JSON.parse(raw);
       if (
-        (data.version === 1 || data.version === 2 || data.version === 3) &&
+        [1, 2, 3, 4, SIMULATION_VERSION].includes(data.version) &&
         Array.isArray(data.sim.stars) &&
         Array.isArray(data.sim.techs) &&
         Array.isArray(data.sim.factions) &&
@@ -59,20 +60,24 @@ export function loadGame(): Simulation {
           if (!system) throw new Error("Unknown survey designation");
           return createUnclaimedSystem(data.sim.seed, system);
         });
-        return migrateSimulation(data.sim) ?? createSimulation(7);
+        const saved = migrateSimulation(data.sim);
+        if (saved) return saved;
       }
     }
   } catch {
     /* Start a fresh universe if storage is unavailable or invalid. */
   }
-  return createSimulation(7);
+  return createSimulation(randomGalaxySeed());
+}
+export function randomGalaxySeed() {
+  return crypto.getRandomValues(new Uint32Array(1))[0];
 }
 export function saveGame(sim: Simulation) {
   try {
     const stars = sim.stars.map((star) => saveStar(star, sim.seed));
     localStorage.setItem(
       KEY,
-      JSON.stringify({ version: 3, sim: { ...sim, stars } }),
+      JSON.stringify({ version: SIMULATION_VERSION, sim: { ...sim, stars } }),
     );
     return true;
   } catch {

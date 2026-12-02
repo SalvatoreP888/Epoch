@@ -3,6 +3,8 @@ import { ArrowRight, Box, Crosshair, Plus, Search } from "lucide-react";
 import { eta, playbackEta } from "./time";
 import { VesselMark } from "../atlas/FlightProfile";
 import { formatTonnes } from "../persistence";
+import { tradeLegNames } from "../diplomacy";
+import { resourceLabels } from "../sim";
 import type { Ship, ShipKind, Simulation } from "../sim";
 
 const kinds: Record<ShipKind, string> = {
@@ -11,7 +13,7 @@ const kinds: Record<ShipKind, string> = {
   warship: "Warship",
 };
 
-export type FleetFilters = { query: string; kind: ShipKind | "all" };
+export type FleetFilters = { query: string; kind: ShipKind | "all" | "trade" };
 
 export default function Fleets({
   sim,
@@ -45,7 +47,9 @@ export default function Fleets({
   const filtering = filters.kind !== "all" || search.length > 0;
   const ships = sim.ships.filter(
     (ship) =>
-      (filters.kind === "all" || ship.kind === filters.kind) &&
+      (filters.kind === "trade"
+        ? !!ship.trade
+        : filters.kind === "all" || ship.kind === filters.kind) &&
       (!search ||
         [ship.name, names.get(ship.origin), names.get(ship.destination)].some(
           (value) => value?.toLowerCase().includes(search),
@@ -120,6 +124,7 @@ export default function Fleets({
             }
           >
             <option value="all">All vessels</option>
+            <option value="trade">Trade voyages</option>
             {Object.entries(kinds).map(([kind, name]) => (
               <option value={kind} key={kind}>
                 {name}
@@ -157,13 +162,14 @@ export default function Fleets({
           <tbody>
             {ships.map((ship) => {
               const faction = sim.factions[ship.owner];
+              const trade = ship.trade;
               const { science, ...mass } = ship.cargo;
               const remaining = Math.max(
                 0,
                 (1 - ship.progress) * ship.totalYears,
               );
               return (
-                <tr key={ship.id}>
+                <tr key={ship.id} data-trade={trade?.leg}>
                   <td data-column="vessel">
                     <div className="obs-vessel">
                       <span style={{ color: faction?.color }}>
@@ -172,8 +178,14 @@ export default function Fleets({
                       <div>
                         <b>{ship.name}</b>
                         <small>
-                          {faction?.name} · {kinds[ship.kind]}
+                          {faction?.name} ·{" "}
+                          {trade ? "Trade freighter" : kinds[ship.kind]}
                         </small>
+                        {trade && (
+                          <small className="obs-trade-leg">
+                            {tradeLegNames[trade.leg]}
+                          </small>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -189,14 +201,35 @@ export default function Fleets({
                     </div>
                   </td>
                   <td className="obs-cargo" data-column="cargo">
-                    {formatTonnes(
-                      Object.values(mass).reduce(
-                        (total, value) => total + value,
-                        0,
-                      ),
-                    )}{" "}
-                    kt
-                    {science > 0 && <small>{formatTonnes(science)} RP</small>}
+                    {trade ? (
+                      <>
+                        {trade.quantity} kt{" "}
+                        {resourceLabels[
+                          trade.leg === "return"
+                            ? trade.requested
+                            : trade.offered
+                        ].toLowerCase()}
+                        {trade.leg === "outbound" && (
+                          <small>
+                            For {trade.quantity} kt{" "}
+                            {resourceLabels[trade.requested].toLowerCase()}
+                          </small>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {formatTonnes(
+                          Object.values(mass).reduce(
+                            (total, value) => total + value,
+                            0,
+                          ),
+                        )}{" "}
+                        kt
+                        {science > 0 && (
+                          <small>{formatTonnes(science)} RP</small>
+                        )}
+                      </>
+                    )}
                   </td>
                   <td data-column="progress">
                     <div className="obs-crossing">

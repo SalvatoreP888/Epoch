@@ -202,6 +202,49 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
+.obs-diplomacy-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 15px;
+  max-width: 380px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  color: #e4dfd5;
+  font: 500 11px/1.3 var(--hud);
+}
+.obs-diplomacy-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.obs-diplomacy-key i {
+  display: block;
+  width: 18px;
+  height: 2px;
+  background: currentColor;
+}
+.obs-diplomacy-key [data-status="rivalry"] i {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 4px,
+    transparent 4px 7px
+  );
+}
+.obs-diplomacy-key [data-status="war"] i {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 2px,
+    transparent 2px 4px
+  );
+}
+.obs-diplomacy-key [data-status="truce"] i {
+  background: repeating-linear-gradient(
+    90deg,
+    currentColor 0 8px,
+    transparent 8px 13px
+  );
+}
 .obs-chart-heading p,
 .obs-star-portrait small,
 .obs-era,
@@ -475,6 +518,20 @@
   left: 0;
   right: auto;
 }
+.obs-map .tool-banner {
+  top: 173px;
+  left: 25px;
+  transform: none;
+  width: max-content;
+  max-width: calc(100% - 40px);
+  white-space: normal;
+  align-items: center;
+}
+.obs-map .tool-banner button {
+  flex: none;
+  min-height: 28px;
+  white-space: nowrap;
+}
 .obs-map .follow-chip {
   top: auto;
   bottom: 79px;
@@ -711,6 +768,24 @@
   top: 15px;
   color: #8f94a1;
 }
+.obs-timeline [data-kind="diplomacy"]::before {
+  background: #afd9c4;
+  box-shadow: 0 0 8px #8ed5b46e;
+}
+.obs-timeline li > .obs-event-ship {
+  display: inline-flex;
+  width: auto;
+  max-width: 100%;
+  margin: 4px 0 12px;
+  padding: 7px 10px;
+  min-height: var(--control-height);
+  color: #eed1a0;
+}
+.obs-timeline li > .obs-event-ship > svg {
+  position: static;
+  flex: none;
+  color: inherit;
+}
 .obs-event-date {
   display: flex;
   align-items: center;
@@ -891,6 +966,20 @@
   line-height: 1.6;
   color: #c1c5ce;
 }
+.obs-civilization-origin {
+  padding: 12px 16px;
+  border-left: 2px solid var(--faction);
+  background: #090e18;
+  color: #d5d9e2;
+}
+.obs-civilization-origin small {
+  color: #e6c89b;
+  font: 11px var(--mono);
+}
+.obs-civilization-origin p {
+  margin: 6px 0;
+  line-height: 1.5;
+}
 .obs-facts {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -925,6 +1014,88 @@
 }
 .obs-systems svg {
   color: var(--faction);
+}
+.obs-relations {
+  margin: 0 0 22px;
+}
+.obs-relations-heading,
+.obs-relation-title,
+.obs-relation-facts,
+.obs-relation-locations {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.obs-relations-heading {
+  justify-content: space-between;
+  margin: 0 0 10px;
+}
+.obs-profile .obs-relations-heading h3 {
+  margin: 0;
+  padding: 0;
+}
+.obs-relations ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-bottom: 1px solid var(--line);
+}
+.obs-relations li {
+  padding: 14px 0 10px;
+  border-top: 1px solid var(--line);
+}
+.obs-relation-title h4 {
+  flex: 1;
+  margin: 0;
+  color: var(--cream);
+  font: 500 19px/1.15 var(--serif);
+}
+.obs-relation-title .obs-crest {
+  width: 28px;
+  height: 28px;
+}
+.obs-relation-title .obs-crest svg {
+  width: 16px;
+  height: 16px;
+}
+.obs-relation-status {
+  color: #c0c5d1;
+  font: 600 12px var(--hud);
+}
+[data-status="accord"] .obs-relation-status {
+  color: #a2d5ba;
+}
+[data-status="rivalry"] .obs-relation-status {
+  color: #efc084;
+}
+[data-status="war"] .obs-relation-status {
+  color: #f09a92;
+}
+[data-status="truce"] .obs-relation-status {
+  color: #b2bde7;
+}
+.obs-relations li > p {
+  margin: 8px 0;
+  color: #c7ceda;
+  font: 13px/1.5 var(--hud);
+}
+.obs-relations li > .obs-relation-facts {
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+}
+.obs-relation-locations {
+  gap: 2px 16px;
+}
+.obs-relation-locations button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: var(--control-height);
+  padding: 0;
+  color: #efd2a2;
+  text-align: left;
+  font-size: 12px;
 }
 .obs-chronicle-years {
   max-width: 1000px;
@@ -1040,6 +1211,42 @@
   margin: 5px 0 0;
   color: #bfdbd1;
   font: 500 12px/1.4 var(--hud);
+}
+.obs-vessel .obs-trade-leg,
+.obs-trade-terms > p {
+  color: #b4d8c5;
+}
+.obs-trade-terms {
+  margin: 0 0 16px;
+  padding: 9px 11px;
+  border: 1px solid #3c504f;
+  border-radius: 4px;
+  background: #112027;
+}
+.obs-trade-terms .atlas-section-title {
+  margin-top: 0;
+}
+.obs-trade-terms > p {
+  margin: 5px 0 8px;
+  font-size: 12px;
+}
+.obs-trade-terms dl {
+  margin: 0;
+}
+.obs-trade-terms dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  color: #c2cbd0;
+  font-size: 11px;
+}
+.obs-trade-terms dd {
+  margin: 0;
+  color: var(--cream);
+  text-align: right;
+  font-family: var(--mono);
 }
 .obs-track {
   display: inline-flex;
@@ -1496,6 +1703,11 @@
   .obs-map .god-toolbar {
     left: 15px;
     top: 86px;
+  }
+  .obs-map .tool-banner {
+    left: 15px;
+    top: 127px;
+    max-width: calc(100% - 30px);
   }
 }
 @media (max-width: 600px) and (min-height: 630px) {
@@ -1993,7 +2205,7 @@
 }
 
 /* A docked inspector can make the atlas narrower than the viewport. */
-@container atlas (max-width: 720px) {
+@container atlas (max-width: 780px) {
   .obs-map-bottom {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -2015,6 +2227,9 @@
   .obs-map .follow-chip {
     bottom: 118px;
   }
+}
+
+@container atlas (max-width: 720px) {
   .obs-ship-bottom {
     flex-direction: column-reverse;
     align-items: end;
@@ -2137,7 +2352,7 @@
   .obs-fleet-table td[data-column="arrival"] {
     text-align: right;
   }
-  .obs-fleet-table td[data-column="cargo"]::after {
+  .obs-fleet-table tr:not([data-trade]) td[data-column="cargo"]::after {
     content: " cargo";
     font: 11px var(--hud);
     color: var(--muted);

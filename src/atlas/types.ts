@@ -4,6 +4,8 @@ export interface Point {
 }
 export type AtlasLevel = "galaxy" | "system" | "world";
 export type GalaxyBand = "galaxy" | "sector" | "neighborhood";
+export type ChartLayer = "political" | "logistics" | "resources" | "diplomacy";
+export const defaultChartInclination = 31;
 export interface AtlasNavigation {
   center?: Point;
   galaxyBand?: GalaxyBand;
@@ -19,8 +21,6 @@ export interface AtlasTarget extends Point {
   id: string;
   r: number;
   label: string;
-  /** Number of charted systems represented by this contact at the current scale. */
-  members?: number;
   bounds?: { x: number; y: number; w: number; h: number };
   worldIndex?: number;
 }

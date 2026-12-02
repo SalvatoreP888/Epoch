@@ -6,6 +6,7 @@ export interface Contact {
   position: THREE.Vector3;
   target: Omit<AtlasTarget, keyof Point>;
   label?: string;
+  labelColor?: string;
   priority?: number;
 }
 
@@ -89,9 +90,16 @@ export class Dots {
       transparent: true,
       depthWrite: false,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
-      uniforms: { density: { value: 1 }, opacity: { value: 1 } },
+      uniforms: {
+        density: { value: 1 },
+        opacity: { value: 1 },
+        sizeScale: { value: 1 },
+        perspectiveScale: { value: 0 },
+      },
       vertexShader: `
         uniform float density;
+        uniform float sizeScale;
+        uniform float perspectiveScale;
         attribute vec3 pigment;
         attribute vec3 profile;
         varying vec3 ink;
@@ -99,8 +107,12 @@ export class Dots {
         void main() {
           ink = pigment;
           settings = profile.yz;
-          gl_PointSize = density * profile.x;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          vec4 center = modelViewMatrix * vec4(position, 1.0);
+          float scale = perspectiveScale > 0.0
+            ? min(70.0 / profile.x, perspectiveScale / max(1.0, -center.z))
+            : sizeScale;
+          gl_PointSize = density * profile.x * scale;
+          gl_Position = projectionMatrix * center;
         }
       `,
       fragmentShader: `
@@ -156,6 +168,14 @@ export class Dots {
 
   setPixelRatio(value: number) {
     this.object.material.uniforms.density.value = value;
+  }
+
+  setSizeScale(value: number) {
+    this.object.material.uniforms.sizeScale.value = value;
+  }
+
+  setPerspectiveScale(value: number) {
+    this.object.material.uniforms.perspectiveScale.value = value;
   }
 }
 
@@ -260,7 +280,7 @@ export function spaceBackdrop() {
   sky.add(photo, stars.object);
   sky.renderOrder = -10;
   sky.rotation.y = -0.68;
-  return { sky, stars };
+  return { sky, stars, photo };
 }
 
 export function visibleProgress(

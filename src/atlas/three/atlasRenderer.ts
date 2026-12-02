@@ -1,14 +1,16 @@
 import * as THREE from "three";
-import { GALAXY_DIAMETER_LY } from "../../galacticSpace";
-import type { Ship, Simulation, Star } from "../../sim";
+import { GALAXY_DIAMETER_LY, diskElevation } from "../../galacticSpace";
+import type { Intervention, Ship, Simulation, Star } from "../../sim";
 import type {
   AtlasLevel,
   AtlasNavigation,
   AtlasTarget,
+  ChartLayer,
   GalaxyBand,
   Point,
 } from "../types";
-import { GalacticScene, type ChartLayer } from "./GalacticScene";
+import { defaultChartInclination } from "../types";
+import { GalacticScene } from "./GalacticScene";
 import { SystemScene, WorldScene } from "./PlanetScenes";
 import { VesselScene } from "./VesselScene";
 import { ChartCamera, OrbitCamera, bandForSpan, chartSpans } from "./cameras";
@@ -34,11 +36,12 @@ export interface AtlasRendererProps {
   zoomCommand: { delta: number; key: number };
   navCommand?: NavigationCommand;
   inclination: number;
+  onInclination: (degrees: number) => void;
   followId: string | null;
   shipViewId: string | null;
   selectedVesselId: string | null;
   inputBlocked: boolean;
-  tool: "observe" | "seed" | "enrich" | "supernova";
+  tool: "observe" | Intervention;
   onSelect: (id: string) => void;
   onResolveStar: (id: string) => Star | undefined;
   onExplore: (navigation: AtlasNavigation) => void;
@@ -100,11 +103,7 @@ class Labels {
     const occupied: ScreenBounds[] = [];
     for (const contact of rows) {
       if (occupied.length === limit) break;
-      const { x, y, label, r, members, kind } = contact.target;
-      const name =
-        contact === hover && members && members > 1
-          ? label + " · " + members + " systems"
-          : label;
+      const { x, y, label: name, r, kind } = contact.target;
       const size = Math.min(name.length * 6.7 + 12, 220);
       const bounds = [x + r + 4, x - size - r - 4]
         .map((left) => ({
@@ -131,6 +130,7 @@ class Labels {
         this.pool.push(node);
       }
       if (node.textContent !== name) node.textContent = name;
+      node.style.color = contact.labelColor ?? "";
       node.dataset.kind = kind;
       node.dataset.hover = String(contact === hover);
       node.hidden = false;
@@ -160,7 +160,7 @@ export function mountAtlas(
   renderer.toneMappingExposure = 1.16;
   const scene = new THREE.Scene();
   scene.background = new THREE.Color("#03080f");
-  const { sky, stars: distantStars } = spaceBackdrop();
+  const { sky, stars: distantStars, photo: backdrop } = spaceBackdrop();
   scene.add(sky);
   const labels = new Labels(labelHost);
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -286,8 +286,11 @@ export function mountAtlas(
     if (id && followStopped !== id) {
       followStopped = id;
       props().onStopFollow();
+      chart.goalCenter.y = diskElevation(
+        chart.goalCenter.x,
+        chart.goalCenter.z,
+      );
     }
-    chart.goalCenter.y = 0;
     orbits.system.goalCenter.setScalar(0);
     orbits.world.goalCenter.setScalar(0);
   }
@@ -360,7 +363,12 @@ export function mountAtlas(
     }
   }
 
-  function findTarget(point: Point, kind?: AtlasTarget["kind"], radius = 0) {
+  function findTarget(
+    point: Point,
+    kind?: AtlasTarget["kind"],
+    radius = 0,
+    includeCatalog = true,
+  ) {
     if (
       obstacles.some(
         (box) =>
@@ -392,6 +400,28 @@ export function mountAtlas(
       best = c;
       nearest = score;
     }
+    if (
+      includeCatalog &&
+      level === "galaxy" &&
+      !props().shipViewId &&
+      (!kind || kind === "star") &&
+      (!best || best.target.kind === "star")
+    ) {
+      const found = galaxy?.catalog.pick(
+        chart.camera,
+        width,
+        height,
+        point,
+        Math.max(7, radius),
+      );
+      if (found) {
+        const distance = Math.hypot(
+          found.target.x - point.x,
+          found.target.y - point.y,
+        );
+        if (!best || distance / 10 < nearest) return found;
+      }
+    }
     return best;
   }
 
@@ -414,9 +444,25 @@ export function mountAtlas(
       p.onInspectShip(tracked);
       return;
     }
+    if (factor > 1 && point) {
+      const contact = findTarget(point);
+      if (contact?.target.kind === "ship") {
+        const ship = sim.ships.find(
+          (candidate) => candidate.id === contact.target.id,
+        );
+        if (ship) {
+          p.onInspectShip(ship);
+          return;
+        }
+      }
+    }
     stopFollowing();
     if (level === "galaxy") {
-      chart.zoom(factor, point ? chart.onDisk(point, width, height) : null);
+      const anchor = point
+        ? (findTarget(point, "star")?.position ??
+          chart.onDisk(point, width, height))
+        : null;
+      chart.zoom(factor, anchor);
       if (factor > 1 && chart.goalSpan < 4) {
         const target = findTarget(point ?? defaultPoint, "star", 86);
         const selected = target?.target.id ?? p.selectedId;
@@ -462,16 +508,7 @@ export function mountAtlas(
         p.onIntervene(target.id);
         return;
       }
-      if (double && target.members && target.members > 1 && chart.span > 125) {
-        stopFollowing();
-        const star = p.onResolveStar(target.id);
-        if (star)
-          chart.moveTo(
-            Math.max(40, chart.span / 15),
-            star,
-            reduceMotion.matches,
-          );
-      } else if (double) goTo("system", target.id);
+      if (double) goTo("system", target.id);
       else {
         starId = target.id;
         p.onSelect(target.id);
@@ -519,10 +556,18 @@ export function mountAtlas(
     if (pointers.size >= 2) {
       const other = [...pointers].find(([id]) => id !== event.pointerId)?.[1];
       if (other) {
-        const factor =
-          Math.hypot(p.x - other.x, p.y - other.y) /
-          Math.max(1, Math.hypot(previous.x - other.x, previous.y - other.y));
+        const ax = previous.x - other.x;
+        const ay = previous.y - other.y;
+        const bx = p.x - other.x;
+        const by = p.y - other.y;
+        const factor = Math.hypot(bx, by) / Math.max(1, Math.hypot(ax, ay));
         const mid = { x: (p.x + other.x) / 2, y: (p.y + other.y) / 2 };
+        if (
+          event.pointerType === "touch" &&
+          level === "galaxy" &&
+          !props().shipViewId
+        )
+          chart.yaw -= Math.atan2(ax * by - ay * bx, ax * bx + ay * by);
         zoom(clamp(factor, 0.75, 1.33), mid);
       }
     } else if (
@@ -537,17 +582,14 @@ export function mountAtlas(
       else {
         stopFollowing();
         if (level !== "galaxy") orbits[level].rotate(dx, dy);
-        else if (event.altKey || event.buttons === 2) chart.yaw -= dx * 0.006;
-        else {
+        else if (event.altKey || event.buttons === 2) {
+          chart.yaw -= dx * 0.006;
+          const { inclination, onInclination } = props();
+          onInclination(clamp(inclination + dy * 0.24, 4, 86));
+        } else {
           const before = chart.onDisk(previous, width, height),
             after = chart.onDisk(p, width, height);
-          if (before && after)
-            chart.goalCenter
-              .add(before.sub(after))
-              .clamp(
-                new THREE.Vector3(-1450, 0, -1450),
-                new THREE.Vector3(1450, 0, 1450),
-              );
+          if (before && after) chart.pan(before.sub(after));
         }
       }
     }
@@ -607,6 +649,7 @@ export function mountAtlas(
         stopFollowing();
         level = "galaxy";
         chart.yaw = 0;
+        p.onInclination(defaultChartInclination);
         chart.moveTo(chartSpans.galaxy, undefined, reduceMotion.matches);
       }
     } else if (!p.shipViewId && /^[1-5]$/.test(event.key)) {
@@ -740,7 +783,13 @@ export function mountAtlas(
         orbits.ship.reset(aspect);
       }
       camera = orbits.ship.update(aspect, gain);
-      vessel.update(ship, sim, reduced ? 0 : motion, reduced);
+      contacts = vessel.update(
+        ship,
+        sim,
+        reduced ? 0 : motion,
+        reduced,
+        density,
+      );
       setRoot(vessel.root);
       delete canvas.dataset.following;
       canvas.dataset.scale = "ship";
@@ -753,7 +802,7 @@ export function mountAtlas(
         level = "system";
       let band = bandForSpan(chart.span);
       if (level === "galaxy") {
-        if (!galaxy) galaxy = new GalacticScene(sim.seed);
+        if (!galaxy) galaxy = new GalacticScene(sim);
         camera = chart.update(aspect, p.inclination, gain);
         band = bandForSpan(chart.span);
         contacts = galaxy.update({
@@ -768,10 +817,10 @@ export function mountAtlas(
           density,
           selectedId: p.selectedId,
           vesselId: p.selectedVesselId,
-          inclination: p.inclination,
           followId: follow,
           motion: reduced ? 0 : motion,
         });
+        canvas.dataset.catalogue = String(galaxy.catalog.size);
         setRoot(galaxy.root);
       } else {
         const orbit = orbits[level];
@@ -826,17 +875,24 @@ export function mountAtlas(
       publish(now, band);
     }
     sky.position.copy(camera.position);
+    backdrop.visible = !!ship || level !== "galaxy";
     sky.scale.setScalar(camera.far * 0.78);
     distantStars.setPixelRatio(density);
     const canHover = !p.inputBlocked && !pointers.size;
-    const previousHover = cursor && canHover ? findTarget(cursor) : undefined;
+    const previousHover =
+      cursor && canHover ? findTarget(cursor, undefined, 0, false) : undefined;
     screen = projectContacts(contacts, camera);
+    const continued =
+      previousHover &&
+      (screen.find(
+        (contact) => contact.target.id === previousHover.target.id,
+      ) ??
+        (previousHover.target.id.startsWith("survey-")
+          ? projectContacts([previousHover], camera)[0]
+          : undefined));
     const hovering =
-      cursor && canHover
-        ? (screen.find(
-            (contact) => contact.target.id === previousHover?.target.id,
-          ) ?? findTarget(cursor))
-        : undefined;
+      cursor && canHover ? (continued ?? findTarget(cursor)) : undefined;
+    if (hovering && !screen.includes(hovering)) screen.push(hovering);
     canvas.dataset.hit = String(!!hovering);
     labels.draw(screen, hovering, width, height, obstacles);
     renderer.render(scene, camera);

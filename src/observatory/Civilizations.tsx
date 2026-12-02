@@ -6,15 +6,18 @@ import {
   ChevronRight,
   Globe2,
   Leaf,
+  Waypoints,
   Telescope,
 } from "lucide-react";
+import { relationNames } from "../diplomacy";
 import { formatPopulation } from "../persistence";
 import type { Faction, Simulation } from "../sim";
 
 const crests = [Globe2, ChevronsUp, Aperture, Leaf];
+const relationOrder = { war: 0, rivalry: 1, accord: 2, truce: 3, neutral: 4 };
 
 function FactionCrest({ faction }: { faction: Faction }) {
-  const Mark = crests[faction.id] ?? Globe2;
+  const Mark = faction.lineage === "alien" ? Aperture : crests[faction.id % crests.length];
   return (
     <span
       className="obs-crest"
@@ -72,11 +75,13 @@ export default function Civilizations({
   selectedId,
   onSelect,
   onLocate,
+  onMap,
 }: {
   sim: Simulation;
   selectedId: number;
   onSelect: (id: number) => void;
   onLocate: (starId: string) => void;
+  onMap: () => void;
 }) {
   const faction =
     sim.factions.find((f) => f.id === selectedId) ?? sim.factions[0];
@@ -84,6 +89,15 @@ export default function Civilizations({
     (star) => star.owner === faction.id && !star.destroyed,
   );
   const home = sim.stars.find((star) => star.id === faction.home);
+  const founding = faction.founding;
+  const parent = founding?.parentId === undefined ? undefined : sim.factions[founding.parentId];
+  const originId = home?.settlement?.originId;
+  const source = originId && sim.stars.find((star) => star.id === originId);
+  const population = systems.reduce((total, star) => total + star.population, 0);
+  const humans = systems.reduce((total, star) => total + star.population * star.humanShare, 0);
+  const relations = sim.relations
+    .filter((relation) => relation.factions.includes(faction.id))
+    .sort((a, b) => relationOrder[a.status] - relationOrder[b.status]);
   return (
     <section className="obs-records">
       <div className="obs-page-heading">
@@ -102,7 +116,7 @@ export default function Civilizations({
             <div className="obs-profile-title">
               <FactionCrest faction={faction} />
               <div>
-                <p>{faction.disposition}</p>
+                <p>{faction.lineage === "human" ? "Human" : "Alien"} · {faction.disposition}</p>
                 <h2>{faction.name}</h2>
               </div>
             </div>
@@ -117,6 +131,18 @@ export default function Civilizations({
             )}
           </div>
           <p className="obs-profile-description">{faction.description}</p>
+          {founding && (
+            <div className="obs-civilization-origin">
+              <small>Year {Number(founding.event.year.toFixed(1))}</small>
+              <p>{founding.event.message}</p>
+              {(parent || source) && (
+                <div className="obs-relation-locations">
+                  {parent && <button onClick={() => onSelect(parent.id)}>{parent.name} <ChevronRight size={13} aria-hidden="true" /></button>}
+                  {source && <button onClick={() => onLocate(source.id)}>Settlers from {source.name} <ArrowUpRight size={13} aria-hidden="true" /></button>}
+                </div>
+              )}
+            </div>
+          )}
           <dl className="obs-facts">
             <div>
               <dt>Inhabited systems</dt>
@@ -130,13 +156,84 @@ export default function Civilizations({
             </div>
             <div>
               <dt>Population</dt>
-              <dd>
-                {formatPopulation(
-                  systems.reduce((n, star) => n + star.population, 0),
-                )}
-              </dd>
+              <dd>{formatPopulation(population)}</dd>
+              {humans > 1e-6 && population - humans > 1e-6 && (
+                <small>{formatPopulation(humans)} human · {formatPopulation(population - humans)} alien</small>
+              )}
             </div>
           </dl>
+          <section className="obs-relations" aria-label="Relations">
+            <div className="obs-relations-heading">
+              <h3>Relations</h3>
+              <button className="obs-track" onClick={onMap}>
+                <Waypoints size={15} aria-hidden="true" /> Diplomacy map
+              </button>
+            </div>
+            {relations.length === 0 && <p className="obs-empty">Relations will appear as new civilizations emerge.</p>}
+            {relations.length > 0 && <ul>
+              {relations.map((relation) => {
+                const otherId = relation.factions.find(
+                  (id) => id !== faction.id,
+                );
+                const counterpart = sim.factions.find(
+                  ({ id }) => id === otherId,
+                );
+                if (!counterpart) return null;
+                const change = relation.lastChange ?? relation.latest;
+                const locations = new Set([
+                  ...(relation.ports ?? []),
+                  relation.lastIncident?.starId,
+                  relation.latest?.starId,
+                  change?.starId,
+                ]);
+                return (
+                  <li key={counterpart.id} data-status={relation.status}>
+                    <div className="obs-relation-title">
+                      <FactionCrest faction={counterpart} />
+                      <h4>{counterpart.name}</h4>
+                      <span className="obs-relation-status">
+                        {relationNames[relation.status]}
+                      </span>
+                    </div>
+                    <p>
+                      {change?.message ?? "Awaiting a reachable partner port."}
+                    </p>
+                    {relation.latest && relation.latest.id !== change?.id && (
+                      <p>{relation.latest.message}</p>
+                    )}
+                    <p className="obs-relation-facts">
+                      <span>
+                        Since{" "}
+                        {relation.sinceYear.toLocaleString("en-US", {
+                          maximumFractionDigits: 1,
+                          useGrouping: false,
+                        })}
+                      </span>
+                      <span>
+                        {relation.exchanges} completed{" "}
+                        {relation.exchanges === 1 ? "exchange" : "exchanges"}
+                      </span>
+                    </p>
+                    <div className="obs-relation-locations">
+                      {[...locations].map((id) => {
+                        const system = sim.stars.find((star) => star.id === id);
+                        if (!system) return null;
+                        return (
+                          <button
+                            key={system.id}
+                            onClick={() => onLocate(system.id)}
+                          >
+                            {system.name}{" "}
+                            <ArrowUpRight size={13} aria-hidden="true" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>}
+          </section>
           <h3>Inhabited systems</h3>
           <div className="obs-systems">
             {systems.length ? (

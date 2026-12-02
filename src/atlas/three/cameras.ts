@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
+import { LIGHT_YEARS_PER_UNIT, diskElevation } from "../../galacticSpace";
 import type { AtlasLevel, GalaxyBand, Point } from "../types";
 import { clamp } from "./rendering";
 
@@ -22,7 +22,8 @@ export class ChartCamera {
 
   moveTo(span: number, location?: Point, instant = false) {
     this.goalSpan = span;
-    this.goalCenter.set(location?.x ?? 0, 0, location?.y ?? 0);
+    const { x, y } = location ?? { x: 0, y: 0 };
+    this.goalCenter.set(x, diskElevation(x, y), y);
     if (instant) {
       this.span = span;
       this.center.copy(this.goalCenter);
@@ -61,7 +62,14 @@ export class ChartCamera {
       1 - (point.y / height) * 2,
     );
     this.ray.setFromCamera(pixel, this.camera);
+    this.plane.constant = -this.center.y;
     return this.ray.ray.intersectPlane(this.plane, new THREE.Vector3());
+  }
+
+  pan(delta: THREE.Vector3) {
+    const x = clamp(this.goalCenter.x + delta.x, -1450, 1450);
+    const y = clamp(this.goalCenter.z + delta.z, -1450, 1450);
+    this.goalCenter.set(x, diskElevation(x, y), y);
   }
 
   zoom(factor: number, anchor: THREE.Vector3 | null) {
@@ -70,8 +78,8 @@ export class ChartCamera {
     if (anchor) {
       this.goalCenter.lerp(anchor, 1 - this.goalSpan / from);
       this.goalCenter.clamp(
-        new THREE.Vector3(-1450, 0, -1450),
-        new THREE.Vector3(1450, 0, 1450),
+        new THREE.Vector3(-1450, -65, -1450),
+        new THREE.Vector3(1450, 65, 1450),
       );
     }
   }

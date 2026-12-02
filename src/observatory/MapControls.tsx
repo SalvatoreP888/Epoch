@@ -11,6 +11,7 @@ import {
   ChevronDown,
   Crosshair,
   Globe2,
+  Handshake,
   Layers3,
   Minus,
   Orbit,
@@ -21,16 +22,19 @@ import {
   Scan,
   Search,
   Sun,
+  Telescope,
   Users,
   Waypoints,
   X,
 } from "lucide-react";
-import type { AtlasLevel, GalaxyBand } from "../atlas/types";
+import type { AtlasLevel, ChartLayer, GalaxyBand } from "../atlas/types";
+import { defaultChartInclination } from "../atlas/types";
 import { searchSurveySystems } from "../atlas/SurveyCatalog";
+import { relationLinks } from "../atlas/relationLinks";
+import { relationNames } from "../diplomacy";
 import type { Simulation } from "../sim";
 
 type Stop = AtlasLevel | GalaxyBand;
-type Layer = "political" | "logistics" | "resources";
 export type MapMenu = "search" | "layers" | null;
 
 const stops = [
@@ -42,7 +46,8 @@ const stops = [
 ] as const;
 const layers = [
   { id: "political", name: "Political", icon: Users },
-  { id: "logistics", name: "Shipping lanes", icon: Waypoints },
+  { id: "logistics", name: "Hyperlanes", icon: Waypoints },
+  { id: "diplomacy", name: "Diplomacy", icon: Handshake },
   { id: "resources", name: "Resources", icon: Box },
 ] as const;
 
@@ -50,10 +55,12 @@ export function CameraControls({
   onZoom,
   onReset,
   resetLabel = "Reset map view",
+  tilt,
 }: {
   onZoom: (delta: number) => void;
   onReset: () => void;
   resetLabel?: string;
+  tilt?: { active: boolean; onToggle: () => void };
 }) {
   return (
     <div className="obs-zoom" role="group" aria-label="Camera controls">
@@ -78,6 +85,16 @@ export function CameraControls({
       >
         <RotateCcw size={16} />
       </button>
+      {tilt && (
+        <button
+          aria-label="Tilt galaxy"
+          aria-pressed={tilt.active}
+          title="Tilt galaxy"
+          onClick={tilt.onToggle}
+        >
+          <Telescope size={17} aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 }
@@ -141,11 +158,11 @@ export default function MapControls({
   location?: string;
   subtitle: string;
   stop: Stop;
-  layer: Layer;
+  layer: ChartLayer;
   inclination: number;
   menu: MapMenu;
   onMenuChange: (menu: MapMenu) => void;
-  onLayer: (layer: Layer) => void;
+  onLayer: (layer: ChartLayer) => void;
   onInclination: (n: number) => void;
   onStop: (stop: Stop) => void;
   onSystem: (id: string) => void;
@@ -219,6 +236,22 @@ export default function MapControls({
         {location && <div className="obs-chart-location">{location}</div>}
         <h1 tabIndex={-1}>{title}</h1>
         <p>{subtitle}</p>
+        {layer === "diplomacy" && isChart && (
+          <ul className="obs-diplomacy-key" aria-label="Diplomacy legend">
+            {Object.keys(relationLinks).map((key) => {
+              const status = key as keyof typeof relationLinks;
+              return (
+                <li key={status} data-status={status}>
+                  <i
+                    aria-hidden="true"
+                    style={{ color: relationLinks[status].color }}
+                  />
+                  {relationNames[status]}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
       <div className="obs-map-tools" ref={tools} data-atlas-obstacle>
         <button
@@ -265,10 +298,10 @@ export default function MapControls({
                 {id === layer && <Check size={13} aria-hidden="true" />}
               </button>
             ))}
-            {stop === "galaxy" && layer !== "resources" && (
+            {isChart && layer === "logistics" && (
               <p className="obs-layer-note">
-                Nearby settlements are spaced apart on this chart. Zoom into a
-                sector for true distances.
+                Follow the network and scroll in over a ship marker to inspect
+                its crossing.
               </p>
             )}
             {stop === "galaxy" && (
@@ -277,8 +310,8 @@ export default function MapControls({
                 <input
                   aria-label="Viewing angle"
                   type="range"
-                  min="10"
-                  max="78"
+                  min="4"
+                  max="86"
                   value={inclination}
                   onChange={(e) => onInclination(Number(e.target.value))}
                 />
@@ -397,7 +430,21 @@ export default function MapControls({
         </div>
         <div className="obs-camera-actions" data-atlas-obstacle>
           {details}
-          <CameraControls onZoom={onZoom} onReset={onReset} />
+          <CameraControls
+            onZoom={onZoom}
+            onReset={onReset}
+            tilt={
+              isChart
+                ? {
+                    active: inclination >= 60,
+                    onToggle: () =>
+                      onInclination(
+                        inclination >= 60 ? defaultChartInclination : 82,
+                      ),
+                  }
+                : undefined
+            }
+          />
         </div>
       </div>
     </>

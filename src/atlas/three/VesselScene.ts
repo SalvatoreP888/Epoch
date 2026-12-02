@@ -1,7 +1,17 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import { distanceLY, type Ship, type Simulation } from "../../sim";
-import { TAU, disposeScene } from "./rendering";
+import { crossingPosition, starPosition } from "./galacticGeometry";
+import {
+  Dots,
+  TAU,
+  disposeScene,
+  spectrum,
+  visibleProgress,
+  type Contact,
+} from "./rendering";
+
+const forward = new THREE.Vector3(1, 0, 0);
 
 type Finish = THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
 type Palette = ReturnType<typeof finishes>;
@@ -367,9 +377,11 @@ function keyLight(
 export class VesselScene {
   readonly root = new THREE.Group();
   private readonly hull = new THREE.Group();
+  private readonly stars = new Dots(26, true);
+  private readonly color = new THREE.Color();
   private readonly jets;
   private readonly rings?: THREE.Group;
-  private readonly initialCourse: number;
+  private readonly reference: THREE.Quaternion;
   private currentLeg;
 
   constructor(
@@ -377,7 +389,9 @@ export class VesselScene {
     sim: Simulation,
   ) {
     this.root.name = "Vessel exterior";
+    this.stars.object.renderOrder = -4;
     this.root.add(
+      this.stars.object,
       this.hull,
       new THREE.HemisphereLight("#deebff", "#423330", 1.13),
       keyLight("#fff1db", 2.9, 8, 10, 5),
@@ -396,27 +410,71 @@ export class VesselScene {
           : warship(this.hull, palette);
     }
     this.currentLeg = this.leg(ship, sim);
-    this.initialCourse = this.currentLeg.course;
+    const heading = this.currentLeg.to.clone().sub(this.currentLeg.from);
+    this.reference = new THREE.Quaternion().setFromUnitVectors(
+      heading.lengthSq() > 0 ? heading.normalize() : forward,
+      forward,
+    );
   }
 
   private leg(ship: Ship, sim: Simulation) {
-    const from = sim.stars.find((star) => star.id === ship.origin);
-    const to = sim.stars.find((star) => star.id === ship.destination);
+    const origin = sim.stars.find((star) => star.id === ship.origin);
+    const destination = sim.stars.find((star) => star.id === ship.destination);
+    const from = origin ? starPosition(origin) : new THREE.Vector3();
+    const to = destination ? starPosition(destination) : forward.clone();
+    const middle = from.clone().lerp(to, 0.5);
+    const neighbors = sim.stars
+      .filter(
+        (star) => star !== origin && star !== destination && !star.destroyed,
+      )
+      .map((star) => ({ star, position: starPosition(star), endpoint: false }))
+      .sort(
+        (a, b) =>
+          a.position.distanceToSquared(middle) -
+          b.position.distanceToSquared(middle),
+      )
+      .slice(0, 24);
+    if (origin)
+      neighbors.push({ star: origin, position: from, endpoint: true });
+    if (destination)
+      neighbors.push({ star: destination, position: to, endpoint: true });
     return {
       origin: ship.origin,
       destination: ship.destination,
-      course: from && to ? Math.atan2(to.y - from.y, to.x - from.x) : 0,
-      warp: !!(from && to && distanceLY(from, to) / ship.totalYears > 1),
+      from,
+      to,
+      neighbors,
+      warp: !!(
+        origin &&
+        destination &&
+        distanceLY(origin, destination) / ship.totalYears > 1
+      ),
     };
   }
 
-  update(ship: Ship, sim: Simulation, motion: number, reduced: boolean) {
+  update(
+    ship: Ship,
+    sim: Simulation,
+    motion: number,
+    reduced: boolean,
+    density: number,
+  ): Contact[] {
     if (
       ship.origin !== this.currentLeg.origin ||
       ship.destination !== this.currentLeg.destination
     )
       this.currentLeg = this.leg(ship, sim);
-    this.hull.rotation.y = this.initialCourse - this.currentLeg.course;
+    const { from, to, neighbors } = this.currentLeg;
+    const progress = visibleProgress(ship, sim.remainder);
+    const position = crossingPosition(from, to, progress);
+    const ahead = crossingPosition(from, to, Math.min(1, progress + 0.01));
+    const behind = crossingPosition(from, to, Math.max(0, progress - 0.01));
+    const direction = ahead
+      .sub(behind)
+      .normalize()
+      .applyQuaternion(this.reference);
+    if (direction.lengthSq() > 0)
+      this.hull.quaternion.setFromUnitVectors(forward, direction);
     if (this.rings) this.rings.rotation.x = motion * 0.12;
     for (const [i, jet] of this.jets.entries()) {
       const pulse = 0.89 + Math.sin(motion * 7.9 + i) * 0.11;
@@ -425,6 +483,36 @@ export class VesselScene {
         reduced ? 1 : pulse * (this.currentLeg.warp ? 1.55 : 1.05),
       );
     }
+    const landmarks: Contact[] = [];
+    const interval = Math.max(0.15, from.distanceTo(to) * 0.2);
+    this.stars.setPixelRatio(density);
+    for (const neighbor of neighbors) {
+      const relative = neighbor.position.clone().sub(position);
+      const distance = relative.length();
+      if (distance < 1e-8) continue;
+      relative
+        .applyQuaternion(this.reference)
+        .multiplyScalar(
+          (52 + (46 * distance) / (distance + interval)) / distance,
+        );
+      const endpoint = neighbor.endpoint;
+      this.stars.add(
+        relative,
+        this.color.set(spectrum(neighbor.star.type)),
+        endpoint ? 14 : 5,
+        endpoint ? 0.92 : 0.63,
+      );
+      if (endpoint) {
+        const { id, name } = neighbor.star;
+        landmarks.push({
+          position: relative,
+          target: { kind: "star", id, label: name, r: 0 },
+          label: name,
+        });
+      }
+    }
+    this.stars.commit();
+    return landmarks;
   }
 
   dispose() {

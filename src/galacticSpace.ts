@@ -8,6 +8,13 @@ export const LIGHT_YEARS_PER_UNIT = 50;
 export const GALAXY_RADIUS = 1000;
 export const GALAXY_DIAMETER_LY = 2 * GALAXY_RADIUS * LIGHT_YEARS_PER_UNIT;
 
+/** A gently warped midplane shared by the chart and its diffuse stellar light. */
+export function diskElevation(x: number, y: number) {
+  const radius = Math.hypot(x, y) / GALAXY_RADIUS;
+  const bend = Math.min(1.4, radius * radius);
+  return bend * (19 * Math.sin(x * 0.0058) + 12 * Math.sin(y * 0.007));
+}
+
 const TAU = Math.PI * 2;
 
 function randomSource(seed: number) {

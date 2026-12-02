@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   RESOURCES,
+  SIMULATION_VERSION,
   createSimulation,
   dispatchShip,
   emptyCargo,
@@ -46,9 +47,10 @@ function rebaseLedger(sim: Simulation) {
   };
 }
 /** Turn off unrelated production, traffic, and material consumption to observe one shipment. */
-function isolatedSimulation(): Simulation {
+function isolatedSimulation(withColony = false): Simulation {
   const sim = createSimulation(7);
   sim.nextAutonomy = 1e12;
+  if (withColony) tick(sim, 22);
   sim.ships = [];
   for (const star of sim.stars) {
     star.haulers = [];
@@ -342,7 +344,7 @@ function removePlanetaryFields(sim: Simulation): unknown {
 
 // Interstellar vessels depart from and arrive at explicit world orbits; cargo receipts use that same load.
 {
-  const sim = isolatedSimulation();
+  const sim = isolatedSimulation(true);
   const origin = sim.stars[0];
   const destination = sim.stars.find(
     (s) => s.owner === origin.owner && s.id !== origin.id,
@@ -409,7 +411,7 @@ function removePlanetaryFields(sim: Simulation): unknown {
   const legacy = removePlanetaryFields(original);
   const migrated = loadSimulation(JSON.stringify(legacy));
   assert.ok(migrated);
-  assert.equal(migrated.version, 3);
+  assert.equal(migrated.version, SIMULATION_VERSION);
   assert.equal(migrated.year, original.year);
   assert.equal(migrated.rng, original.rng);
   assert.deepEqual(materialLocations(migrated), materialLocations(original));
@@ -443,7 +445,7 @@ function removePlanetaryFields(sim: Simulation): unknown {
   assertConserved(oneStep);
 }
 
-// The browser persistence wrapper accepts v1 records and writes the upgraded v3 schema.
+// The browser persistence wrapper accepts legacy records and writes the current schema.
 {
   const storage = new Map<string, string>();
   const descriptor = Object.getOwnPropertyDescriptor(
@@ -468,8 +470,8 @@ function removePlanetaryFields(sim: Simulation): unknown {
     assert.deepEqual(materialLocations(loaded), materialLocations(source));
     assert.ok(saveGame(loaded));
     const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
-    assert.equal(saved.version, 3);
-    assert.equal(saved.sim.version, 3);
+    assert.equal(saved.version, SIMULATION_VERSION);
+    assert.equal(saved.sim.version, SIMULATION_VERSION);
     assert.deepEqual(loadGame(), loaded);
     const first = surveySystem(
       loaded,

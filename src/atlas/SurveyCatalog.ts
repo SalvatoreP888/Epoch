@@ -149,17 +149,45 @@ export function* surveySourcesInView(
   bounds: { left: number; right: number; top: number; bottom: number },
 ) {
   const data = catalog(seed);
-  for (let cy = Math.floor(bounds.top / CELL); cy <= Math.floor(bounds.bottom / CELL); cy++)
-    for (let cx = Math.floor(bounds.left / CELL); cx <= Math.floor(bounds.right / CELL); cx++)
+  for (
+    let cy = Math.floor(bounds.top / CELL);
+    cy <= Math.floor(bounds.bottom / CELL);
+    cy++
+  )
+    for (
+      let cx = Math.floor(bounds.left / CELL);
+      cx <= Math.floor(bounds.right / CELL);
+      cx++
+    )
       for (const index of data.cells.get(cellKey(cx, cy)) ?? []) {
-        const x = data.x[index], y = data.y[index];
-        if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) continue;
-        yield {
-          id: "survey-" + index,
-          name: designation(index),
-          x,
-          y,
-          color: families[data.spectral[index]].color,
-        };
+        const x = data.x[index],
+          y = data.y[index];
+        if (
+          x < bounds.left ||
+          x > bounds.right ||
+          y < bounds.top ||
+          y > bounds.bottom
+        )
+          continue;
+        yield surveySource(data, index);
       }
+}
+
+function surveySource(data: ReturnType<typeof catalog>, index: number) {
+  return {
+    index,
+    id: "survey-" + index,
+    name: designation(index),
+    x: data.x[index],
+    y: data.y[index],
+    color: families[data.spectral[index]].color,
+  };
+}
+
+export type SurveySource = ReturnType<typeof surveySource>;
+
+export function* surveySources(seed: number) {
+  const data = catalog(seed);
+  for (let index = 0; index < SURVEY_CAPACITY; index++)
+    yield surveySource(data, index);
 }

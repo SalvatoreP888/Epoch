@@ -10,6 +10,7 @@ import {
   Crosshair,
   FlaskConical,
   Fuel,
+  Flag,
   Globe2,
   Layers3,
   Leaf,
@@ -49,9 +50,11 @@ import type {
   AtlasLevel,
   AtlasTarget,
   AtlasNavigation,
+  ChartLayer,
   GalaxyBand,
   Point,
 } from "./atlas/types";
+import { defaultChartInclination } from "./atlas/types";
 import {
   createSimulation,
   surveySystem,
@@ -65,12 +68,13 @@ import {
   distanceLY,
   shipSpeed,
 } from "./sim";
-import type { CrossingOutcome, Ship, Simulation } from "./sim";
+import type { CrossingOutcome, Intervention, Ship, Simulation } from "./sim";
 import {
   loadGame,
   saveGame,
   formatPopulation,
   formatTonnes,
+  randomGalaxySeed,
 } from "./persistence";
 
 const numberFormat = new Intl.NumberFormat("en-US");
@@ -80,9 +84,44 @@ function lightYears(value: number) {
     : `${value.toLocaleString("en-US", { maximumFractionDigits: value < 10 ? 2 : 1 })} ly`;
 }
 
-type Tool = "observe" | "seed" | "enrich" | "supernova";
+type Tool = "observe" | Intervention;
 type Modal = "help" | "settings" | "system" | "dispatch" | null;
 const compactLayout = "(max-width: 820px)";
+const godTools = {
+  observe: {
+    name: "Observe",
+    description: "Let the universe unfold",
+    prompt: "",
+    icon: Crosshair,
+  },
+  seed: {
+    name: "Spawn alien empire",
+    description: "Found an alien civilization in unclaimed space",
+    prompt: "Choose an unclaimed system",
+    icon: Orbit,
+  },
+  independence: {
+    name: "Grant independence",
+    description: "Give a colony its own government",
+    prompt: "Choose a colony to make independent",
+    icon: Flag,
+  },
+  enrich: {
+    name: "Enrich world",
+    description: "Replenish mineral reserves",
+    prompt: "Choose a system to enrich",
+    icon: Sparkles,
+  },
+  supernova: {
+    name: "Trigger supernova",
+    description: "Destroy a system and its cargo",
+    prompt: "Choose a system for the supernova",
+    icon: Zap,
+  },
+} satisfies Record<
+  Tool,
+  { name: string; description: string; prompt: string; icon: typeof Crosshair }
+>;
 const resourceIcon = {
   ore: Box,
   metal: Layers3,
@@ -109,10 +148,8 @@ export default function App() {
   const detailsButton = useRef<HTMLButtonElement>(null);
   const godButton = useRef<HTMLButtonElement>(null);
   const [shipCameraReset, setShipCameraReset] = useState(0);
-  const [layer, setLayer] = useState<"political" | "logistics" | "resources">(
-    "political",
-  );
-  const [inclination, setInclination] = useState(24);
+  const [layer, setLayer] = useState<ChartLayer>("political");
+  const [inclination, setInclination] = useState(defaultChartInclination);
   const [tool, setTool] = useState<Tool>("observe");
   const [toolsOpen, setToolsOpen] = useState(false);
   const [focusKey, setFocusKey] = useState(0);
@@ -160,7 +197,7 @@ export default function App() {
   });
   const fleetScroll = useRef(0);
   const fleetReturn = useRef<string | null>(null);
-  const [newSeed, setNewSeed] = useState(String(sim.seed));
+  const [newSeed, setNewSeed] = useState("");
   const [shipOrigin, setShipOrigin] = useState("sol");
   const [shipDestination, setShipDestination] = useState("");
   const [shipKind, setShipKind] = useState<"freighter" | "colony" | "warship">(
@@ -555,21 +592,20 @@ export default function App() {
     setMobileInspector(false);
   };
   const godAction = (id: string) => {
-    chooseStar(id);
     if (!sandbox || tool === "observe") return;
-    const r = intervene(sim, id, tool as "seed" | "enrich" | "supernova");
+    chooseStar(id);
+    const r = intervene(sim, id, tool);
     notice(r.message);
     force();
-    setTool("observe");
+    if (r.ok) setTool("observe");
   };
   const openDispatch = (origin = "sol") => {
     setShipOrigin(origin);
+    const owner = sim.stars.find((star) => star.id === origin)?.owner;
+    const friendly = sim.stars.find((star) => star.id !== origin && star.owner === owner && !star.destroyed);
+    if (!friendly && shipKind === "freighter") setShipKind("colony");
     setShipDestination(
-      sim.stars.find(
-        (s) =>
-          s.id !== origin &&
-          s.owner === sim.stars.find((x) => x.id === origin)?.owner,
-      )?.id || sim.stars.find((s) => s.id !== origin)!.id,
+      friendly?.id || sim.stars.find((s) => s.id !== origin)!.id,
     );
     openDialog("dispatch");
   };
@@ -586,7 +622,7 @@ export default function App() {
         : "Could not save: browser storage is unavailable.",
     );
   const reset = () => {
-    const n = Number(newSeed);
+    const n = newSeed.trim() ? Number(newSeed) : randomGalaxySeed();
     if (!Number.isFinite(n)) {
       notice("Enter a numerical galaxy seed.");
       return;
@@ -595,6 +631,8 @@ export default function App() {
     setSim(next);
     simRef.current = next;
     setSelectedId("sol");
+    setFactionId(0);
+    setNewSeed("");
     setView("Galaxy");
     setPaused(false);
     setFocusKey((k) => k + 1);
@@ -614,6 +652,11 @@ export default function App() {
   const localShips = sim.ships.filter(
     (s) => s.origin === selected.id || s.destination === selected.id,
   );
+  const canApplyToolHere =
+    (tool === "seed" && selected.owner < 0 && !selected.destroyed) ||
+    (tool === "independence" &&
+      selected.owner >= 0 &&
+      !sim.factions.some((faction) => faction.home === selectedId));
   const yearsLabel = (n: number) =>
     `${n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 1 : 0 })} yr`;
   const origin = sim.stars.find((s) => s.id === shipOrigin);
@@ -645,6 +688,12 @@ export default function App() {
   }, [shipOrigin, shipKind, modal]);
 
   const observeSystem = (id: string) => navigate("system", id);
+  function trackShip(ship: Ship) {
+    follow(
+      { kind: "ship", id: ship.id, label: ship.name, x: 0, y: 0, r: 0 },
+      ship.origin,
+    );
+  }
   function switchView(next: View) {
     if (shipViewId) restoreChart();
     setFollowId(null);
@@ -728,6 +777,7 @@ export default function App() {
                 onSelect={chooseStar}
                 onResolveStar={resolveStar}
                 inclination={inclination}
+                onInclination={setInclination}
                 layer={layer}
                 focusKey={focusKey}
                 shipCameraReset={shipCameraReset}
@@ -751,7 +801,9 @@ export default function App() {
                       className="obs-chart-heading obs-ship-heading"
                       data-atlas-obstacle
                     >
-                      <div className="obs-chart-location">Exterior camera</div>
+                      <div className="obs-chart-location">
+                        Deep-space exterior
+                      </div>
                       <h1 tabIndex={-1}>{viewedShip.name}</h1>
                       <p>
                         {
@@ -832,7 +884,10 @@ export default function App() {
                     onSystem={observeSystem}
                     details={detailsControl}
                     onZoom={zoomCamera}
-                    onReset={() => navigate("galaxy")}
+                    onReset={() => {
+                      setInclination(defaultChartInclination);
+                      navigate("galaxy");
+                    }}
                   />
                 )}
                 {!viewedShip &&
@@ -853,98 +908,65 @@ export default function App() {
                     />
                   )}
                 {!viewedShip && sandbox && (
-                  <div
-                    className={"god-toolbar depth-" + exploration.level}
-                    data-atlas-obstacle
-                  >
+                  <div className="god-toolbar" data-atlas-obstacle>
                     <button
                       ref={godButton}
                       className={"god-trigger " + (toolsOpen ? "active" : "")}
+                      aria-label={tool === "observe" ? "God tools" : godTools[tool].name}
                       aria-expanded={toolsOpen}
                       onClick={() => {
                         setMapMenu(null);
                         setToolsOpen(!toolsOpen);
                       }}
                     >
-                      <Sparkles size={15} />
+                      <Sparkles size={15} aria-hidden="true" />
                       <span>
-                        {tool === "observe"
-                          ? "God tools"
-                          : tool === "seed"
-                            ? "Seed civilization"
-                            : tool === "enrich"
-                              ? "Enrich reserves"
-                              : "Supernova"}
+                        {tool === "observe" ? "God tools" : godTools[tool].name}
                       </span>
-                      <ChevronDown size={12} />
+                      <ChevronDown size={12} aria-hidden="true" />
                     </button>
                     {toolsOpen && (
                       <div className="god-menu" data-atlas-obstacle>
-                        <div className="micro-heading">
-                          CHANGE THE COURSE OF HISTORY
-                        </div>
-                        {(
-                          [
-                            {
-                              id: "observe",
-                              name: "Observe",
-                              desc: "Let the universe unfold",
-                              icon: Crosshair,
-                            },
-                            {
-                              id: "seed",
-                              name: "Seed civilization",
-                              desc: "Bring life to an unclaimed system",
-                              icon: Leaf,
-                            },
-                            {
-                              id: "enrich",
-                              name: "Enrich world",
-                              desc: "Replenish finite mineral reserves",
-                              icon: Sparkles,
-                            },
-                            {
-                              id: "supernova",
-                              name: "Trigger supernova",
-                              desc: "Destroy a system and its cargo",
-                              icon: Zap,
-                            },
-                          ] as const
-                        ).map((t) => (
-                          <button
-                            key={t.id}
-                            onClick={() => {
-                              setTool(t.id);
-                              setToolsOpen(false);
-                            }}
-                          >
-                            <t.icon size={17} />
-                            <span>
-                              <b>{t.name}</b>
-                              <small>{t.desc}</small>
-                            </span>
-                            {tool === t.id && <Check size={14} />}
-                          </button>
-                        ))}
+                        {(Object.keys(godTools) as Tool[]).map((id) => {
+                          const { name, description, icon: Icon } = godTools[id];
+                          return (
+                            <button
+                              key={id}
+                              onClick={() => {
+                                setTool(id);
+                                setToolsOpen(false);
+                              }}
+                            >
+                              <Icon size={17} aria-hidden="true" />
+                              <span>
+                                <b>{name}</b>
+                                <small>{description}</small>
+                              </span>
+                              {tool === id && <Check size={14} aria-hidden="true" />}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
                 )}
-                {sandbox && tool !== "observe" && (
+                {!viewedShip && sandbox && !toolsOpen && tool !== "observe" && (
                   <div
                     data-atlas-obstacle
                     className={
                       "tool-banner " + (tool === "supernova" ? "danger" : "")
                     }
                   >
-                    <Sparkles size={14} />
-                    Select a system to{" "}
-                    {tool === "seed"
-                      ? "seed a civilization"
-                      : tool === "enrich"
-                        ? "enrich its reserves"
-                        : "trigger a supernova"}
-                    .{" "}
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>{godTools[tool].prompt}.</span>
+                    {canApplyToolHere && (
+                      <button
+                        aria-label={`${godTools[tool].name} in ${selected.name}`}
+                        onClick={() => godAction(selectedId)}
+                      >
+                        Use here
+                      </button>
+                    )}
                     <button onClick={() => setTool("observe")}>
                       Cancel <X size={12} />
                     </button>
@@ -1002,10 +1024,14 @@ export default function App() {
               selectedId={factionId}
               onSelect={setFactionId}
               onLocate={observeSystem}
+              onMap={() => {
+                setLayer("diplomacy");
+                navigate("galaxy");
+              }}
             />
           )}
           {view === "Chronicle" && (
-            <Chronicle sim={sim} onLocate={observeSystem} />
+            <Chronicle sim={sim} onLocate={observeSystem} onTrack={trackShip} />
           )}
           {view === "Logistics" && (
             <Fleets
@@ -1019,19 +1045,7 @@ export default function App() {
               onInspect={openShip}
               onLocate={observeSystem}
               onDispatch={sandbox ? () => openDispatch() : undefined}
-              onTrack={(ship) =>
-                follow(
-                  {
-                    kind: "ship",
-                    id: ship.id,
-                    label: ship.name,
-                    x: 0,
-                    y: 0,
-                    r: 0,
-                  },
-                  ship.origin,
-                )
-              }
+              onTrack={trackShip}
             />
           )}
           {view === "Research" && (
@@ -1109,9 +1123,9 @@ export default function App() {
                   <span>
                     <b>Explore the atlas</b>
                     <p>
-                      Drag to pan the galaxy or orbit a system or planet. Scroll
-                      or pinch to zoom. Choose a scale or double-click a star to
-                      approach it. Search for named stars and survey systems.
+                      Drag to pan the galaxy. Right-drag or use Tilt galaxy to
+                      see the disk from another angle. Scroll or pinch to zoom.
+                      Double-click a catalogued star to enter its system.
                     </p>
                   </span>
                 </div>
@@ -1130,9 +1144,9 @@ export default function App() {
                   <span>
                     <b>Follow a crossing</b>
                     <p>
-                      Choose Track route in Fleets to follow a ship on the
-                      chart. Choose Inspect ship to orbit its hull and read its
-                      flight plan.
+                      Choose Hyperlanes in Map layers to see the network. Scroll
+                      in over a ship marker or choose Inspect ship in Fleets to
+                      orbit its hull in deep space.
                     </p>
                   </span>
                 </div>
@@ -1155,7 +1169,7 @@ export default function App() {
                     <p>
                       In Observer mode, Sol develops faster drives
                       automatically. Enable sandbox controls in Settings to
-                      dispatch vessels, fund research or intervene.
+                      grant independence, spawn alien empires or dispatch fleets.
                     </p>
                   </span>
                 </div>
@@ -1262,18 +1276,23 @@ export default function App() {
               </div>
               <div className="settings-block">
                 <h3>Generate a new galaxy</h3>
-                <p>This replaces the current universe and its saved history.</p>
+                <p>
+                  Every new galaxy begins with humanity in Sol. Leave the seed
+                  blank for a new history, or enter a seed to replay it.
+                </p>
                 <label htmlFor="seed-input">PROCEDURAL SEED</label>
                 <input
                   id="seed-input"
                   value={newSeed}
                   onChange={(e) => setNewSeed(e.target.value)}
                   type="number"
+                  placeholder="Random seed"
                 />
                 <button className="primary-button full-width" onClick={reset}>
                   <RotateCcw size={15} />
                   Begin a new epoch
                 </button>
+                <p>Beginning a new epoch replaces the current save.</p>
               </div>
             </>
           )}

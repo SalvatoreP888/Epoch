@@ -32,6 +32,7 @@ import type { AtlasLevel, AtlasNavigation, AtlasTarget } from "./types";
 import FlightProfile, { VesselMark } from "./FlightProfile";
 import StellarPortrait from "./StellarPortrait";
 import { eta, playbackEta } from "../observatory/time";
+import { tradeLegNames } from "../diplomacy";
 
 interface Props {
   sim: Simulation;
@@ -350,7 +351,9 @@ export default function AtlasInspector({
           <p>
             {carrier
               ? sh
-                ? `${sh.kind} · Interstellar flight`
+                ? sh.trade
+                  ? "Interstellar trade freighter"
+                  : `${sh.kind} · Interstellar flight`
                 : `${h?.mode} transport`
               : f
                 ? `${selectedFacilityWorld?.name} · ${f.location} facility`
@@ -402,6 +405,31 @@ export default function AtlasInspector({
                     </p>
                   )}
                 </div>
+                {sh?.trade && (
+                  <section
+                    className="obs-trade-terms"
+                    aria-label="Trade agreement"
+                  >
+                    <Section>Trade agreement</Section>
+                    <p>{tradeLegNames[sh.trade.leg]}</p>
+                    <dl>
+                      <div>
+                        <dt>Offered cargo</dt>
+                        <dd>
+                          {sh.trade.quantity} kt{" "}
+                          {resourceLabels[sh.trade.offered].toLowerCase()}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Agreed return cargo</dt>
+                        <dd>
+                          {sh.trade.quantity} kt{" "}
+                          {resourceLabels[sh.trade.requested].toLowerCase()}
+                        </dd>
+                      </div>
+                    </dl>
+                  </section>
+                )}
                 <Section>Cargo manifest</Section>
                 <Stockpile inventory={carrier.cargo} />
                 {sh &&

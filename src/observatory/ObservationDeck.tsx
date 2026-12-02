@@ -21,6 +21,15 @@ export default function ObservationDeck({
   onFaction: (id: number) => void;
   onChronicle: () => void;
 }) {
+  const latestDiplomacy = sim.relations.reduce<
+    Simulation["events"][number] | undefined
+  >(
+    (latest, relation) =>
+      (relation.latest?.id ?? -1) > (latest?.id ?? -1)
+        ? relation.latest
+        : latest,
+    undefined,
+  );
   return (
     <aside className="obs-deck" aria-label="Observation deck">
       <div className="obs-deck-title">
@@ -51,6 +60,16 @@ export default function ObservationDeck({
       >
         <Telescope size={18} /> Inspect system
       </button>
+      {latestDiplomacy && (
+        <section className="obs-deck-section">
+          <h3>Diplomacy</h3>
+          <EventTimeline
+            events={[latestDiplomacy]}
+            onLocate={onSystem}
+            compact
+          />
+        </section>
+      )}
       <section className="obs-deck-section">
         <h3>Civilizations</h3>
         <FactionList sim={sim} onSelect={onFaction} />
@@ -62,7 +81,9 @@ export default function ObservationDeck({
           </button>
         </h3>
         <EventTimeline
-          events={sim.events.slice(0, 2)}
+          events={sim.events
+            .filter((event) => event.id !== latestDiplomacy?.id)
+            .slice(0, 2)}
           onLocate={onSystem}
           compact
         />

@@ -1,5 +1,20 @@
 /** Long-horizon galaxy simulation. All material moves through explicit inventories. */
 import {
+  canExport,
+  diplomaticRangeYears,
+  freighterSupplies,
+  initialRelations,
+  newRelation,
+  offerFor,
+  relationFor,
+  type DiplomaticEvent,
+  type FactionRelation,
+  type MilitaryOrder,
+  type RelationStatus,
+  type TradeOffer,
+  type TradeVoyage,
+} from "./diplomacy";
+import {
   LIGHT_YEARS_PER_UNIT,
   LEGACY_SYSTEM_COUNT,
   PRIMARY_SYSTEM_COUNT,
@@ -54,9 +69,12 @@ export const resourceUnits: Record<Resource, string> = {
 };
 export type FacilityKind = "mine" | "refinery" | "farm" | "port" | "lab";
 export type ShipKind = "freighter" | "colony" | "warship";
+export type Intervention = "seed" | "independence" | "enrich" | "supernova";
 export type EventType =
   | "logistics"
+  | "diplomacy"
   | "colony"
+  | "founding"
   | "conflict"
   | "research"
   | "god"
@@ -110,6 +128,7 @@ export interface Star {
   type: string;
   planets: number;
   population: number;
+  humanShare: number;
   stocks: Cargo;
   facilities: Facility[];
   haulers: Hauler[];
@@ -119,6 +138,7 @@ export interface Star {
   destroyed: boolean;
   worlds: World[];
   receipts: CargoReceipt[];
+  settlement?: { factionId: number; originId: string; event: SimEvent };
 }
 export interface Faction {
   id: number;
@@ -127,6 +147,9 @@ export interface Faction {
   description: string;
   home: string;
   disposition: string;
+  lineage: "human" | "alien";
+  drive?: number;
+  founding?: { parentId?: number; event: SimEvent };
 }
 export interface Ship {
   id: string;
@@ -139,12 +162,15 @@ export interface Ship {
   progress: number;
   totalYears: number;
   population: number;
+  humanShare: number;
   health: number;
   originWorld: number;
   destinationWorld: number;
   departureYear: number;
   arrivalYear: number;
   route: InterstellarRoute;
+  trade?: TradeVoyage;
+  militaryOrder?: MilitaryOrder;
 }
 export interface SimEvent {
   id: number;
@@ -153,6 +179,7 @@ export interface SimEvent {
   message: string;
   starId?: string;
   phenomenon?: "nova" | "settlement" | "engagement" | "enrichment";
+  diplomacy?: DiplomaticEvent;
 }
 export interface Tech {
   id: string;
@@ -165,13 +192,15 @@ export interface Tech {
   description: string;
   cruiseSpeed?: number;
 }
+export const SIMULATION_VERSION = 5;
 export interface Simulation {
-  version: 3;
+  version: typeof SIMULATION_VERSION;
   seed: number;
   rng: number;
   year: number;
   stars: Star[];
   factions: Faction[];
+  relations: FactionRelation[];
   ships: Ship[];
   events: SimEvent[];
   techs: Tech[];
@@ -216,7 +245,7 @@ export const distanceLY = (
   b: Pick<Star, "x" | "y">,
 ) => Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
 export function shipSpeed(sim: Simulation, owner = 0): number {
-  if (owner !== 0) return 0.23;
+  if (owner !== 0) return sim.factions[owner]?.drive ?? 0.23;
   return sim.techs.reduce(
     (speed, tech) => tech.cruiseSpeed && sim.research.completed.includes(tech.id)
       ? Math.max(speed, tech.cruiseSpeed)
@@ -277,16 +306,20 @@ function log(
   message: string,
   starId?: string,
   phenomenon?: SimEvent["phenomenon"],
+  diplomacy?: DiplomaticEvent,
 ) {
-  sim.events.unshift({
+  const event: SimEvent = {
     id: sim.nextId++,
     year: sim.year,
     type,
     message,
     ...(starId && { starId }),
     ...(phenomenon && { phenomenon }),
-  });
+    ...(diplomacy && { diplomacy }),
+  };
+  sim.events.unshift(event);
   if (sim.events.length > 120) sim.events.length = 120;
+  return event;
 }
 function facilities(id: string, developed = false): Facility[] {
   const result: Array<Omit<Facility, "worldIndex" | "location">> = [
@@ -608,6 +641,7 @@ export function createUnclaimedSystem(seed: number, data: SurveySystem): Star {
     regionName: data.regionName ?? "Outer Survey",
     owner: -1,
     population: 0,
+    humanShare: 0,
     defense: 0,
     destroyed: false,
     facilities: [],
@@ -739,7 +773,7 @@ function addOuterBeacons(sim: Simulation) {
 
 export function createSimulation(seed = 7): Simulation {
   const sim: Simulation = {
-    version: 3,
+    version: SIMULATION_VERSION,
     seed,
     rng: seed,
     year: 2200,
@@ -750,38 +784,13 @@ export function createSimulation(seed = 7): Simulation {
         name: "Terran Union",
         color: "#8bc5b1",
         description:
-          "The first diaspora. Patient, industrial, and bound to their homeworld.",
+          "Humanity’s first interstellar civilization, founded in the Solar System.",
         home: "sol",
         disposition: "Expansionist",
-      },
-      {
-        id: 1,
-        name: "Ashen Directorate",
-        color: "#cf9b65",
-        description:
-          "A militarized frontier society, forged in the foundries of Arcturus.",
-        home: "arcturus",
-        disposition: "Militarist",
-      },
-      {
-        id: 2,
-        name: "Veyran Collective",
-        color: "#a09ac8",
-        description:
-          "Independent habitats united by science and shared memory.",
-        home: "vega",
-        disposition: "Scientific",
-      },
-      {
-        id: 3,
-        name: "Verdant Assembly",
-        color: "#99ac77",
-        description:
-          "Ecological engineers seeking to seed life among the stars.",
-        home: "tau-ceti",
-        disposition: "Cooperative",
+        lineage: "human",
       },
     ],
+    relations: [],
     ships: [],
     events: [],
     techs: technologies(),
@@ -895,33 +904,26 @@ export function createSimulation(seed = 7): Simulation {
     "Unukalhai",
   ];
   for (let i = 0; i < LEGACY_SYSTEM_COUNT; i++) {
-    const homeIdx = i < 4 ? i : i < 24 ? (i - 4) % 4 : -1;
     const id = i < 4 ? ["sol", "arcturus", "vega", "tau-ceti"][i] : `star-${i}`;
-    const owned = homeIdx >= 0;
-    const developed = i < 4;
+    const home = i === 0;
     const star: Star = {
       id,
       name: names[i],
       ...initialLocation(seed, i),
-      owner: homeIdx,
+      owner: home ? 0 : -1,
       type:
         i === 0
           ? stellarTypes[0]
           : stellarTypes[Math.floor(rnd(sim) * stellarTypes.length)],
       planets: i === 0 ? 8 : 1 + Math.floor(rnd(sim) * 9),
-      population: owned
-        ? i === 0
-          ? 8400
-          : developed
-            ? 1500 + rnd(sim) * 2400
-            : 40 + rnd(sim) * 420
-        : 0,
+      population: home ? 8400 : 0,
+      humanShare: home ? 1 : 0,
       stocks: emptyCargo(),
-      facilities: owned ? facilities(id, developed) : [],
+      facilities: home ? facilities(id, true) : [],
       haulers: [],
       richness: 0.65 + rnd(sim) * 1.2,
       habitability: i === 0 ? 0.96 : 0.12 + rnd(sim) * 0.85,
-      defense: owned ? (developed ? 125 : 35) : 0,
+      defense: home ? 125 : 0,
       destroyed: false,
       worlds: [],
       receipts: [],
@@ -932,55 +934,32 @@ export function createSimulation(seed = 7): Simulation {
     sim.stars.push(star);
   }
   addOuterBeacons(sim);
-  // The first view is an inhabited galaxy, with cargo already physically aboard vessels.
-  for (let f = 0; f < 4; f++) {
-    const owned = sim.stars.filter((s) => s.owner === f);
-    dispatchShip(sim, owned[0].id, owned[1].id, "freighter");
-    dispatchShip(sim, owned[2].id, owned[0].id, "freighter");
-  }
-  sim.ships.forEach((ship, i) => {
-    ship.progress = 0.12 + (i % 4) * 0.17;
-    const origin = sim.stars.find((s) => s.id === ship.origin)!,
-      destination = sim.stars.find((s) => s.id === ship.destination)!;
-    Object.assign(
-      ship,
-      routeFields(
-        sim,
-        origin,
-        destination,
-        sim.year - ship.progress * ship.totalYears,
-        ship.totalYears,
-      ),
-    );
-  });
-  // Existing inhabited systems already have finite loads in their local freight network.
-  for (const star of sim.stars.filter((s) => s.owner >= 0)) {
-    const byKind = (kind: FacilityKind) =>
-      star.facilities.find((f) => f.kind === kind)!;
-    startHauler(sim, star, byKind("mine"), byKind("refinery"), ["ore"], 180);
-    startHauler(sim, star, byKind("refinery"), byKind("port"), [
+  const sol = sim.stars[0];
+  dispatchShip(sim, sol.id, sim.stars[4].id, "colony");
+  const byKind = (kind: FacilityKind) =>
+    sol.facilities.find((f) => f.kind === kind)!;
+  startHauler(sim, sol, byKind("mine"), byKind("refinery"), ["ore"], 180);
+  startHauler(sim, sol, byKind("refinery"), byKind("port"), [
       "metal",
       "fuel",
-    ]);
-    startHauler(sim, star, byKind("farm"), byKind("port"), ["food"], 1800);
-    star.haulers.forEach((h, i) => {
-      h.progress = 0.18 + i * 0.19;
-      h.departureYear = sim.year - h.progress * h.totalYears;
-      h.arrivalYear = h.departureYear + h.totalYears;
-      h.originPhase = worldPhase(star.worlds[h.originWorld], h.departureYear);
-      h.destinationPhase = worldPhase(
-        star.worlds[h.destinationWorld],
-        h.arrivalYear,
-      );
-    });
-    star.stocks = getInventory(star);
-  }
+  ]);
+  startHauler(sim, sol, byKind("farm"), byKind("port"), ["food"], 1800);
+  sol.haulers.forEach((h, i) => {
+    h.progress = 0.18 + i * 0.19;
+    h.departureYear = sim.year - h.progress * h.totalYears;
+    h.arrivalYear = h.departureYear + h.totalYears;
+    h.originPhase = worldPhase(sol.worlds[h.originWorld], h.departureYear);
+    h.destinationPhase = worldPhase(sol.worlds[h.destinationWorld], h.arrivalYear);
+  });
+  sol.stocks = getInventory(sol);
   sim.events = [];
-  log(
+  const beginning = log(
     sim,
-    "system",
-    "The Long Dawn begins. Four civilizations look toward the stars.",
+    "founding",
+    "The Long Dawn begins in Sol, the birthplace of humanity.",
+    sol.id,
   );
+  sim.factions[0].founding = { event: beginning };
   log(
     sim,
     "research",
@@ -990,7 +969,7 @@ export function createSimulation(seed = 7): Simulation {
   log(
     sim,
     "logistics",
-    `${sim.ships[0].name} departed Sol on its first interstellar crossing.`,
+    `${sim.ships[0].name} departed Sol for Proxima Centauri on humanity’s first colony voyage.`,
     "sol",
   );
   sim.ledger = {
@@ -1000,11 +979,146 @@ export function createSimulation(seed = 7): Simulation {
   };
   return sim;
 }
+
+const shipSupplies: Record<ShipKind, Cargo> = {
+  freighter: cargo(freighterSupplies),
+  colony: cargo({ metal: 220, fuel: 100, food: 140 }),
+  warship: cargo({ metal: 190, fuel: 90 }),
+};
+const crossingCrew = 0.0004;
+const populationReserve = 0.01;
+
+function passengersFor(sim: Simulation, owner: number, kind: ShipKind) {
+  if (kind !== "colony") return crossingCrew;
+  return owner === 0 && sim.research.completed.includes("generation-ships")
+    ? 0.8
+    : 0.2;
+}
+
+function operatingPort(star: Star | undefined) {
+  if (star && !star.destroyed && star.owner >= 0)
+    return star.facilities.find((facility) => facility.kind === "port");
+}
+
+function recordDiplomacy(
+  sim: Simulation,
+  relation: FactionRelation,
+  kind: DiplomaticEvent["kind"],
+  message: string,
+  starId?: string,
+  shipId?: string,
+) {
+  const event = log(sim, "diplomacy", message, starId, undefined, {
+    factions: relation.factions,
+    kind,
+    ...(shipId && { shipId }),
+  });
+  relation.latest = event;
+  return event;
+}
+
+function rememberPorts(
+  relation: FactionRelation,
+  origin: Star,
+  destination: Star,
+) {
+  relation.ports =
+    origin.owner === relation.factions[0]
+      ? [origin.id, destination.id]
+      : [destination.id, origin.id];
+}
+
+function changeRelation(
+  sim: Simulation,
+  relation: FactionRelation,
+  status: RelationStatus,
+  message: string,
+  starId?: string,
+  shipId?: string,
+) {
+  relation.status = status;
+  relation.sinceYear = sim.year;
+  if (status === "war") relation.battles = 0;
+  if (status === "truce" || status === "neutral") {
+    relation.pressure = 0;
+    delete relation.lastIncident;
+  }
+  relation.lastChange = recordDiplomacy(
+    sim,
+    relation,
+    status,
+    message,
+    starId,
+    shipId,
+  );
+}
+
+function launchVessel(
+  sim: Simulation,
+  origin: Star,
+  destination: Star,
+  terminal: Facility,
+  launch: Pick<
+    Ship,
+    "kind" | "cargo" | "population" | "trade" | "militaryOrder"
+  >,
+) {
+  for (const resource of RESOURCES)
+    terminal.inventory[resource] -= launch.cargo[resource];
+  const id = sim.nextId++;
+  const names = [
+    "Wayfarer",
+    "Peregrine",
+    "Long Horizon",
+    "Endeavour",
+    "Pale Fire",
+    "Odyssey",
+    "Meridian",
+    "Albatross",
+    "Venture",
+    "Far Shore",
+  ];
+  const totalYears = travelYears(sim, origin, destination);
+  const faction = sim.factions[origin.owner];
+  const prefix = faction.id === 0
+    ? "TSS"
+    : faction.name.split(" ").slice(0, 2).map((word) => word[0]).join("") + "S";
+  const ship: Ship = {
+    ...launch,
+    id: `ship-${id}`,
+    name: `${prefix} ${names[id % names.length]}`,
+    origin: origin.id,
+    destination: destination.id,
+    owner: origin.owner,
+    cargo: { ...launch.cargo },
+    progress: 0,
+    totalYears,
+    health: 100,
+    humanShare: origin.humanShare,
+    ...routeFields(sim, origin, destination, sim.year, totalYears),
+  };
+  origin.population -= ship.population;
+  syncWorlds(origin);
+  sim.ships.push(ship);
+  origin.stocks = getInventory(origin);
+  return ship;
+}
+
 export function dispatchShip(
   sim: Simulation,
   originId: string,
   destinationId: string,
   kind: ShipKind = "freighter",
+): ActionResult {
+  return dispatch(sim, originId, destinationId, kind, "deliberate");
+}
+
+function dispatch(
+  sim: Simulation,
+  originId: string,
+  destinationId: string,
+  kind: ShipKind,
+  intent: "deliberate" | "autonomous",
 ): ActionResult {
   const origin = sim.stars.find((s) => s.id === originId),
     destination = sim.stars.find((s) => s.id === destinationId);
@@ -1031,23 +1145,24 @@ export function dispatchShip(
     (destination.owner < 0 || destination.owner === origin.owner)
   )
     return { ok: false, message: "Warships must target another civilization." };
-  const port = origin.facilities.find((f) => f.kind === "port");
+  const relation =
+    kind === "warship"
+      ? relationFor(sim, origin.owner, destination.owner)
+      : undefined;
+  if (
+    kind === "warship" &&
+    (!relation || (intent === "autonomous" && relation.status !== "war"))
+  )
+    return {
+      ok: false,
+      message: "This military crossing requires an active war.",
+    };
+  const port = operatingPort(origin);
   if (!port)
     return { ok: false, message: "This system has no orbital terminal." };
-  const requirements: Cargo =
-    kind === "colony"
-      ? cargo({ metal: 220, fuel: 100, food: 140 })
-      : kind === "warship"
-        ? cargo({ metal: 190, fuel: 90 })
-        : cargo({ metal: 100, fuel: 45, food: 50 });
-  const passengers =
-    kind === "colony"
-      ? sim.research.completed.includes("generation-ships") &&
-        origin.owner === 0
-        ? 0.8
-        : 0.2
-      : 0.0004;
-  if (origin.population < passengers + 0.01)
+  const requirements = shipSupplies[kind];
+  const passengers = passengersFor(sim, origin.owner, kind);
+  if (origin.population < passengers + populationReserve)
     return {
       ok: false,
       message: `${origin.name} has too few residents to crew this vessel while sustaining its settlement.`,
@@ -1058,49 +1173,28 @@ export function dispatchShip(
         ok: false,
         message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - port.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
-  const load = emptyCargo();
-  for (const r of RESOURCES) {
-    port.inventory[r] -= requirements[r];
-    load[r] = requirements[r];
-  }
-  const id = sim.nextId++;
-  const names = [
-    "Wayfarer",
-    "Peregrine",
-    "Long Horizon",
-    "Endeavour",
-    "Pale Fire",
-    "Odyssey",
-    "Meridian",
-    "Albatross",
-    "Venture",
-    "Far Shore",
-  ];
-  const totalYears = travelYears(sim, origin, destination);
-  const ship: Ship = {
-    id: `ship-${id}`,
-    name: `${origin.owner === 0 ? "TSS" : origin.owner === 1 ? "ADS" : origin.owner === 2 ? "VCS" : "VAS"} ${names[id % names.length]}`,
-    origin: origin.id,
-    destination: destination.id,
-    owner: origin.owner,
+  const ship = launchVessel(sim, origin, destination, port, {
     kind,
-    cargo: load,
-    progress: 0,
-    totalYears,
+    cargo: requirements,
     population: passengers,
-    health: 100,
-    ...routeFields(
-      sim,
-      origin,
-      destination,
-      sim.year,
-      totalYears,
-    ),
-  };
-  origin.population -= ship.population;
-  syncWorlds(origin);
-  sim.ships.push(ship);
-  origin.stocks = getInventory(origin);
+  });
+  if (relation) {
+    rememberPorts(relation, origin, destination);
+    if (relation.status !== "war")
+      changeRelation(
+        sim,
+        relation,
+        "war",
+        `${sim.factions[origin.owner].name} opened hostilities with ${sim.factions[destination.owner].name} by dispatching ${ship.name} to ${destination.name}.`,
+        destination.id,
+        ship.id,
+      );
+    const targetFactionId = destination.owner;
+    ship.militaryOrder =
+      intent === "deliberate"
+        ? { kind: "deliberate", targetFactionId }
+        : { kind: "autonomous", targetFactionId, warSince: relation.sinceYear };
+  }
   log(
     sim,
     "logistics",
@@ -1390,20 +1484,275 @@ function simulateWorld(
   star.stocks = getInventory(star);
 }
 export type CrossingOutcome = "arrived" | "lost";
+type Arrival = CrossingOutcome | "return";
 
-function arrive(sim: Simulation, ship: Ship): CrossingOutcome | "return" {
+function redirectVessel(sim: Simulation, ship: Ship, from: Star, to: Star) {
+  ship.origin = from.id;
+  ship.destination = to.id;
+  ship.progress = 0;
+  ship.totalYears = travelYears(sim, from, to, ship.owner);
+  Object.assign(ship, routeFields(sim, from, to, sim.year, ship.totalYears));
+}
+
+function friendlyTerminal(
+  sim: Simulation,
+  ship: Ship,
+  from: Star,
+  homeId: string,
+) {
+  const home = sim.stars.find((star) => star.id === homeId);
+  if (home?.owner === ship.owner && operatingPort(home)) return home;
+  return sim.stars
+    .filter((star) => star.owner === ship.owner && operatingPort(star))
+    .sort(
+      (a, b) =>
+        distanceLY(from, a) - distanceLY(from, b) || a.id.localeCompare(b.id),
+    )[0];
+}
+
+function loseCargo(sim: Simulation, ship: Ship): "lost" {
+  for (const resource of RESOURCES)
+    sim.ledger.consumed[resource] += ship.cargo[resource];
+  return "lost";
+}
+
+function unloadCargo(star: Star, port: Facility, ship: Ship, year: number) {
+  for (const resource of RESOURCES)
+    port.inventory[resource] += ship.cargo[resource];
+  receipt(star, {
+    id: `receipt-${ship.id}${ship.trade ? `-${ship.trade.leg}` : ""}`,
+    year,
+    carrierId: ship.id,
+    carrierName: ship.name,
+    origin: ship.origin,
+    destination: port.id,
+    originWorld: ship.originWorld,
+    destinationWorld: getFacilityWorld(star, port),
+    cargo: { ...ship.cargo },
+    mode: "interstellar",
+  });
+}
+
+function receivePassengers(star: Star, ship: Ship) {
+  const residents = star.population + ship.population;
+  if (residents > 0) {
+    star.humanShare =
+      (star.population * star.humanShare + ship.population * ship.humanShare) /
+      residents;
+  }
+  star.population = residents;
+}
+
+function addBorderPressure(
+  sim: Simulation,
+  relation: FactionRelation,
+  star: Star,
+  points: number,
+  message: string,
+  shipId: string,
+) {
+  if (relation.status !== "truce") {
+    relation.pressure += points;
+    relation.lastIncident = { year: sim.year, starId: star.id };
+  }
+  recordDiplomacy(sim, relation, "border", message, star.id, shipId);
+}
+
+function recordFrontierSettlement(sim: Simulation, star: Star, ship: Ship) {
+  const foreignPorts = new Map<number, { star: Star; distance: number }>();
+  for (const neighbor of sim.stars) {
+    if (neighbor.owner === star.owner || !operatingPort(neighbor)) continue;
+    const distance = distanceLY(star, neighbor);
+    if (distance > 16) continue;
+    const previous = foreignPorts.get(neighbor.owner);
+    if (!previous || distance < previous.distance)
+      foreignPorts.set(neighbor.owner, { star: neighbor, distance });
+  }
+  for (const { star: neighbor } of foreignPorts.values()) {
+    const relation = relationFor(sim, star.owner, neighbor.owner);
+    if (!relation) continue;
+    rememberPorts(relation, star, neighbor);
+    addBorderPressure(
+      sim,
+      relation,
+      star,
+      2,
+      `${sim.factions[star.owner].name} settled ${star.name} near the ${sim.factions[neighbor.owner].name} terminal at ${neighbor.name}, raising border concerns.`,
+      ship.id,
+    );
+  }
+}
+
+function arriveTrade(
+  sim: Simulation,
+  ship: Ship,
+  target: Star,
+  trade: TradeVoyage,
+): Arrival {
+  const relation = relationFor(sim, ship.owner, trade.partnerId)!;
+  const terminal = operatingPort(target);
+  if (trade.leg !== "outbound" && terminal && target.owner === ship.owner) {
+    unloadCargo(target, terminal, ship, sim.year);
+    receivePassengers(target, ship);
+    target.stocks = getInventory(target);
+    syncWorlds(target);
+    recordDiplomacy(
+      sim,
+      relation,
+      "return",
+      `${ship.name} delivered ${trade.leg === "return" ? "its imports" : "its original cargo"} to ${target.name}.`,
+      target.id,
+      ship.id,
+    );
+    return "arrived";
+  }
+  const home = friendlyTerminal(sim, ship, target, trade.homeId);
+  if (!home) {
+    recordDiplomacy(
+      sim,
+      relation,
+      "refused",
+      `${ship.name} lost its cargo and crew after it could find no operating friendly terminal near ${target.name}.`,
+      target.id,
+      ship.id,
+    );
+    return loseCargo(sim, ship);
+  }
+  if (trade.leg !== "outbound") {
+    recordDiplomacy(
+      sim,
+      relation,
+      "refused",
+      `${target.name} could no longer accept ${ship.name}. The freighter diverted to ${home.name}.`,
+      target.id,
+      ship.id,
+    );
+  } else {
+    const accordOpen =
+      relation.status === "accord" && relation.sinceYear === trade.accordSince;
+    if (
+      terminal &&
+      target.owner === trade.partnerId &&
+      accordOpen &&
+      canExport(
+        {
+          ...terminal.inventory,
+          [trade.offered]: terminal.inventory[trade.offered] + trade.quantity,
+        },
+        trade.requested,
+        trade.quantity,
+      )
+    ) {
+      unloadCargo(target, terminal, ship, sim.year);
+      terminal.inventory[trade.requested] -= trade.quantity;
+      ship.cargo = cargo({ [trade.requested]: trade.quantity });
+      target.stocks = getInventory(target);
+      trade.leg = "return";
+      relation.exchanges++;
+      relation.lastExchangeYear = sim.year;
+      relation.pressure = Math.max(0, relation.pressure - 1);
+      recordDiplomacy(
+        sim,
+        relation,
+        "exchange",
+        `${ship.name} exchanged ${trade.quantity} kt of ${resourceLabels[trade.offered].toLowerCase()} for ${trade.quantity} kt of ${resourceLabels[trade.requested].toLowerCase()} at ${target.name}.`,
+        target.id,
+        ship.id,
+      );
+    } else {
+      trade.leg = "refused";
+      const reason = !accordOpen
+        ? "the trade accord closed"
+        : target.owner !== trade.partnerId || !terminal
+          ? "the partner terminal changed hands or closed"
+          : "the partner terminal needed to keep its remaining reserves";
+      recordDiplomacy(
+        sim,
+        relation,
+        "refused",
+        `${ship.name} could not exchange cargo at ${target.name} because ${reason}. The freighter is returning to ${home.name}.`,
+        target.id,
+        ship.id,
+      );
+    }
+  }
+  redirectVessel(sim, ship, target, home);
+  return "return";
+}
+
+function permittedBattle(sim: Simulation, ship: Ship, target: Star) {
+  const order = ship.militaryOrder;
+  if (
+    !order ||
+    order.kind === "returning" ||
+    order.targetFactionId !== target.owner
+  )
+    return;
+  const relation = relationFor(sim, ship.owner, target.owner);
+  if (!relation) return;
+  if (order.kind === "autonomous")
+    return relation.status === "war" && relation.sinceYear === order.warSince
+      ? relation
+      : undefined;
+  if (relation.status !== "war") {
+    const origin = sim.stars.find((star) => star.id === ship.origin);
+    if (origin?.owner === ship.owner) rememberPorts(relation, origin, target);
+    changeRelation(
+      sim,
+      relation,
+      "war",
+      `${ship.name} arrived at ${target.name} under a standing military order, opening hostilities between ${sim.factions[ship.owner].name} and ${sim.factions[target.owner].name}.`,
+      target.id,
+      ship.id,
+    );
+  }
+  return relation;
+}
+
+function arrive(sim: Simulation, ship: Ship): Arrival {
   const target = sim.stars.find((s) => s.id === ship.destination)!;
   if (target.destroyed) {
-    for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
-    log(
-      sim,
-      "conflict",
-      `${ship.name} was lost in the remnants of ${target.name}.`,
-      target.id,
-    );
-    return "lost";
+    const message = `${ship.name} was lost in the remnants of ${target.name}.`;
+    if (ship.trade)
+      recordDiplomacy(
+        sim,
+        relationFor(sim, ship.owner, ship.trade.partnerId)!,
+        "refused",
+        message,
+        target.id,
+        ship.id,
+      );
+    else log(sim, "conflict", message, target.id);
+    return loseCargo(sim, ship);
   }
+  if (ship.trade) return arriveTrade(sim, ship, target, ship.trade);
   if (ship.kind === "warship" && target.owner !== ship.owner) {
+    const relation = permittedBattle(sim, ship, target);
+    if (!relation) {
+      const order = ship.militaryOrder;
+      const pair =
+        order && order.kind !== "returning"
+          ? relationFor(sim, ship.owner, order.targetFactionId)
+          : undefined;
+      const home = friendlyTerminal(sim, ship, target, ship.origin);
+      if (!home) {
+        log(
+          sim,
+          "conflict",
+          `${ship.name} stood down at ${target.name} and was lost without a friendly terminal.`,
+          target.id,
+        );
+        return loseCargo(sim, ship);
+      }
+      ship.militaryOrder = { kind: "returning" };
+      redirectVessel(sim, ship, target, home);
+      const message = `${ship.name} stood down at ${target.name} and is returning to ${home.name}.`;
+      if (pair)
+        recordDiplomacy(sim, pair, "refused", message, target.id, ship.id);
+      else log(sim, "logistics", message, target.id);
+      return "return";
+    }
+    relation.battles++;
     sim.conflicts++;
     const strength =
       ship.health *
@@ -1432,66 +1781,55 @@ function arrive(sim: Simulation, ship: Ship): CrossingOutcome | "return" {
         target.id,
         "engagement",
       );
-      for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
-      return "lost";
+      return loseCargo(sim, ship);
     }
   }
-  let newlySettled = false;
   if (ship.kind === "colony" && target.owner < 0) {
     target.owner = ship.owner;
-    target.population = ship.population;
     target.facilities = facilities(target.id, false);
     placeFacilities(target);
     for (const f of target.facilities) f.inventory = emptyCargo();
     target.defense = 15;
-    newlySettled = true;
-    log(
+    const origin = sim.stars.find(({ id }) => id === ship.origin)!;
+    const event = log(
       sim,
       "colony",
-      `${sim.factions[ship.owner].name} established its first settlement in ${target.name} after ${Math.ceil(ship.totalYears)} years in transit.`,
+      `${sim.factions[ship.owner].name} established a settlement in ${target.name}. Its first settlers arrived from ${origin.name} aboard ${ship.name}.`,
       target.id,
       "settlement",
     );
+    target.settlement = { factionId: ship.owner, originId: origin.id, event };
+    recordFrontierSettlement(sim, target, ship);
   } else if (ship.kind === "colony" && target.owner !== ship.owner) {
     const destination = sim.stars.find((s) => s.id === ship.origin);
-    if (
-      destination &&
-      destination.owner === ship.owner &&
-      !destination.destroyed
-    ) {
-      ship.destination = ship.origin;
-      ship.origin = target.id;
-      ship.progress = 0;
-      ship.totalYears = travelYears(sim, target, destination, ship.owner);
-      Object.assign(
-        ship,
-        routeFields(sim, target, destination, sim.year, ship.totalYears),
-      );
-      log(
+    const relation = relationFor(sim, ship.owner, target.owner);
+    if (relation) {
+      if (destination?.owner === ship.owner)
+        rememberPorts(relation, destination, target);
+      addBorderPressure(
         sim,
-        "logistics",
-        `${ship.name} found ${target.name} already claimed and is returning home.`,
-        target.id,
+        relation,
+        target,
+        3,
+        `${ship.name} reached ${target.name} after the ${sim.factions[target.owner].name} had claimed it, creating a settlement dispute.`,
+        ship.id,
       );
+    }
+  }
+  if (target.owner !== ship.owner) {
+    const home = friendlyTerminal(sim, ship, target, ship.origin);
+    if (home) {
+      redirectVessel(sim, ship, target, home);
+      log(sim, "logistics", `${ship.name} could not dock at ${target.name} and diverted to ${home.name}.`, target.id);
       return "return";
     }
+    log(sim, "logistics", `${ship.name} was unable to find a friendly port after reaching ${target.name}.`, target.id);
+    return loseCargo(sim, ship);
   }
   const port = target.facilities.find((f) => f.kind === "port");
   if (port) {
-    for (const r of RESOURCES) port.inventory[r] += ship.cargo[r];
-    receipt(target, {
-      id: `receipt-${ship.id}`,
-      year: sim.year,
-      carrierId: ship.id,
-      carrierName: ship.name,
-      origin: ship.origin,
-      destination: port.id,
-      originWorld: ship.originWorld,
-      destinationWorld: getFacilityWorld(target, port),
-      cargo: { ...ship.cargo },
-      mode: "interstellar",
-    });
-    if (!newlySettled) target.population += ship.population;
+    unloadCargo(target, port, ship, sim.year);
+    receivePassengers(target, ship);
     target.stocks = getInventory(target);
     syncWorlds(target);
     if (ship.kind === "freighter")
@@ -1503,32 +1841,354 @@ function arrive(sim: Simulation, ship: Ship): CrossingOutcome | "return" {
       );
     return "arrived";
   }
-  for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
-  return "lost";
+  return loseCargo(sim, ship);
 }
+
+interface PortSite {
+  star: Star;
+  terminal: Facility;
+}
+
+interface ForeignRoute {
+  origin: PortSite;
+  destination: PortSite;
+  years: number;
+}
+
+function portsByFaction(sim: Simulation) {
+  const ports = new Map<number, PortSite[]>();
+  for (const star of sim.stars) {
+    const terminal = operatingPort(star);
+    if (!terminal) continue;
+    const sites = ports.get(star.owner);
+    if (sites) sites.push({ star, terminal });
+    else ports.set(star.owner, [{ star, terminal }]);
+  }
+  return ports;
+}
+
+function reachableRoutes(
+  sim: Simulation,
+  origins: PortSite[],
+  destinations: PortSite[],
+) {
+  const routes: ForeignRoute[] = [];
+  for (const origin of origins) {
+    for (const destination of destinations) {
+      const years = travelYears(sim, origin.star, destination.star);
+      if (years <= diplomaticRangeYears)
+        routes.push({ origin, destination, years });
+    }
+  }
+  return routes;
+}
+
+function byTravelTime(a: ForeignRoute, b: ForeignRoute) {
+  return (
+    a.years - b.years ||
+    a.origin.star.id.localeCompare(b.origin.star.id) ||
+    a.destination.star.id.localeCompare(b.destination.star.id)
+  );
+}
+
+function readyWarship(sim: Simulation, { star, terminal }: PortSite) {
+  return (
+    star.population >= crossingCrew + populationReserve &&
+    RESOURCES.every(
+      (resource) =>
+        terminal.inventory[resource] + 1e-9 >= shipSupplies.warship[resource],
+    ) &&
+    sim.ships.filter(
+      (ship) => ship.owner === star.owner && ship.kind === "warship",
+    ).length < 2
+  );
+}
+
+function startExchange(
+  sim: Simulation,
+  relation: FactionRelation,
+  { origin, destination }: ForeignRoute,
+  offer: TradeOffer,
+) {
+  const ship = launchVessel(
+    sim,
+    origin.star,
+    destination.star,
+    origin.terminal,
+    {
+      kind: "freighter",
+      cargo: cargo({ [offer.offered]: offer.quantity }),
+      population: crossingCrew,
+      trade: {
+        ...offer,
+        partnerId: destination.star.owner,
+        homeId: origin.star.id,
+        accordSince: relation.sinceYear,
+        leg: "outbound",
+      },
+    },
+  );
+  rememberPorts(relation, origin.star, destination.star);
+  recordDiplomacy(
+    sim,
+    relation,
+    "dispatch",
+    `${ship.name} left ${origin.star.name} for ${destination.star.name} with ${offer.quantity} kt of ${resourceLabels[offer.offered].toLowerCase()} to exchange for ${resourceLabels[offer.requested].toLowerCase()}.`,
+    origin.star.id,
+    ship.id,
+  );
+}
+
+function announceAccord(
+  sim: Simulation,
+  relation: FactionRelation,
+  { origin, destination }: ForeignRoute,
+) {
+  rememberPorts(relation, origin.star, destination.star);
+  changeRelation(
+    sim,
+    relation,
+    "accord",
+    `${sim.factions[origin.star.owner].name} and ${sim.factions[destination.star.owner].name} opened a trade accord between ${origin.star.name} and ${destination.star.name}.`,
+    origin.star.id,
+  );
+}
+
+function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
+  const trading = new Set<FactionRelation>();
+  for (const ship of sim.ships) {
+    if (!ship.trade) continue;
+    const relation = relationFor(sim, ship.owner, ship.trade.partnerId);
+    if (relation) trading.add(relation);
+  }
+  for (const relation of sim.relations) {
+    const [firstId, secondId] = relation.factions;
+    const first = ports.get(firstId);
+    const second = ports.get(secondId);
+    const pair = `${sim.factions[firstId].name} and ${sim.factions[secondId].name}`;
+    if (!first?.length || !second?.length) {
+      if (relation.status !== "neutral")
+        changeRelation(
+          sim,
+          relation,
+          "neutral",
+          `Relations between ${pair} lapsed after a civilization lost its last operating port.`,
+          relation.ports?.[0],
+        );
+      continue;
+    }
+
+    const age = sim.year - relation.sinceYear;
+    const incident = relation.lastIncident;
+    if (incident && sim.year - incident.year >= 36)
+      relation.pressure = Math.max(0, relation.pressure - 1);
+    const routes = () =>
+      [
+        ...reachableRoutes(sim, first, second),
+        ...reachableRoutes(sim, second, first),
+      ].sort(byTravelTime);
+
+    if (relation.status === "war") {
+      if (age >= 60 || (age >= 24 && relation.battles >= 3))
+        changeRelation(
+          sim,
+          relation,
+          "truce",
+          `${pair} agreed to a 36-year truce after ${relation.battles} resolved ${relation.battles === 1 ? "battle" : "battles"}.`,
+          incident?.starId ?? relation.ports?.[0],
+        );
+      continue;
+    }
+    if (relation.status === "truce" && age < 36) continue;
+
+    if (
+      relation.status === "neutral" ||
+      relation.status === "truce" ||
+      (relation.status === "rivalry" && relation.pressure < 3)
+    ) {
+      const route = routes()[0];
+      if (route) announceAccord(sim, relation, route);
+      else if (relation.status !== "neutral")
+        changeRelation(
+          sim,
+          relation,
+          "neutral",
+          `${pair} ended their ${relation.status}. A reachable port will be needed to reopen trade.`,
+          relation.ports?.[0],
+        );
+      continue;
+    }
+
+    if (relation.status === "rivalry") {
+      if (age < 12 || relation.pressure < 6) continue;
+      const route = routes().find(
+        ({ origin }) =>
+          relation.pressure >= (sim.factions[origin.star.owner].disposition === "Militarist" ? 6 : 8) &&
+          readyWarship(sim, origin),
+      );
+      if (!route) continue;
+      const { origin, destination } = route;
+      const dispute =
+        sim.stars.find((star) => star.id === incident?.starId) ??
+        destination.star;
+      rememberPorts(relation, origin.star, destination.star);
+      changeRelation(
+        sim,
+        relation,
+        "war",
+        `${sim.factions[origin.star.owner].name} declared war on ${sim.factions[destination.star.owner].name} after border disputes around ${dispute.name}.`,
+        dispute.id,
+      );
+      dispatch(
+        sim,
+        origin.star.id,
+        destination.star.id,
+        "warship",
+        "autonomous",
+      );
+      continue;
+    }
+
+    const completedInAccord =
+      relation.lastExchangeYear !== undefined &&
+      relation.lastExchangeYear >= relation.sinceYear;
+    if (relation.pressure >= 3 && age >= (completedInAccord ? 48 : 96)) {
+      const site = sim.stars.find((star) => star.id === incident?.starId);
+      changeRelation(
+        sim,
+        relation,
+        "rivalry",
+        `${pair} suspended trade after unresolved settlement disputes${site ? ` around ${site.name}` : ""}.`,
+        site?.id ?? relation.ports?.[0],
+      );
+      continue;
+    }
+    if (trading.has(relation)) continue;
+    for (const route of routes()) {
+      const { origin, destination } = route;
+      if (origin.star.population < crossingCrew + populationReserve) continue;
+      const offer = offerFor(
+        origin.terminal.inventory,
+        destination.terminal.inventory,
+      );
+      if (!offer) continue;
+      startExchange(sim, relation, route, offer);
+      break;
+    }
+  }
+}
+
+const charters = [
+  { title: "Republic", disposition: "Cooperative" },
+  { title: "Compact", disposition: "Expansionist" },
+  { title: "Collective", disposition: "Scientific" },
+  { title: "Directorate", disposition: "Militarist" },
+  { title: "Assembly", disposition: "Cooperative" },
+] as const;
+
+function foundCivilization(sim: Simulation, star: Star, parent?: Faction, intervention = false) {
+  const id = sim.factions.length;
+  const charter = charters[Math.floor(rnd(sim) * charters.length)];
+  const alienNames = ["Ithari", "Nacrean", "Ossari", "Khelt", "Uruun", "Vellari", "Tavren", "Iskari", "Sevrin"];
+  const people = parent ? star.name : alienNames[Math.floor(rnd(sim) * alienNames.length)];
+  const title = `${people} ${charter.title}`;
+  const name = sim.factions.some((faction) => faction.name === title)
+    ? `${people} ${star.name} ${charter.title}`
+    : title;
+  const age = star.settlement && Math.floor(sim.year - star.settlement.event.year);
+  const message = parent
+    ? intervention
+      ? `An intervention granted ${star.name} independence from the ${parent.name}. The ${name} took control of its orbital port.`
+      : `After ${age} years of settlement, ${star.name} declared independence from the ${parent.name} and founded the ${name}.`
+    : `An intervention founded the ${name}, an alien empire with its first inhabited worlds in ${star.name}.`;
+  const event = log(sim, intervention || !parent ? "god" : "founding", message, star.id, "settlement");
+  const hue = (164 + 137.508 * id + Math.floor(rnd(sim) * 15)) % 360;
+  const faction: Faction = {
+    id,
+    name,
+    color: `hsl(${hue.toFixed(1)}, 52%, 69%)`,
+    description: parent
+      ? `An independent civilization founded by the settlers of ${star.name}.`
+      : `An alien civilization whose first orbital port opened in ${star.name}.`,
+    home: star.id,
+    disposition: charter.disposition,
+    lineage: parent?.lineage ?? "alien",
+    drive: parent ? shipSpeed(sim, parent.id) : 120,
+    founding: parent ? { parentId: parent.id, event } : { event },
+  };
+  for (const other of sim.factions)
+    sim.relations.push(newRelation(other.id, id, sim.year));
+  sim.factions.push(faction);
+  star.owner = id;
+  return faction;
+}
+
+function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
+  const seats = new Set(sim.factions.map((faction) => faction.home));
+  for (const [owner, sites] of ports) {
+    if (sites.length < 3) continue;
+    const parent = sim.factions[owner];
+    if (sim.factions.some((faction) =>
+      faction.founding?.parentId === owner && sim.year - faction.founding.event.year < 60
+    )) continue;
+    for (const { star, terminal } of sites) {
+      const settlement = star.settlement;
+      if (!settlement || settlement.factionId !== owner || seats.has(star.id)) continue;
+      const age = sim.year - settlement.event.year;
+      if (age < 60 || star.population < 0.2 || !RESOURCES.every((resource) =>
+        terminal.inventory[resource] >= shipSupplies.freighter[resource]
+      )) continue;
+      if (rnd(sim) >= Math.min(0.7, 0.22 + (age - 60) / 180)) continue;
+      foundCivilization(sim, star, parent);
+      return true;
+    }
+  }
+  return false;
+}
+
 function autonomy(sim: Simulation) {
+  let ports = portsByFaction(sim);
+  if (reviewIndependence(sim, ports)) ports = portsByFaction(sim);
+  reviewDiplomacy(sim, ports);
+  // Browsing the catalogue should never change the simulation's decisions.
+  const free = sim.stars.filter((star) =>
+    star.owner < 0 && !star.destroyed && !star.id.startsWith("survey-")
+  );
   for (const faction of sim.factions) {
-    const owned = sim.stars.filter(
-      (s) => s.owner === faction.id && !s.destroyed,
-    );
-    if (!owned.length) continue;
-    const free = sim.stars.filter((s) => s.owner < 0 && !s.destroyed);
+    const sites = ports.get(faction.id);
+    if (!sites?.length) continue;
+    const owned = sites.map(({ star }) => star);
     const origin = owned[Math.floor(rnd(sim) * owned.length)];
     if (
       free.length &&
-      rnd(sim) < 0.65 &&
+      rnd(sim) < (faction.disposition === "Expansionist" ? 0.83 : 0.65) &&
       sim.ships.filter((s) => s.owner === faction.id && s.kind === "colony")
         .length < 4
     ) {
-      const target = free
-        .filter(
-          (t) =>
-            !sim.ships.some(
-              (s) => s.kind === "colony" && s.destination === t.id,
-            ),
-        )
-        .sort((a, b) => distanceLY(origin, a) - distanceLY(origin, b))[0];
-      if (target) dispatchShip(sim, origin.id, target.id, "colony");
+      const settlers = passengersFor(sim, faction.id, "colony");
+      const ready = sites.filter(({ star, terminal }) =>
+        star.population >= settlers + populationReserve &&
+        RESOURCES.every((resource) => terminal.inventory[resource] >= shipSupplies.colony[resource])
+      );
+      if (ready.length) {
+        const reserved = new Set(sim.ships
+          .filter((ship) => ship.owner === faction.id && ship.kind === "colony")
+          .map((ship) => ship.destination));
+        const departure = ready[Math.floor(rnd(sim) * ready.length)].star;
+        const destinations = free
+          .filter((star) => !reserved.has(star.id))
+          .map((star) => ({ star, years: travelYears(sim, departure, star) }))
+          .filter(({ years }) => years <= 210)
+          .sort((a, b) =>
+            a.years / (1 + a.star.habitability) - b.years / (1 + b.star.habitability) ||
+            a.star.id.localeCompare(b.star.id)
+          )
+          .slice(0, 4);
+        if (destinations.length) {
+          const { star: target } = destinations[Math.floor(rnd(sim) * destinations.length)];
+          dispatchShip(sim, departure.id, target.id, "colony");
+        }
+      }
     }
     if (owned.length > 1 && rnd(sim) < 0.6) {
       const otherPorts = owned.filter((s) => s.id !== origin.id);
@@ -1544,15 +2204,23 @@ function autonomy(sim: Simulation) {
       );
       dispatchShip(sim, origin.id, destination.id, "freighter");
     }
-    if (
-      rnd(sim) < (faction.id === 1 ? 0.55 : 0.18) &&
-      sim.ships.filter((s) => s.owner === faction.id && s.kind === "warship")
-        .length < 2
-    ) {
-      const target = sim.stars
-        .filter((s) => s.owner >= 0 && s.owner !== faction.id && !s.destroyed)
-        .sort((a, b) => distanceLY(origin, a) - distanceLY(origin, b))[0];
-      if (target) dispatchShip(sim, origin.id, target.id, "warship");
+    if (rnd(sim) < (faction.disposition === "Militarist" ? 0.55 : 0.18)) {
+      const ready =
+        ports.get(faction.id)?.filter((site) => readyWarship(sim, site)) ?? [];
+      const enemies = sim.factions.flatMap(({ id }) =>
+        relationFor(sim, faction.id, id)?.status === "war"
+          ? (ports.get(id) ?? [])
+          : [],
+      );
+      const route = reachableRoutes(sim, ready, enemies).sort(byTravelTime)[0];
+      if (route)
+        dispatch(
+          sim,
+          route.origin.star.id,
+          route.destination.star.id,
+          "warship",
+          "autonomous",
+        );
     }
   }
 }
@@ -1617,7 +2285,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
 export function intervene(
   sim: Simulation,
   starId: string,
-  action: "seed" | "enrich" | "supernova",
+  action: Intervention,
 ): ActionResult {
   const star = sim.stars.find((s) => s.id === starId);
   if (!star) return { ok: false, message: "Select a star system first." };
@@ -1625,22 +2293,25 @@ export function intervene(
     return { ok: false, message: "Only the remnants of this system remain." };
   if (action === "seed") {
     if (star.owner >= 0)
-      return { ok: false, message: "Life already flourishes in this system." };
-    star.owner = 0;
-    star.population = 12;
-    star.facilities = facilities(star.id, false);
+      return { ok: false, message: "Choose an unclaimed system for the alien empire." };
+    const faction = foundCivilization(sim, star);
+    star.population = 150;
+    star.humanShare = 0;
+    star.facilities = facilities(star.id, true);
     placeFacilities(star);
-    star.defense = 25;
+    star.defense = 100;
     star.habitability = Math.max(0.75, star.habitability);
     for (const f of star.facilities)
       for (const r of RESOURCES) sim.ledger.produced[r] += f.inventory[r];
-    log(
-      sim,
-      "god",
-      `A spark of life: a Terran civilization awakens in ${star.name}.`,
-      star.id,
-      "settlement",
-    );
+    star.stocks = getInventory(star);
+    syncWorlds(star);
+    return { ok: true, message: `The ${faction.name} founded an alien empire in ${star.name}.` };
+  } else if (action === "independence") {
+    const parent = sim.factions[star.owner];
+    if (!parent || !operatingPort(star) || sim.factions.some((faction) => faction.home === star.id))
+      return { ok: false, message: "Choose an inhabited colony outside any civilization’s founding system." };
+    const faction = foundCivilization(sim, star, parent, true);
+    return { ok: true, message: `${star.name} is now the capital of the ${faction.name}.` };
   } else if (action === "enrich") {
     if (star.owner < 0) {
       star.richness = Math.min(8, star.richness + 1.5);
@@ -1678,6 +2349,7 @@ export function intervene(
     star.haulers = [];
     star.owner = -1;
     star.population = 0;
+    star.humanShare = 0;
     star.defense = 0;
     star.destroyed = true;
     star.type = "Supernova remnant";
@@ -1694,9 +2366,7 @@ export function intervene(
   return {
     ok: true,
     message:
-      action === "seed"
-        ? `Life seeded in ${star.name}.`
-        : action === "enrich"
+      action === "enrich"
           ? `${star.name} enriched. The material remains on the surface.`
           : `${star.name} has become a supernova remnant.`,
   };
@@ -1722,7 +2392,7 @@ export function getStats(sim: Simulation): Stats {
 export function saveSimulation(sim: Simulation): string {
   return JSON.stringify(sim);
 }
-/** Assign geography to legacy stockpiles and routes without relocating or creating material. */
+/** Bring older saves forward while preserving material and scheduled crossings. */
 export function migrateSimulation(value: unknown): Simulation | null {
   const sim = value as Simulation;
   if (
@@ -1739,6 +2409,10 @@ export function migrateSimulation(value: unknown): Simulation | null {
         !Number.isFinite(star.y),
     ) ||
     new Set(sim.stars.map((star) => star.id)).size !== sim.stars.length ||
+    !Array.isArray(sim.factions) ||
+    sim.factions.length === 0 ||
+    sim.factions.some((faction, index) => faction?.id !== index) ||
+    !Array.isArray(sim.events) ||
     !Array.isArray(sim.ships) ||
     !Array.isArray(sim.techs) ||
     !sim.research ||
@@ -1747,7 +2421,8 @@ export function migrateSimulation(value: unknown): Simulation | null {
     !Number.isFinite(sim.seed)
   )
     return null;
-  if (sim.stars.length === LEGACY_SYSTEM_COUNT && sim.version !== 3) {
+  const version = Number(sim.version);
+  if (sim.stars.length === LEGACY_SYSTEM_COUNT && !(version >= 3)) {
     const oldHome = sim.stars.find((star) => star.id === "sol");
     if (!oldHome) return null;
     const oldX = oldHome.x,
@@ -1764,10 +2439,12 @@ export function migrateSimulation(value: unknown): Simulation | null {
     addOuterBeacons(sim);
   }
   if (sim.stars.length < PRIMARY_SYSTEM_COUNT) return null;
+  for (const faction of sim.factions) faction.lineage ??= "human";
   for (const star of sim.stars) {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
       return null;
     getWorlds(sim, star);
+    star.humanShare ??= star.population > 0 ? 1 : 0;
     if (!Array.isArray(star.receipts)) star.receipts = [];
     for (const f of star.facilities) {
       if (
@@ -1805,6 +2482,7 @@ export function migrateSimulation(value: unknown): Simulation | null {
     syncWorlds(star);
   }
   for (const ship of sim.ships) {
+    ship.humanShare ??= 1;
     const origin = sim.stars.find((s) => s.id === ship.origin),
       destination = sim.stars.find((s) => s.id === ship.destination);
     if (!origin || !destination) return null;
@@ -1820,8 +2498,14 @@ export function migrateSimulation(value: unknown): Simulation | null {
     ship.departureYear ??= fields.departureYear;
     ship.arrivalYear ??= fields.arrivalYear;
     ship.route ??= fields.route;
+    if (ship.kind === "warship" && !ship.militaryOrder)
+      ship.militaryOrder = destination.owner >= 0 && destination.owner !== ship.owner
+        ? { kind: "deliberate", targetFactionId: destination.owner }
+        : { kind: "returning" };
   }
-  sim.version = 3;
+  if (version < 4 || !Array.isArray(sim.relations))
+    sim.relations = initialRelations(sim.factions, sim.year);
+  sim.version = SIMULATION_VERSION;
   sim.techs = technologies();
   return sim;
 }
