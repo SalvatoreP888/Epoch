@@ -1,0 +1,27 @@
+.galaxy-renderer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  touch-action: none;
+  background: #030811;
+  isolation: isolate;
+}
+.galaxy-renderer canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.galaxy-renderer canvas[data-hit="true"] {
+  cursor: pointer;
+}
+.galaxy-renderer:not([data-tool="observe"]) canvas {
+  cursor: crosshair;
+}
+.galaxy-renderer canvas[data-dragging="true"] {
+  cursor: grabbing;
+}

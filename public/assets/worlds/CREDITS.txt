@@ -1,0 +1,12 @@
+Earth daytime color map: NASA Blue Marble imagery, distributed in the three.js examples texture collection.
+Asset source: https://github.com/mrdoob/three.js/blob/dev/examples/textures/planets/earth_atmos_2048.jpg
+NASA Blue Marble: https://earthobservatory.nasa.gov/features/BlueMarble
+
+Mars and Mercury daytime color maps by Solar System Scope, based on NASA elevation and spacecraft imagery.
+Credit and collection: https://www.solarsystemscope.com/textures/
+Mars asset: https://www.solarsystemscope.com/textures/download/2k_mars.jpg
+Mercury asset: https://www.solarsystemscope.com/textures/download/2k_mercury.jpg
+Creative Commons Attribution 4.0 International: https://creativecommons.org/licenses/by/4.0/
+The original JPEG color maps were converted to WebP. EPOCH projects and lights them at runtime.
+
+Other planetary surfaces, weather, orbital traces and settlement graphics are rendered procedurally by EPOCH.

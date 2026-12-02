@@ -1,0 +1,91 @@
+import {
+  createSimulation,
+  createUnclaimedSystem,
+  migrateSimulation,
+  RESOURCES,
+} from "./sim";
+import { lookupSurveySystem } from "./atlas/SurveyCatalog";
+import type { Simulation, Star } from "./sim";
+const KEY = "epoch-galaxy-v1";
+// An untouched catalog system is fully described by its seed and designation.
+// The compact representation preserves exploration order even after thousands of visits.
+function saveStar(star: Star, seed: number): Star | string {
+  if (
+    !star.id.startsWith("survey-") ||
+    star.owner >= 0 ||
+    star.destroyed ||
+    star.population ||
+    star.defense ||
+    star.facilities.length ||
+    star.haulers.length ||
+    star.receipts.length ||
+    RESOURCES.some((r) => star.stocks[r] !== 0)
+  )
+    return star;
+  const base = lookupSurveySystem(seed, star.id);
+  if (
+    !base ||
+    star.name !== base.name ||
+    star.type !== base.type ||
+    star.x !== base.x ||
+    star.y !== base.y ||
+    star.planets !== base.planets ||
+    star.richness !== base.richness ||
+    star.habitability !== base.habitability ||
+    star.region !== base.region ||
+    star.regionName !== base.regionName
+  )
+    return star;
+  return star.id;
+}
+export function loadGame(): Simulation {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) {
+      const data = JSON.parse(raw);
+      if (
+        (data.version === 1 || data.version === 2 || data.version === 3) &&
+        Array.isArray(data.sim.stars) &&
+        Array.isArray(data.sim.techs) &&
+        Array.isArray(data.sim.factions) &&
+        Array.isArray(data.sim.ships) &&
+        Array.isArray(data.sim.events) &&
+        data.sim.ledger &&
+        data.sim.research
+      ) {
+        data.sim.stars = data.sim.stars.map((saved: Star | string) => {
+          if (typeof saved !== "string") return saved;
+          const system = lookupSurveySystem(data.sim.seed, saved);
+          if (!system) throw new Error("Unknown survey designation");
+          return createUnclaimedSystem(data.sim.seed, system);
+        });
+        return migrateSimulation(data.sim) ?? createSimulation(7);
+      }
+    }
+  } catch {
+    /* Start a fresh universe if storage is unavailable or invalid. */
+  }
+  return createSimulation(7);
+}
+export function saveGame(sim: Simulation) {
+  try {
+    const stars = sim.stars.map((star) => saveStar(star, sim.seed));
+    localStorage.setItem(
+      KEY,
+      JSON.stringify({ version: 3, sim: { ...sim, stars } }),
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function formatPopulation(n: number) {
+  return n >= 1000
+    ? `${(n / 1000).toFixed(1)}B`
+    : `${n.toFixed(n < 10 ? 1 : 0)}M`;
+}
+export function formatTonnes(n: number) {
+  return n >= 10000
+    ? `${(n / 1000).toFixed(1)}k`
+    : n.toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 1 : 0 });
+}
