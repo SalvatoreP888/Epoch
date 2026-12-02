@@ -23,62 +23,26 @@ export const pigments: RGB[] = [
 ];
 const oldLight = [0, 0, 1, 1, 1, 2, 2, 3, 6];
 const youngLight = [1, 2, 2, 3, 3, 4, 4, 5, 5, 7];
-const layers = [-0.84, 0.06, 0.91];
-export const cellSide = 85;
-export const resolution = 0.84;
-export const width = 2000,
-  height = 1520;
-export const smooth = (a: number, b: number, v: number) => {
+export const stellarCellSize = 85;
+export const stellarCellKey = (x: number, y: number) => x + 128 * y;
+
+const smooth = (a: number, b: number, v: number) => {
   const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
   return t * t * (3 - 2 * t);
 };
-export type FieldStar = {
-  x: number;
-  y: number;
-  elevation: number;
-  energy: number;
-  pigment: number;
-  phase: number;
-};
-type WorkingSlice = {
-  image: HTMLCanvasElement | OffscreenCanvas;
-  groups: Map<number, FieldStar[]>;
-  highlights: FieldStar[];
-  depth: number;
-};
-export interface Slice {
-  image: HTMLCanvasElement | ImageBitmap;
-  groups: Map<number, [number, number]>;
-  stars: Float32Array;
-  highlights: FieldStar[];
-  depth: number;
-}
-export type Disk = {
+
+export interface StellarField {
   seed: number;
-  slices: Slice[];
-  population: Float32Array;
-  quality: number;
-};
-
-function surface(w: number, h: number): HTMLCanvasElement | OffscreenCanvas {
-  if (typeof OffscreenCanvas !== "undefined") return new OffscreenCanvas(w, h);
-  const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
-  return c;
+  groups: Map<number, [number, number]>;
+  /** Packed x, chart y, elevation, energy and pigment data. */
+  stars: Float32Array;
 }
 
-export function buildDisk(seed: number, quality = 1): Disk {
+export function buildStellarField(seed: number, quality = 1): StellarField {
   const rng = randomSource(seed ^ 0x7cb78119);
   const shape = morphology(seed);
-  const population = new Float32Array(64 * 64);
-  // A three-sample bell keeps each stellar population's thickness finite.
+  const cells = new Map<number, number[]>();
   const bell = () => (rng() + rng() + rng() - 1.5) * 2;
-  const slices: WorkingSlice[] = layers.map((depth) => {
-    const side = Math.sqrt(quality);
-    const image = surface(Math.round(width * side), Math.round(height * side));
-    return { image, groups: new Map(), highlights: [], depth };
-  });
   const choose = (choices: number[]) =>
     choices[Math.floor(rng() * choices.length)];
   function add(
@@ -88,35 +52,16 @@ export function buildDisk(seed: number, quality = 1): Disk {
     light: number,
     thickness = 0.45,
   ) {
-    const column = 32 + Math.floor(x / 40),
-      row = 32 + Math.floor(y / 40);
-    if (column >= 0 && row >= 0 && column < 64 && row < 64)
-      population[row * 64 + column] += light / quality;
     const depth = bell() * thickness;
-    const index = depth < -0.33 ? 0 : depth > 0.33 ? 2 : 1;
-    const section = slices[index];
-    // True height above the disk is visible even with a perfectly stationary camera.
     const elevation = 34 * Math.tanh(depth * 0.82);
-    const px = x + depth * 2.6,
-      py = y;
-    const ix = Math.floor(px / cellSide),
-      iy = Math.floor(py / cellSide);
-    const key = ix + 128 * iy;
-    let group = section.groups.get(key);
-    if (!group) {
-      group = [];
-      section.groups.set(key, group);
+    const px = x + depth * 2.6;
+    const key = stellarCellKey(Math.floor(px / stellarCellSize), Math.floor(y / stellarCellSize));
+    let cell = cells.get(key);
+    if (!cell) {
+      cell = [];
+      cells.set(key, cell);
     }
-    const star = {
-      x: px,
-      y: py,
-      elevation,
-      energy: light,
-      pigment: tint,
-      phase: rng() * TAU,
-    };
-    group.push(star);
-    if (light > 0.84 && rng() < 0.014) section.highlights.push(star);
+    cell.push(px, y, elevation, light, tint);
   }
   // Old stellar populations occupy a broad ellipsoid, a mild bar and a tight nucleus.
   for (let i = 0; i < 37000 * quality; i++) {
@@ -243,101 +188,14 @@ export function buildDisk(seed: number, quality = 1): Disk {
       }
     }
   }
-  return { seed, slices: slices.map(packSlice), population, quality };
-}
-
-// Each spatial bin occupies a contiguous range in a transferable buffer. The
-// main thread receives the same source coordinates without cloning star objects.
-function packSlice(slice: WorkingSlice): Slice {
-  exposeSlice(slice);
-  let length = 0;
-  for (const group of slice.groups.values()) length += group.length;
-  const stars = new Float32Array(length * 5);
+  const size = Array.from(cells.values()).reduce((length, cell) => length + cell.length, 0);
+  const stars = new Float32Array(size);
   const groups = new Map<number, [number, number]>();
   let offset = 0;
-  for (const [key, group] of slice.groups) {
-    const start = offset;
-    for (const star of group) {
-      stars[offset++] = star.x;
-      stars[offset++] = star.y;
-      stars[offset++] = star.elevation;
-      stars[offset++] = star.energy;
-      stars[offset++] = star.pigment;
-    }
-    groups.set(key, [start, offset]);
+  for (const [key, cell] of cells) {
+    stars.set(cell, offset);
+    groups.set(key, [offset, offset + cell.length]);
+    offset += cell.length;
   }
-  const image =
-    "transferToImageBitmap" in slice.image
-      ? slice.image.transferToImageBitmap()
-      : slice.image;
-  return {
-    image,
-    groups,
-    stars,
-    highlights: slice.highlights,
-    depth: slice.depth,
-  };
-}
-/** A low-power telescope integrates the light in each pixel. Expose each depth
- * slice individually; visible sector stars retain their original world coordinates. */
-function exposeSlice(slice: WorkingSlice) {
-  const sw = slice.image.width,
-    sh = slice.image.height;
-  const pixelsPerUnit = resolution * (sw / width);
-  const ctx = slice.image.getContext("2d")!;
-  const image = ctx.createImageData(sw, sh);
-  const pixels = image.data;
-  for (const group of slice.groups.values()) {
-    for (const star of group) {
-      const x = star.x * pixelsPerUnit + sw / 2,
-        y =
-          (star.y - (star.elevation - slice.depth * 15) * 0.96) *
-            pixelsPerUnit +
-          sh / 2;
-      const left = Math.floor(x),
-        top = Math.floor(y);
-      if (left < 0 || top < 0 || left >= sw - 1 || top >= sh - 1) continue;
-      const fx = x - left,
-        fy = y - top;
-      const tint = pigments[star.pigment];
-      const light = star.energy ** 1.4 * 1.26;
-      for (let row = 0; row < 2; row++) {
-        for (let col = 0; col < 2; col++) {
-          const gain = light * (row ? fy : 1 - fy) * (col ? fx : 1 - fx);
-          const i = ((top + row) * sw + left + col) * 4;
-          for (let channel = 0; channel < 3; channel++) {
-            // Soft shoulder retains a warm core up to its brightest visible clusters.
-            pixels[i + channel] +=
-              ((255 - pixels[i + channel]) * gain * tint[channel]) / 255;
-          }
-        }
-      }
-    }
-  }
-  for (let i = 0; i < pixels.length; i += 4) {
-    const light = Math.max(pixels[i], pixels[i + 1], pixels[i + 2]);
-    if (!light) continue;
-    pixels[i + 3] = light;
-    pixels[i] = (pixels[i] * 255) / light;
-    pixels[i + 1] = (pixels[i + 1] * 255) / light;
-    pixels[i + 2] = (pixels[i + 2] * 255) / light;
-  }
-  ctx.putImageData(image, 0, 0);
-  // Light scattered by the unresolved members of the SAME population. Two
-  // integration apertures give associations a luminous veil with soft edges.
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  for (const aperture of [16, 45]) {
-    const scatter = surface(
-      Math.ceil(width / aperture),
-      Math.ceil(height / aperture),
-    );
-    const capture = scatter.getContext("2d")!;
-    capture.imageSmoothingQuality = "high";
-    capture.drawImage(slice.image, 0, 0, scatter.width, scatter.height);
-    ctx.globalAlpha = aperture === 16 ? 0.96 : 0.83;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(scatter, 0, 0, sw, sh);
-  }
-  ctx.restore();
+  return { seed, stars, groups };
 }

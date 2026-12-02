@@ -1,6 +1,6 @@
 # EPOCH — A galaxy in motion
 
-A live galaxy observatory built with React, TypeScript, Vite and Canvas2D. Watch four autonomous civilizations settle worlds, move cargo and contest systems. The galactic atlas, fleet camera and chronicle all read from the same simulation.
+A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch four autonomous civilizations settle worlds, move cargo and contest systems. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2.
 
 ## Desktop launchers
 
@@ -19,7 +19,7 @@ To rebuild both downloads from source, install Node.js, a current Go SDK, and Py
 ## Play from source
 
 ```sh
-npm install
+npm ci
 npm run dev
 ```
 
@@ -29,18 +29,20 @@ Open **Field guide** in the playback bar for the map controls. Each session star
 
 - Scroll or pinch from the full galactic disk through sectors and stellar neighborhoods into star systems and worlds. The 1–5 keys jump between scales. In the wide view, **Viewing angle** tilts the disk from near face-on to near edge-on. Click the locator inset while zoomed in to travel to another sector. Double-click a stellar association to resolve its members, or select a catalogued star to explore its planets.
 - Select a civilization on the **Observation deck** to see its population, vessels and inhabited systems. Choose a system to enter its planetary view. At galaxy scale the political and shipping charts spread nearby colonies apart to make ownership and fleet paths legible. Closer views use their physical coordinates.
-- Select a ship on the map or choose **Track** in **Fleets** to inspect its cargo, route, ETA and destination. Panning or zooming releases the camera. **Industry** shows the facilities on the selected world.
-- Drag the map to pan; scroll or use +/− to zoom. Home resets the camera. Search finds named stars.
+- Choose **Track** in **Fleets** to follow a crossing on the chart. Zoom in on the tracked vessel or use **Inspect ship** to see its exterior alongside the live flight plan and cargo manifest. Drag to orbit and scroll or pinch to zoom. **Back to chart** or Escape returns to the atlas. **Industry** shows the facilities on the selected world.
+- Drag the galactic map to pan and drag in a system or world view to orbit. Right-drag or Alt-drag rotates the galactic map. Scroll or use +/− to zoom. Home resets the camera. Search finds named stars.
 - Time advances at 0.25 simulated years per real second at 1×, up to 250 years per second at 1,000×. Space pauses.
 - Pause also freezes weather, engines and stellar activity. The atlas respects the device’s reduced-motion setting for camera travel and ambient animation. Ship positions and planetary orbits still track the simulation clock.
 - **Chronicle** records fleet movements, settlements, conflicts and discoveries. Filter by event type or select an event with a location to move the camera to that system.
-- Enable **sandbox controls** in Settings to dispatch vessels, fund research at Sol’s laboratory, seed life, enrich a system or trigger a supernova. Switch back to observer mode at any time. Both modes share the current universe and its save.
+- **Research** shows Sol’s propulsion projects. Observer mode automatically starts the next drive when the lab has enough supplies. Enable **sandbox controls** in Settings to choose research yourself, dispatch vessels, seed life, enrich a system or trigger a supernova. Both modes share the current universe and its save.
 - **Settings** generates a repeatable new galaxy from a numeric seed. This replaces the current save. The universe saves automatically every 15 seconds in browser storage; Save preserves it immediately.
 - On a phone, tap **Deck** to open the observation deck or the current object's inspector. Tap its X to return to the map. Pinch to zoom or use the five scale buttons.
 
 ## Simulation rules
 
-The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Each chart unit represents 50 light-years. A Terran ship initially travels at 0.02 c. It takes 212 simulated years to reach Proxima from Sol and millions to cross much of the disk. Opening a survey system generates its worlds and preserves subsequent changes. Search for a designation such as EC-01917 to visit one directly.
+The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Each chart unit represents 50 light-years. A Terran ship starts at 0.20 light-years per simulated year. At 10× playback, Sol to Proxima takes about 8.5 seconds.
+
+Sol’s lab can develop ion propulsion, nuclear pulse engines, fusion torches, antimatter drives, and warp in order. Warp covers 100,000 light-years in about 27 seconds at 10×. Each new leg uses the ship owner’s current drive, with a two-year minimum transit. Voyages already underway keep their scheduled arrival. Opening a survey system generates its worlds and preserves subsequent changes. Search for a designation such as EC-01917 to visit one directly.
 
 Every inhabited system has extraction, processing, agriculture, science and orbital facilities. Each holds a separate inventory. Local haulers have finite manifests and travel time. Ore leaves a mine aboard a hauler, reaches a refinery, becomes alloys and fuel, then travels to a starport or laboratory. Ships remove their manifest from their origin starport at launch and deliver it only on arrival. Colony ships carry real settlers and supplies; a settlement appears only on arrival. Fleets can return or dock when ownership changes during a crossing.
 
@@ -55,13 +57,13 @@ npm test
 npm run build
 ```
 
-The engine suite covers seeded generation, deterministic time stepping, cargo transfer/conservation, arrivals, colonization, friendly fleets, local research costs, autonomous expansion/conflict, and god interventions. Browser playtests cover map controls, dispatch, research, save/reload, seed generation, and desktop/mobile layouts.
+The engine suite covers seeded generation, deterministic time stepping, cargo conservation, arrival and return legs, automatic propulsion research, save migration, colonization, autonomous expansion, and interventions. Browser playtests cover map controls, the ship camera, research, save and reload, and desktop and touch layouts.
 
 ## Code
 
 - `src/sim.ts`: pure simulation, actions, inventories, factions and technology data.
-- `src/Galaxy.tsx`: Continuous camera, pointer and touch navigation.
-- `src/atlas/`: galaxy, orrery and world renderers, procedural planet surfaces, inspector and flight monitor.
+- `src/Galaxy.tsx`: WebGL lifecycle and atlas canvas.
+- `src/atlas/three/`: Three.js scene, camera, picking, route and hull rendering. Other atlas modules provide the survey catalog, artwork and inspector.
 - `src/worlds.ts`: orbital elements, planet generation and facility assignments.
 - `src/observatory/`: observer navigation, map controls, observation deck, civilization profiles, fleet tracking and chronicle.
 - `src/App.tsx`: simulation clock, camera navigation, inspectors and optional sandbox controls.

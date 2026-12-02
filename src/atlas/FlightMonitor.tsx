@@ -8,7 +8,7 @@ import {
 import { useState } from "react";
 import type { Simulation, Star } from "../sim";
 import { getWorlds } from "../worlds";
-import { eta } from "./AtlasInspector";
+import { eta } from "../observatory/time";
 import { VesselMark } from "./FlightProfile";
 import type { AtlasNavigation, AtlasTarget } from "./types";
 export default function FlightMonitor({

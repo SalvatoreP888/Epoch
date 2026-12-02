@@ -8,7 +8,6 @@ import {
   SURVEY_CAPACITY,
 } from "../galacticSpace";
 import type { SurveySystem } from "../sim";
-import type { AtlasFrame } from "./types";
 
 const CELL = 32;
 const TAU = 2 * Math.PI;
@@ -145,78 +144,22 @@ export function searchSurveySystems(
   return results;
 }
 
-export function drawSurveySystems(
-  ctx: CanvasRenderingContext2D,
-  frame: AtlasFrame,
+export function* surveySourcesInView(
+  seed: number,
+  bounds: { left: number; right: number; top: number; bottom: number },
 ) {
-  const { w, h, project, scale } = frame;
-  const widthLY = (w / scale) * LIGHT_YEARS_PER_UNIT;
-  if (widthLY > 16000 || frame.galaxyAlpha < 0.15) return;
-  const data = catalog(frame.sim.seed);
-  const origin = project(0, 0);
-  const sy = project(0, 1).y - origin.y;
-  const x1 = Math.floor((-origin.x - 8) / scale / CELL);
-  const x2 = Math.floor((w - origin.x + 8) / scale / CELL);
-  const y1 = Math.floor((-origin.y - 8) / sy / CELL);
-  const y2 = Math.floor((h - origin.y + 8) / sy / CELL);
-  const active = new Set(frame.sim.stars.map((s) => s.id));
-  const bright = frame.sim.stars
-    .map((s) => project(s.x, s.y))
-    .filter((p) => p.x > -12 && p.x < w + 12 && p.y > -12 && p.y < h + 12);
-  const separation = widthLY > 2400 ? 20 : 14;
-  const occupied = new Set<number>();
-  const labels = new Set<number>();
-  const alpha = Math.min(1, (16000 - widthLY) / 4800) * frame.galaxyAlpha;
-  ctx.save();
-  ctx.font = '9px "IBM Plex Mono", monospace';
-  for (let cy = y1; cy <= y2; cy++)
-    for (let cx = x1; cx <= x2; cx++) {
-      const bin = data.cells.get(cellKey(cx, cy));
-      if (!bin) continue;
-      for (const i of bin) {
-        const p = project(data.x[i], data.y[i]);
-        if (p.x < 0 || p.x > w || p.y < 0 || p.y > h) continue;
-        const id = `survey-${i}`;
-        if (active.has(id)) continue;
-        const cell =
-          Math.floor(p.x / separation) + 8192 * Math.floor(p.y / separation);
-        if (occupied.has(cell)) continue;
-        occupied.add(cell);
-        const close = widthLY < 320;
-        const r = (close ? 1.6 : 0.95) + data.spectral[i] * 0.13;
-        ctx.fillStyle = families[data.spectral[i]].color;
-        ctx.globalAlpha = alpha * (close ? 0.16 : 0.1);
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r * 3.1, 0, TAU);
-        ctx.fill();
-        ctx.globalAlpha = alpha * (close ? 0.9 : 0.66);
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, r, 0, TAU);
-        ctx.fill();
-        if (bright.some((q) => Math.hypot(p.x - q.x, p.y - q.y) < 14)) continue;
-        frame.targets.push({
-          id,
-          kind: "star",
-          label: designation(i),
-          x: p.x,
-          y: p.y,
-          r: close ? 10 : 7,
-        });
-        const labelCell = Math.floor(p.x / 122) + 8192 * Math.floor(p.y / 60);
-        if (
-          close &&
-          labels.size < (w < 560 ? 3 : 6) &&
-          !labels.has(labelCell) &&
-          p.x < w - 68 &&
-          p.y > 85 &&
-          p.y < h - 67
-        ) {
-          labels.add(labelCell);
-          ctx.fillStyle = "#aabac6";
-          ctx.globalAlpha = alpha * 0.72;
-          ctx.fillText(designation(i), p.x + 7, p.y - 5);
-        }
+  const data = catalog(seed);
+  for (let cy = Math.floor(bounds.top / CELL); cy <= Math.floor(bounds.bottom / CELL); cy++)
+    for (let cx = Math.floor(bounds.left / CELL); cx <= Math.floor(bounds.right / CELL); cx++)
+      for (const index of data.cells.get(cellKey(cx, cy)) ?? []) {
+        const x = data.x[index], y = data.y[index];
+        if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) continue;
+        yield {
+          id: "survey-" + index,
+          name: designation(index),
+          x,
+          y,
+          color: families[data.spectral[index]].color,
+        };
       }
-    }
-  ctx.restore();
 }

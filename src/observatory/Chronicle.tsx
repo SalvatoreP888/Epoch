@@ -40,7 +40,13 @@ export function EventTimeline({
                 title="View event location"
               >
                 {content}
-                <ArrowUpRight size={13} aria-hidden="true" />
+                {compact ? (
+                  <ArrowUpRight size={13} aria-hidden="true" />
+                ) : (
+                  <span className="obs-event-location">
+                    View system <ArrowUpRight size={14} aria-hidden="true" />
+                  </span>
+                )}
               </button>
             ) : (
               <div>{content}</div>
@@ -64,6 +70,14 @@ export default function Chronicle({
     filter === "all"
       ? sim.events
       : sim.events.filter((event) => event.type === filter);
+  const years = new Map<number, SimEvent[]>();
+  for (const event of events) {
+    const year = Math.floor(event.year);
+    const group = years.get(year) ?? [];
+    group.push(event);
+    years.set(year, group);
+  }
+  const groups = [...years].sort(([a], [b]) => b - a);
   return (
     <section className="obs-records obs-chronicle">
       <div className="obs-page-heading">
@@ -71,8 +85,8 @@ export default function Chronicle({
           <h1>Chronicle</h1>
           <p>Recorded events in seed {sim.seed}, newest first.</p>
         </div>
-        <label>
-          Event type
+        <label className="obs-field">
+          <span>Event type</span>
           <select
             value={filter}
             onChange={(e) => setFilter(e.target.value as EventType | "all")}
@@ -87,15 +101,33 @@ export default function Chronicle({
         </label>
       </div>
       {events.length ? (
-        <EventTimeline events={events} onLocate={onLocate} />
+        <div className="obs-chronicle-years">
+          {groups.map(([year, entries]) => (
+            <section
+              className="obs-year-group"
+              key={year}
+              aria-label={"Year " + year}
+            >
+              <h2>{year}</h2>
+              <EventTimeline events={entries} onLocate={onLocate} />
+            </section>
+          ))}
+        </div>
       ) : (
-        <p className="obs-empty">
-          No{" "}
-          {filter === "all"
-            ? "events"
-            : types[filter].toLowerCase() + " events"}{" "}
-          recorded yet.
-        </p>
+        <div>
+          <p className="obs-empty" role="status">
+            No {filter === "all" ? "events" : types[filter].toLowerCase()}{" "}
+            recorded yet.
+          </p>
+          {filter !== "all" && (
+            <button
+              className="obs-quiet-button"
+              onClick={() => setFilter("all")}
+            >
+              Clear filter
+            </button>
+          )}
+        </div>
       )}
     </section>
   );

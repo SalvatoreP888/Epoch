@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   Box,
   Check,
@@ -8,6 +14,7 @@ import {
   Layers3,
   Minus,
   Orbit,
+  PanelRightClose,
   PanelRightOpen,
   Plus,
   RotateCcw,
@@ -24,12 +31,14 @@ import type { Simulation } from "../sim";
 
 type Stop = AtlasLevel | GalaxyBand;
 type Layer = "political" | "logistics" | "resources";
+export type MapMenu = "search" | "layers" | null;
+
 const stops = [
   { id: "galaxy", name: "Galaxy", icon: Orbit },
   { id: "sector", name: "Sector", icon: Scan },
   { id: "neighborhood", name: "Local", icon: Crosshair },
   { id: "system", name: "System", icon: Sun },
-  { id: "world", name: "World", icon: Globe2 },
+  { id: "world", name: "Planet", icon: Globe2 },
 ] as const;
 const layers = [
   { id: "political", name: "Political", icon: Users },
@@ -37,118 +46,223 @@ const layers = [
   { id: "resources", name: "Resources", icon: Box },
 ] as const;
 
+export function CameraControls({
+  onZoom,
+  onReset,
+  resetLabel = "Reset map view",
+}: {
+  onZoom: (delta: number) => void;
+  onReset: () => void;
+  resetLabel?: string;
+}) {
+  return (
+    <div className="obs-zoom" role="group" aria-label="Camera controls">
+      <button
+        aria-label="Zoom out"
+        title="Zoom out (−)"
+        onClick={() => onZoom(-1)}
+      >
+        <Minus size={17} />
+      </button>
+      <button
+        aria-label="Zoom in"
+        title="Zoom in (+)"
+        onClick={() => onZoom(1)}
+      >
+        <Plus size={17} />
+      </button>
+      <button
+        aria-label={resetLabel}
+        title={resetLabel + " (Home)"}
+        onClick={onReset}
+      >
+        <RotateCcw size={16} />
+      </button>
+    </div>
+  );
+}
+
+export function DetailsControl({
+  open,
+  compact,
+  label,
+  buttonRef,
+  onToggle,
+}: {
+  open: boolean;
+  compact: boolean;
+  label: string;
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  onToggle: () => void;
+}) {
+  const Icon = open && !compact ? PanelRightClose : PanelRightOpen;
+  return (
+    <button
+      ref={buttonRef}
+      className="obs-detail-toggle"
+      aria-label={(open ? "Hide " : "Open ") + label.toLowerCase()}
+      aria-expanded={open}
+      aria-haspopup={compact ? "dialog" : undefined}
+      title={(open ? "Hide " : "Open ") + label}
+      onClick={onToggle}
+    >
+      <Icon size={16} aria-hidden="true" />
+      <span>
+        {open && !compact
+          ? "Hide details"
+          : label === "Flight details"
+            ? label
+            : "Details"}
+      </span>
+    </button>
+  );
+}
+
 export default function MapControls({
   sim,
   title,
+  location,
   subtitle,
   stop,
   layer,
   inclination,
+  menu,
+  onMenuChange,
   onLayer,
   onInclination,
   onStop,
   onSystem,
-  onDeck,
+  details,
   onZoom,
   onReset,
 }: {
   sim: Simulation;
   title: string;
+  location?: string;
   subtitle: string;
   stop: Stop;
   layer: Layer;
   inclination: number;
+  menu: MapMenu;
+  onMenuChange: (menu: MapMenu) => void;
   onLayer: (layer: Layer) => void;
   onInclination: (n: number) => void;
   onStop: (stop: Stop) => void;
   onSystem: (id: string) => void;
-  onDeck: () => void;
+  details: ReactNode;
   onZoom: (delta: number) => void;
   onReset: () => void;
 }) {
-  const [menu, setMenu] = useState<"search" | "layers" | null>(null);
   const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(-1);
   const tools = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!menu) return;
-    const outside = (e: PointerEvent) => {
-      if (e.target instanceof Node && !tools.current?.contains(e.target))
-        setMenu(null);
-    };
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        tools.current
-          ?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')
-          ?.focus();
-        setMenu(null);
-      }
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", escape);
-    };
-  }, [menu]);
-
+  const field = useRef<HTMLInputElement>(null);
+  const searchButton = useRef<HTMLButtonElement>(null);
+  const layerButton = useRef<HTMLButtonElement>(null);
+  const isChart = stop !== "system" && stop !== "world";
   const search = query.trim().toLowerCase();
   const known =
     search && menu === "search"
       ? sim.stars
-          .filter((s) => s.name.toLowerCase().includes(search))
+          .filter((star) => star.name.toLowerCase().includes(search))
           .slice(0, 7)
       : [];
   const matches = [
     ...known,
     ...(search && menu === "search" && known.length < 7
       ? searchSurveySystems(sim.seed, search, 7)
-          .filter((s) => !known.some((k) => k.id === s.id))
+          .filter((star) => !known.some((item) => item.id === star.id))
           .slice(0, 7 - known.length)
       : []),
   ];
+  const active = matches[index];
+
+  useEffect(() => {
+    if (!menu) return;
+    if (menu === "search") field.current?.focus({ preventScroll: true });
+    else
+      tools.current
+        ?.querySelector<HTMLButtonElement>(".obs-popover button")
+        ?.focus({ preventScroll: true });
+    const dismiss = (e: PointerEvent) => {
+      if (e.target instanceof Node && !tools.current?.contains(e.target))
+        onMenuChange(null);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onMenuChange(null);
+      (menu === "search" ? searchButton : layerButton).current?.focus({
+        preventScroll: true,
+      });
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [menu, onMenuChange]);
+
+  function choose(id: string) {
+    onSystem(id);
+    onMenuChange(null);
+    setQuery("");
+    setIndex(-1);
+    searchButton.current?.focus({ preventScroll: true });
+  }
 
   return (
     <>
-      <div className="obs-chart-heading">
-        <h1>{title}</h1>
+      <div className="obs-chart-heading" data-atlas-obstacle>
+        {location && <div className="obs-chart-location">{location}</div>}
+        <h1 tabIndex={-1}>{title}</h1>
         <p>{subtitle}</p>
       </div>
-      <div className="obs-map-tools" ref={tools}>
+      <div className="obs-map-tools" ref={tools} data-atlas-obstacle>
         <button
+          ref={searchButton}
           className="obs-search-toggle"
           aria-label="Search systems"
-          title="Find a star system"
+          title="Find a star system (/)"
           aria-expanded={menu === "search"}
-          onClick={() => setMenu(menu === "search" ? null : "search")}
+          aria-controls={menu === "search" ? "atlas-search" : undefined}
+          onClick={() => onMenuChange(menu === "search" ? null : "search")}
         >
-          <Search size={15} />
+          <Search size={16} aria-hidden="true" />
+          <span>Search</span>
+          <kbd aria-hidden="true">/</kbd>
         </button>
-        {stop !== "system" && stop !== "world" && (
+        {isChart && (
           <button
+            ref={layerButton}
             className="obs-layer-toggle"
             aria-label="Map layers"
             aria-expanded={menu === "layers"}
-            onClick={() => setMenu(menu === "layers" ? null : "layers")}
+            aria-controls={menu === "layers" ? "atlas-layers" : undefined}
+            onClick={() => onMenuChange(menu === "layers" ? null : "layers")}
           >
-            <Layers3 size={16} />
-            <span>{layers.find((l) => l.id === layer)?.name}</span>
-            <ChevronDown size={12} />
+            <Layers3 size={16} aria-hidden="true" />
+            <span>{layers.find((option) => option.id === layer)?.name}</span>
+            <ChevronDown size={12} aria-hidden="true" />
           </button>
         )}
-        {menu === "layers" && stop !== "system" && stop !== "world" && (
-          <div className="obs-popover">
+        {menu === "layers" && isChart && (
+          <div className="obs-popover" id="atlas-layers" data-atlas-obstacle>
             {layers.map(({ id, name, icon: Icon }) => (
               <button
                 key={id}
                 aria-pressed={id === layer}
                 onClick={() => {
                   onLayer(id);
-                  setMenu(null);
+                  onMenuChange(null);
+                  layerButton.current?.focus({ preventScroll: true });
                 }}
               >
-                <Icon size={15} />
+                <Icon size={15} aria-hidden="true" />
                 <span>{name}</span>
-                {id === layer && <Check size={13} />}
+                {id === layer && <Check size={13} aria-hidden="true" />}
               </button>
             ))}
             {stop === "galaxy" && layer !== "resources" && (
@@ -173,85 +287,117 @@ export default function MapControls({
           </div>
         )}
         {menu === "search" && (
-          <div className="obs-popover obs-search-box">
-            <label>
-              <Search size={15} />
+          <div
+            className="obs-popover obs-search-box"
+            id="atlas-search"
+            data-atlas-obstacle
+          >
+            <div className="obs-search-field">
+              <Search size={16} aria-hidden="true" />
               <input
-                autoFocus
+                ref={field}
+                type="text"
+                role="combobox"
                 aria-label="Find a star system"
-                placeholder="Find a star system"
+                aria-autocomplete="list"
+                aria-expanded="true"
+                aria-controls="atlas-search-results"
+                aria-activedescendant={
+                  active ? "atlas-result-" + active.id : undefined
+                }
+                placeholder="System name or survey code"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setIndex(-1);
+                }}
+                onKeyDown={(e) => {
+                  if (!matches.length) return;
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const step = e.key === "ArrowDown" ? 1 : -1;
+                    setIndex((current) =>
+                      current < 0
+                        ? step === 1
+                          ? 0
+                          : matches.length - 1
+                        : (current + step + matches.length) % matches.length,
+                    );
+                  }
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    choose((active ?? matches[0]).id);
+                  }
+                }}
               />
               {query && (
-                <button aria-label="Clear search" onClick={() => setQuery("")}>
-                  <X size={13} />
+                <button
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setQuery("");
+                    setIndex(-1);
+                    field.current?.focus();
+                  }}
+                >
+                  <X size={15} />
                 </button>
               )}
-            </label>
-            {matches.map((s) => (
-              <button
-                key={s.id}
-                onClick={() => {
-                  onSystem(s.id);
-                  setMenu(null);
-                  setQuery("");
-                }}
-              >
-                <Sun size={14} />
-                <span>{s.name}</span>
-              </button>
-            ))}
-            {search && !matches.length && <p>No matching systems</p>}
+            </div>
+            <div
+              id="atlas-search-results"
+              role="listbox"
+              aria-label="Matching systems"
+            >
+              {matches.map((star, position) => (
+                <button
+                  key={star.id}
+                  id={"atlas-result-" + star.id}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={index === position}
+                  onPointerMove={(event) => {
+                    if (event.pointerType === "mouse") setIndex(position);
+                  }}
+                  onClick={() => choose(star.id)}
+                >
+                  <Sun size={14} aria-hidden="true" />
+                  <span>
+                    {star.name}
+                    <small>{star.regionName}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+            {!search && <p>Try Proxima Centauri or EC-01917.</p>}
+            {search && !matches.length && (
+              <p role="status">No matching systems.</p>
+            )}
           </div>
         )}
       </div>
       <div className="obs-map-bottom">
-        <div className="obs-stops" role="group" aria-label="Map scale">
-          {stops.map(({ id, name, icon: Icon }, i) => (
+        <div
+          className="obs-stops"
+          role="group"
+          aria-label="Map scale"
+          data-atlas-obstacle
+        >
+          {stops.map(({ id, name, icon: Icon }, position) => (
             <button
               key={id}
               aria-label={`View ${id} scale`}
               aria-pressed={stop === id}
-              title={`${name} (${i + 1})`}
+              title={`${name} (${position + 1})`}
               onClick={() => onStop(id)}
             >
-              <Icon size={15} />
+              <Icon size={15} aria-hidden="true" />
               <span>{name}</span>
             </button>
           ))}
         </div>
-        <button
-          className="obs-deck-toggle"
-          onClick={onDeck}
-          aria-label="Open observation deck"
-          title="Open observation deck"
-        >
-          <PanelRightOpen size={16} />
-          <span>Deck</span>
-        </button>
-        <div className="obs-zoom" role="group" aria-label="Map camera">
-          <button
-            aria-label="Zoom out"
-            title="Zoom out"
-            onClick={() => onZoom(-1)}
-          >
-            <Minus size={16} />
-          </button>
-          <button
-            aria-label="Zoom in"
-            title="Zoom in"
-            onClick={() => onZoom(1)}
-          >
-            <Plus size={16} />
-          </button>
-          <button
-            aria-label="Reset map view"
-            title="Reset map view (Home)"
-            onClick={onReset}
-          >
-            <RotateCcw size={15} />
-          </button>
+        <div className="obs-camera-actions" data-atlas-obstacle>
+          {details}
+          <CameraControls onZoom={onZoom} onReset={onReset} />
         </div>
       </div>
     </>

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Star } from "../sim";
-import { drawStellarPortrait } from "./SystemView";
+import { drawStellarPortrait } from "./stellarPortraitArt";
 
 /** The inspector photographs the same star as the orrery from a closer viewpoint. */
 export default function StellarPortrait({

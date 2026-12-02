@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { ArrowRight, Crosshair, Plus } from "lucide-react";
-import { eta } from "../atlas/AtlasInspector";
+import { useLayoutEffect, useRef, type RefObject } from "react";
+import { ArrowRight, Box, Crosshair, Plus, Search } from "lucide-react";
+import { eta, playbackEta } from "./time";
 import { VesselMark } from "../atlas/FlightProfile";
 import { formatTonnes } from "../persistence";
 import type { Ship, ShipKind, Simulation } from "../sim";
@@ -11,59 +11,145 @@ const kinds: Record<ShipKind, string> = {
   warship: "Warship",
 };
 
+export type FleetFilters = { query: string; kind: ShipKind | "all" };
+
 export default function Fleets({
   sim,
+  paused,
+  speed,
+  filters,
+  onFilters,
+  scrollPosition,
+  restoreShip,
   onTrack,
+  onInspect,
   onLocate,
   onDispatch,
 }: {
   sim: Simulation;
+  paused: boolean;
+  speed: number;
+  filters: FleetFilters;
+  onFilters: (filters: FleetFilters) => void;
+  scrollPosition: RefObject<number>;
+  restoreShip: RefObject<string | null>;
   onTrack: (ship: Ship) => void;
+  onInspect: (ship: Ship) => void;
   onLocate: (starId: string) => void;
   onDispatch?: () => void;
 }) {
-  const [filter, setFilter] = useState<ShipKind | "all">("all");
-  const ships = sim.ships.filter((s) => filter === "all" || s.kind === filter);
-  const names = new Map(sim.stars.map((s) => [s.id, s.name]));
+  const page = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const names = new Map(sim.stars.map((star) => [star.id, star.name]));
+  const search = filters.query.trim().toLowerCase();
+  const filtering = filters.kind !== "all" || search.length > 0;
+  const ships = sim.ships.filter(
+    (ship) =>
+      (filters.kind === "all" || ship.kind === filters.kind) &&
+      (!search ||
+        [ship.name, names.get(ship.origin), names.get(ship.destination)].some(
+          (value) => value?.toLowerCase().includes(search),
+        )),
+  );
+
+  useLayoutEffect(() => {
+    if (!page.current) return;
+    page.current.scrollTop = scrollPosition.current;
+    if (!restoreShip.current) return;
+    const button = Array.from(
+      page.current.querySelectorAll<HTMLButtonElement>("[data-inspect-ship]"),
+    ).find(
+      (candidate) => candidate.dataset.inspectShip === restoreShip.current,
+    );
+    (button ?? heading.current)?.focus({ preventScroll: true });
+    restoreShip.current = null;
+  }, [scrollPosition, restoreShip]);
+
+  function updateFilters(next: FleetFilters) {
+    if (page.current) page.current.scrollTop = 0;
+    scrollPosition.current = 0;
+    onFilters(next);
+  }
+
   return (
-    <section className="obs-records obs-fleet-page">
+    <section
+      ref={page}
+      className="obs-records obs-fleet-page"
+      onScroll={(event) => {
+        scrollPosition.current = event.currentTarget.scrollTop;
+      }}
+    >
       <div className="obs-page-heading">
         <div>
-          <h1>Fleets</h1>
+          <h1 ref={heading} tabIndex={-1}>
+            Fleets
+          </h1>
           <p>{sim.ships.length} vessels in interstellar transit</p>
         </div>
-        <label>
-          Vessel class
+        {onDispatch && (
+          <button className="obs-action" onClick={onDispatch}>
+            <Plus size={16} aria-hidden="true" /> Dispatch vessel
+          </button>
+        )}
+      </div>
+      <div className="obs-record-filters">
+        <label className="obs-field">
+          <span>Vessel or system</span>
+          <span className="obs-field-search">
+            <Search size={16} aria-hidden="true" />
+            <input
+              type="search"
+              value={filters.query}
+              placeholder="Search by name"
+              onChange={(event) =>
+                updateFilters({ ...filters, query: event.target.value })
+              }
+            />
+          </span>
+        </label>
+        <label className="obs-field">
+          <span>Vessel class</span>
           <select
             aria-label="Filter vessels"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value as ShipKind | "all")}
+            value={filters.kind}
+            onChange={(event) =>
+              updateFilters({
+                ...filters,
+                kind: event.target.value as FleetFilters["kind"],
+              })
+            }
           >
             <option value="all">All vessels</option>
-            {Object.entries(kinds).map(([key, name]) => (
-              <option value={key} key={key}>
+            {Object.entries(kinds).map(([kind, name]) => (
+              <option value={kind} key={kind}>
                 {name}
               </option>
             ))}
           </select>
         </label>
+        {filtering && (
+          <button
+            className="obs-quiet-button"
+            onClick={() => updateFilters({ query: "", kind: "all" })}
+          >
+            Clear filters
+          </button>
+        )}
       </div>
-      {onDispatch && (
-        <button className="obs-action" onClick={onDispatch}>
-          <Plus size={15} />
-          Dispatch vessel
-        </button>
-      )}
       {ships.length ? (
-        <table className="obs-fleet-table">
+        <table
+          className="obs-fleet-table"
+          role="table"
+          aria-label="Vessels in transit"
+        >
           <thead>
             <tr>
-              <th>Vessel</th>
-              <th>Route</th>
-              <th>Cargo</th>
-              <th>Crossing</th>
-              <th>Arrival in</th>
-              <th>
+              <th scope="col">Vessel</th>
+              <th scope="col">Route</th>
+              <th scope="col">Cargo</th>
+              <th scope="col">Progress</th>
+              <th scope="col">Arrival in</th>
+              <th scope="col">
                 <span className="obs-sr">Camera</span>
               </th>
             </tr>
@@ -72,9 +158,13 @@ export default function Fleets({
             {ships.map((ship) => {
               const faction = sim.factions[ship.owner];
               const { science, ...mass } = ship.cargo;
+              const remaining = Math.max(
+                0,
+                (1 - ship.progress) * ship.totalYears,
+              );
               return (
                 <tr key={ship.id}>
-                  <td>
+                  <td data-column="vessel">
                     <div className="obs-vessel">
                       <span style={{ color: faction?.color }}>
                         <VesselMark kind={ship.kind} size={27} />
@@ -87,43 +177,67 @@ export default function Fleets({
                       </div>
                     </div>
                   </td>
-                  <td>
+                  <td data-column="route">
                     <div className="obs-route">
                       <button onClick={() => onLocate(ship.origin)}>
                         {names.get(ship.origin)}
                       </button>
-                      <ArrowRight size={13} />
+                      <ArrowRight size={13} aria-hidden="true" />
                       <button onClick={() => onLocate(ship.destination)}>
                         {names.get(ship.destination)}
                       </button>
                     </div>
                   </td>
-                  <td className="obs-cargo">
+                  <td className="obs-cargo" data-column="cargo">
                     {formatTonnes(
-                      Object.values(mass).reduce((n, v) => n + v, 0),
+                      Object.values(mass).reduce(
+                        (total, value) => total + value,
+                        0,
+                      ),
                     )}{" "}
-                    kt{science > 0 && <small>{formatTonnes(science)} RP</small>}
+                    kt
+                    {science > 0 && <small>{formatTonnes(science)} RP</small>}
                   </td>
-                  <td>
+                  <td data-column="progress">
                     <div className="obs-crossing">
-                      <i>
+                      <i aria-hidden="true">
                         <b style={{ width: ship.progress * 100 + "%" }} />
                       </i>
-                      {(ship.progress * 100).toFixed(1)}%
+                      <span>{(ship.progress * 100).toFixed(1)}%</span>
                     </div>
                   </td>
-                  <td className="obs-arrival">
-                    {eta((1 - ship.progress) * ship.totalYears)}
+                  <td className="obs-arrival" data-column="arrival">
+                    <span>
+                      {eta(remaining)} <small>sim.</small>
+                    </span>
+                    {!paused && (
+                      <small className="obs-playback-estimate">
+                        {playbackEta(remaining, speed)} at {speed}×
+                      </small>
+                    )}
                   </td>
-                  <td>
-                    <button
-                      className="obs-track"
-                      onClick={() => onTrack(ship)}
-                      aria-label={`Track ${ship.name}`}
-                    >
-                      <Crosshair size={15} />
-                      Track
-                    </button>
+                  <td data-column="actions">
+                    <div className="obs-fleet-actions">
+                      <button
+                        className="obs-track"
+                        onClick={() => onTrack(ship)}
+                        aria-label={`Track route for ${ship.name}`}
+                      >
+                        <Crosshair size={15} aria-hidden="true" /> Track route
+                      </button>
+                      <button
+                        className="obs-track obs-inspect-ship"
+                        data-inspect-ship={ship.id}
+                        onClick={() => {
+                          scrollPosition.current = page.current?.scrollTop ?? 0;
+                          restoreShip.current = ship.id;
+                          onInspect(ship);
+                        }}
+                        aria-label={`Inspect ship ${ship.name}`}
+                      >
+                        <Box size={15} aria-hidden="true" /> Inspect ship
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );
@@ -131,7 +245,11 @@ export default function Fleets({
           </tbody>
         </table>
       ) : (
-        <p className="obs-empty">No vessels of this class are in transit.</p>
+        <p className="obs-empty" role="status">
+          {filtering
+            ? "No vessels match these filters."
+            : "No vessels are in transit."}
+        </p>
       )}
     </section>
   );

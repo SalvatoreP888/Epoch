@@ -98,12 +98,23 @@ export default function Civilizations({
           className="obs-profile"
           style={{ "--faction": faction.color } as CSSProperties}
         >
-          <div className="obs-profile-title">
-            <FactionCrest faction={faction} />
-            <div>
-              <p>{faction.disposition}</p>
-              <h2>{faction.name}</h2>
+          <div className="obs-profile-lead">
+            <div className="obs-profile-title">
+              <FactionCrest faction={faction} />
+              <div>
+                <p>{faction.disposition}</p>
+                <h2>{faction.name}</h2>
+              </div>
             </div>
+            {home && (
+              <button
+                className="obs-action obs-primary-action"
+                onClick={() => onLocate(home.id)}
+              >
+                <Telescope size={16} aria-hidden="true" /> View {home.name}{" "}
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </button>
+            )}
           </div>
           <p className="obs-profile-description">{faction.description}</p>
           <dl className="obs-facts">
@@ -126,12 +137,6 @@ export default function Civilizations({
               </dd>
             </div>
           </dl>
-          {home && (
-            <button className="obs-action" onClick={() => onLocate(home.id)}>
-              <Telescope size={16} /> Observe {home.name}
-              <ArrowUpRight size={14} />
-            </button>
-          )}
           <h3>Inhabited systems</h3>
           <div className="obs-systems">
             {systems.length ? (

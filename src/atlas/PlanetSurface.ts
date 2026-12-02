@@ -106,10 +106,13 @@ const observedSurfaces: Record<string, string> = {
 const observations = new Map<string, Texture>();
 const requestedMaps = new Set<string>();
 const observationListeners = new Map<string, Set<() => void>>();
-export function observedTexture(world: World) {
-  const asset = world.id.startsWith("sol-world-")
+export function observedMapPath(world: World) {
+  return world.id.startsWith("sol-world-")
     ? observedSurfaces[world.name]
     : undefined;
+}
+export function observedTexture(world: World) {
+  const asset = observedMapPath(world);
   if (!asset) return undefined;
   if (requestedMaps.has(asset)) return observations.get(asset);
   requestedMaps.add(asset);
@@ -431,7 +434,7 @@ function proceduralTexture(world: World, seed: number, small = false): Texture {
     addImpactTerrain(data, width, height, world, r);
   return { width, height, data };
 }
-function textureFor(world: World, seed: number, small: boolean) {
+export function textureFor(world: World, seed: number, small: boolean) {
   const observed = observedTexture(world);
   if (observed) return observed;
   const key = world.id + "|" + seed + "|" + (small ? 1 : 0);

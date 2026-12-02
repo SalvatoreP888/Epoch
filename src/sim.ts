@@ -163,6 +163,7 @@ export interface Tech {
   cost: Cargo;
   duration: number;
   description: string;
+  cruiseSpeed?: number;
 }
 export interface Simulation {
   version: 3;
@@ -215,26 +216,21 @@ export const distanceLY = (
   b: Pick<Star, "x" | "y">,
 ) => Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
 export function shipSpeed(sim: Simulation, owner = 0): number {
-  return (
-    0.02 *
-    (owner === 0
-      ? sim.research.completed.includes("fusion-torch")
-        ? 4
-        : sim.research.completed.includes("ion-drives")
-          ? 1.8
-          : 1
-      : 1.15)
+  if (owner !== 0) return 0.23;
+  return sim.techs.reduce(
+    (speed, tech) => tech.cruiseSpeed && sim.research.completed.includes(tech.id)
+      ? Math.max(speed, tech.cruiseSpeed)
+      : speed,
+    0.2,
   );
 }
 export function travelYears(
   sim: Simulation,
   origin: Star,
   destination: Star,
+  owner = origin.owner,
 ): number {
-  return Math.max(
-    8,
-    distanceLY(origin, destination) / shipSpeed(sim, origin.owner),
-  );
+  return Math.max(2, distanceLY(origin, destination) / shipSpeed(sim, owner));
 }
 export function getInventory(star: Star): Cargo {
   const c = emptyCargo();
@@ -397,15 +393,6 @@ const TECH_DATA: Array<
   [string, string, Tech["category"], number, string[], number, string]
 > = [
   [
-    "ion-drives",
-    "Ion propulsion",
-    "Propulsion",
-    1,
-    [],
-    40,
-    "Electrostatic engines increase cruise velocity from 0.02c to 0.036c. New vessels only.",
-  ],
-  [
     "closed-cycle",
     "Closed-cycle habitats",
     "Society",
@@ -431,15 +418,6 @@ const TECH_DATA: Array<
     ["autonomous-haulers"],
     65,
     "Improve planetary alloy conversion by 50%. Feedstock must reach a refinery.",
-  ],
-  [
-    "nuclear-pulse",
-    "Nuclear pulse engines",
-    "Propulsion",
-    2,
-    ["ion-drives"],
-    80,
-    "Long-range propulsion research provides the foundations for fusion travel.",
   ],
   [
     "generation-ships",
@@ -469,15 +447,6 @@ const TECH_DATA: Array<
     "Mine through the planetary crust. Raw ore extraction increases by 60%.",
   ],
   [
-    "fusion-torch",
-    "Fusion torch drives",
-    "Propulsion",
-    3,
-    ["nuclear-pulse", "orbital-foundries"],
-    160,
-    "Magnetically confined fusion increases new vessel cruise speed to 0.08c.",
-  ],
-  [
     "helium-breeding",
     "Helium-3 breeding",
     "Industry",
@@ -503,15 +472,6 @@ const TECH_DATA: Array<
     ["railgun-batteries", "ion-drives"],
     95,
     "Terran warships gain a decisive combat advantage in contested systems.",
-  ],
-  [
-    "antimatter",
-    "Antimatter containment",
-    "Propulsion",
-    4,
-    ["fusion-torch", "helium-breeding"],
-    350,
-    "A century-spanning research program toward a new era of interstellar transit.",
   ],
   [
     "stellar-forges",
@@ -559,6 +519,66 @@ const TECH_DATA: Array<
     "A civilization capable of thriving across millennia. Population growth doubles.",
   ],
 ];
+const PROPULSION_DATA = [
+  {
+    id: "ion-drives",
+    name: "Ion propulsion",
+    cruiseSpeed: 0.4,
+    duration: 20,
+    cost: { metal: 50, fuel: 22, science: 60 },
+    description: "Electrostatic drives halve the cruise time of new Terran crossing legs.",
+  },
+  {
+    id: "nuclear-pulse",
+    name: "Nuclear pulse engines",
+    cruiseSpeed: 0.75,
+    duration: 30,
+    cost: { metal: 75, fuel: 30, science: 85 },
+    description: "Pulse engines bring neighboring systems within a few years of departure.",
+  },
+  {
+    id: "fusion-torch",
+    name: "Fusion torch drives",
+    cruiseSpeed: 0.95,
+    duration: 45,
+    cost: { metal: 100, fuel: 40, science: 120 },
+    description: "A sustained fusion torch carries new Terran flights close to light speed.",
+  },
+  {
+    id: "antimatter",
+    name: "Antimatter drive",
+    cruiseSpeed: 120,
+    duration: 60,
+    cost: { metal: 140, fuel: 50, science: 160 },
+    description: "Antimatter containment powers the first faster-than-light crossings between regions.",
+  },
+  {
+    id: "warp-drive",
+    name: "Warp drive",
+    cruiseSpeed: 1500,
+    duration: 75,
+    cost: { metal: 170, fuel: 65, science: 180 },
+    description: "A sustained warp field opens routes across the full galactic disk.",
+  },
+];
+function technologies(): Tech[] {
+  const propulsion = PROPULSION_DATA.map<Tech>((tech, i) => ({
+    ...tech,
+    category: "Propulsion",
+    tier: i + 1,
+    prerequisites: i > 0 ? [PROPULSION_DATA[i - 1].id] : [],
+    cost: cargo(tech.cost),
+  }));
+  const other = TECH_DATA.map<Tech>(([id, name, category, tier, prerequisites, duration, description]) => ({
+    id, name, category, tier, prerequisites: [...prerequisites], duration, description,
+    cost: cargo({
+      metal: Math.round(65 * tier ** 2.2),
+      fuel: Math.round(28 * tier ** 2.3),
+      science: Math.round(90 * tier ** 2.5),
+    }),
+  }));
+  return [...propulsion, ...other].sort((a, b) => a.tier - b.tier);
+}
 const stellarTypes = [
   "G-type main sequence",
   "K-type orange dwarf",
@@ -764,22 +784,7 @@ export function createSimulation(seed = 7): Simulation {
     ],
     ships: [],
     events: [],
-    techs: TECH_DATA.map(
-      ([id, name, category, tier, prerequisites, duration, description]) => ({
-        id,
-        name,
-        category,
-        tier,
-        prerequisites,
-        duration,
-        description,
-        cost: cargo({
-          metal: Math.round(65 * tier ** 2.2),
-          fuel: Math.round(28 * tier ** 2.3),
-          science: Math.round(90 * tier ** 2.5),
-        }),
-      }),
-    ),
+    techs: technologies(),
     research: { active: null, progress: 0, completed: [] },
     ledger: {
       initial: emptyCargo(),
@@ -985,7 +990,7 @@ export function createSimulation(seed = 7): Simulation {
   log(
     sim,
     "logistics",
-    `${sim.ships[0].name} departed Sol. Its crew will not see home again.`,
+    `${sim.ships[0].name} departed Sol on its first interstellar crossing.`,
     "sol",
   );
   sim.ledger = {
@@ -1071,6 +1076,7 @@ export function dispatchShip(
     "Venture",
     "Far Shore",
   ];
+  const totalYears = travelYears(sim, origin, destination);
   const ship: Ship = {
     id: `ship-${id}`,
     name: `${origin.owner === 0 ? "TSS" : origin.owner === 1 ? "ADS" : origin.owner === 2 ? "VCS" : "VAS"} ${names[id % names.length]}`,
@@ -1080,7 +1086,7 @@ export function dispatchShip(
     kind,
     cargo: load,
     progress: 0,
-    totalYears: travelYears(sim, origin, destination),
+    totalYears,
     population: passengers,
     health: 100,
     ...routeFields(
@@ -1088,7 +1094,7 @@ export function dispatchShip(
       origin,
       destination,
       sim.year,
-      travelYears(sim, origin, destination),
+      totalYears,
     ),
   };
   origin.population -= ship.population;
@@ -1106,37 +1112,43 @@ export function dispatchShip(
     message: `${ship.name} launched. ${Math.ceil(ship.totalYears)} years to ${destination.name}. Cargo is aboard; no resources teleport.`,
   };
 }
-export function queueResearch(sim: Simulation, techId: string): ActionResult {
-  const tech = sim.techs.find((t) => t.id === techId);
-  if (!tech) return { ok: false, message: "Unknown research project." };
+export function nextPropulsionTech(sim: Simulation): Tech | undefined {
+  return sim.techs.find(
+    (tech) => tech.cruiseSpeed && !sim.research.completed.includes(tech.id),
+  );
+}
+export function researchAvailability(sim: Simulation, tech: Tech): { lab: Facility } | { message: string } {
   if (sim.research.active)
     return {
-      ok: false,
       message: "Finish the current research program before beginning another.",
     };
-  if (sim.research.completed.includes(techId))
+  if (sim.research.completed.includes(tech.id))
     return {
-      ok: false,
       message: "This technology has already been discovered.",
     };
   if (tech.prerequisites.some((id) => !sim.research.completed.includes(id)))
     return {
-      ok: false,
       message: "Complete the prerequisite technologies first.",
     };
   const sol = sim.stars.find((s) => s.id === "sol"),
     lab = sol?.facilities.find((f) => f.kind === "lab");
-  if (!lab || sol?.owner !== 0)
+  if (!lab || sol?.owner !== 0 || sol.destroyed)
     return {
-      ok: false,
       message: "The Terran research institute at Sol is unavailable.",
     };
   for (const r of RESOURCES)
     if (lab.inventory[r] + 1e-9 < tech.cost[r])
       return {
-        ok: false,
         message: `Sol research institute needs ${Math.ceil(tech.cost[r] - lab.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Haulers must deliver supplies from the orbital terminal.`,
       };
+  return { lab };
+}
+export function queueResearch(sim: Simulation, techId: string): ActionResult {
+  const tech = sim.techs.find((t) => t.id === techId);
+  if (!tech) return { ok: false, message: "Unknown research project." };
+  const availability = researchAvailability(sim, tech);
+  if ("message" in availability) return { ok: false, message: availability.message };
+  const { lab } = availability;
   for (const r of RESOURCES) consume(sim, lab.inventory, r, tech.cost[r]);
   sim.research.active = tech.id;
   sim.research.progress = 0;
@@ -1377,7 +1389,9 @@ function simulateWorld(
   );
   star.stocks = getInventory(star);
 }
-function arrive(sim: Simulation, ship: Ship) {
+export type CrossingOutcome = "arrived" | "lost";
+
+function arrive(sim: Simulation, ship: Ship): CrossingOutcome | "return" {
   const target = sim.stars.find((s) => s.id === ship.destination)!;
   if (target.destroyed) {
     for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
@@ -1387,7 +1401,7 @@ function arrive(sim: Simulation, ship: Ship) {
       `${ship.name} was lost in the remnants of ${target.name}.`,
       target.id,
     );
-    return;
+    return "lost";
   }
   if (ship.kind === "warship" && target.owner !== ship.owner) {
     sim.conflicts++;
@@ -1419,7 +1433,7 @@ function arrive(sim: Simulation, ship: Ship) {
         "engagement",
       );
       for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
-      return;
+      return "lost";
     }
   }
   let newlySettled = false;
@@ -1448,7 +1462,7 @@ function arrive(sim: Simulation, ship: Ship) {
       ship.destination = ship.origin;
       ship.origin = target.id;
       ship.progress = 0;
-      ship.totalYears = travelYears(sim, target, destination);
+      ship.totalYears = travelYears(sim, target, destination, ship.owner);
       Object.assign(
         ship,
         routeFields(sim, target, destination, sim.year, ship.totalYears),
@@ -1487,7 +1501,10 @@ function arrive(sim: Simulation, ship: Ship) {
         `${ship.name} delivered ${Math.round(sumCargo(ship.cargo))} kt of supplies to ${target.name}.`,
         target.id,
       );
-  } else for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+    return "arrived";
+  }
+  for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+  return "lost";
 }
 function autonomy(sim: Simulation) {
   for (const faction of sim.factions) {
@@ -1539,7 +1556,12 @@ function autonomy(sim: Simulation) {
     }
   }
 }
-export function tick(sim: Simulation, years: number): void {
+interface TickOptions {
+  autoPropulsion?: boolean;
+  onCrossingEnd?: (ship: Ship, outcome: CrossingOutcome) => void;
+}
+
+export function tick(sim: Simulation, years: number, { autoPropulsion = false, onCrossingEnd }: TickOptions = {}): void {
   if (!Number.isFinite(years) || years <= 0) return;
   sim.remainder += Math.min(years, 5000);
   const dt = 0.1;
@@ -1558,7 +1580,9 @@ export function tick(sim: Simulation, years: number): void {
     }
     for (const ship of completed) {
       const result = arrive(sim, ship);
-      if (result !== "return") sim.ships = sim.ships.filter((s) => s !== ship);
+      if (result === "return") continue;
+      sim.ships = sim.ships.filter((s) => s !== ship);
+      onCrossingEnd?.(ship, result);
     }
     if (completed.some((ship) => ship.kind === "colony"))
       inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
@@ -1577,6 +1601,10 @@ export function tick(sim: Simulation, years: number): void {
           "sol",
         );
       }
+    }
+    if (autoPropulsion && !sim.research.active) {
+      const next = nextPropulsionTech(sim);
+      if (next) queueResearch(sim, next.id);
     }
     if (sim.year + 1e-8 >= sim.nextAutonomy) {
       autonomy(sim);
@@ -1794,6 +1822,7 @@ export function migrateSimulation(value: unknown): Simulation | null {
     ship.route ??= fields.route;
   }
   sim.version = 3;
+  sim.techs = technologies();
   return sim;
 }
 export function loadSimulation(raw: string): Simulation | null {

@@ -54,7 +54,7 @@ def build():
     RELEASE.mkdir(exist_ok=True)
 
     licenses = [(go_root / "LICENSE", "licenses/Go-LICENSE.txt", False)]
-    for name in ("react", "react-dom", "scheduler", "lucide-react"):
+    for name in ("react", "react-dom", "scheduler", "lucide-react", "three"):
         licenses.append((ROOT / "node_modules" / name / "LICENSE", f"licenses/{name}.txt", False))
     for name in ("fonts/DM-Sans-OFL.txt", "fonts/IBM-Plex-Mono-OFL.txt", "assets/worlds/CREDITS.txt"):
         licenses.append((ROOT / "public" / name, "licenses/" + Path(name).name, False))

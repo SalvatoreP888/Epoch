@@ -25,3 +25,60 @@
 .galaxy-renderer canvas[data-dragging="true"] {
   cursor: grabbing;
 }
+.atlas-space-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.atlas-space-labels span {
+  position: absolute;
+  inset: 0 auto auto 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #b8ccc9;
+  font:
+    11px/18px "IBM Plex Mono",
+    monospace;
+  text-shadow:
+    0 1px 2px #02080e,
+    0 0 6px #000;
+}
+.atlas-space-labels span[data-hover="true"] {
+  color: #f3ddba;
+  background: #0b151ef0;
+  box-shadow: 0 0 0 1px #8a7b595e;
+  padding-inline: 5px;
+}
+.atlas-space-labels span[data-kind="ship"],
+.atlas-space-labels span[data-kind="hauler"] {
+  color: #b1ded8;
+}
+.atlas-graphics-message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(330px, 86%);
+  transform: translate(-50%, -50%);
+  background: #0e1825;
+  border: 1px solid #514834;
+  padding: 19px 21px;
+  color: #e9d4af;
+  font:
+    14px/1.45 "DM Sans",
+    sans-serif;
+}
+.atlas-graphics-message p {
+  margin: 0 0 5px;
+}
+.atlas-graphics-message span {
+  color: #aab9c2;
+  font-size: 12px;
+}
+.atlas-graphics-message button {
+  display: block;
+  margin-top: 12px;
+  padding: 6px 10px;
+  border: 1px solid #665c4c;
+}

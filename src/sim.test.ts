@@ -3,6 +3,7 @@ import {
   createSimulation,
   distanceLY,
   travelYears,
+  shipSpeed,
   loadSimulation,
   saveSimulation,
   surveySystem,
@@ -73,7 +74,7 @@ function assertMaterials(sim: Simulation) {
   );
   assertMaterials(sim);
   const ship = sim.ships.at(-1)!;
-  assert.ok(ship.totalYears > 40, "Nearby early transit should take decades");
+  assert.ok(Math.abs(ship.totalYears - 21.2) < 1e-7, "Nearby trips use the starting drive");
 }
 {
   const sim = createSimulation();
@@ -126,7 +127,7 @@ function assertMaterials(sim: Simulation) {
   assert.ok(queueResearch(sim, "ion-drives").ok);
   assert.ok(lab.inventory.science < 120);
   assert.equal(queueResearch(sim, "fusion-torch").ok, false);
-  tick(sim, 40.2);
+  tick(sim, 20.2);
   assert.ok(sim.research.completed.includes("ion-drives"));
   assertMaterials(sim);
   const deficit = createSimulation();
@@ -169,15 +170,96 @@ function assertMaterials(sim: Simulation) {
     const sol = sim.stars[0];
     const proxima = sim.stars[4];
     assert.ok(Math.abs(distanceLY(sol, proxima) - 4.24) < 1e-8);
-    assert.ok(Math.abs(travelYears(sim, sol, proxima) - 212) < 1e-7);
+    assert.ok(Math.abs(travelYears(sim, sol, proxima) - 21.2) < 1e-7);
     const diameter = Math.max(
       ...sim.stars.map((a) =>
         Math.max(...sim.stars.map((b) => distanceLY(a, b))),
       ),
     );
     assert.ok(diameter > 80_000 && diameter < 115_000);
-    assert.ok(sim.stars.some((s) => travelYears(sim, sol, s) > 2_000_000));
+    assert.ok(sim.stars.some((s) => travelYears(sim, sol, s) > 200_000));
   }
+}
+
+// Observer research uses the same cargo ledger as manual projects and advances independently of frame rate.
+{
+  const auto = { autoPropulsion: true };
+  const expected = ["ion-drives", "nuclear-pulse", "fusion-torch", "antimatter", "warp-drive"];
+  for (const seed of [0, 7, 142]) {
+    const sim = createSimulation(seed);
+    tick(sim, 255, auto);
+    assert.deepEqual(sim.research.completed, expected);
+    assert.equal(shipSpeed(sim), 1500);
+    assert.equal(shipSpeed(sim, 1), 0.23);
+    assert.equal(travelYears(sim, sim.stars[0], sim.stars[4]), 2);
+    assertMaterials(sim);
+    if (seed === 7) {
+      const chunked = createSimulation(seed);
+      for (let i = 0; i < 1020; i++) tick(chunked, 0.25, auto);
+      assert.deepEqual(chunked, sim);
+    }
+  }
+  const manual = createSimulation();
+  assert.ok(queueResearch(manual, "ion-drives").ok);
+  tick(manual, 22);
+  assert.deepEqual(manual.research.completed, ["ion-drives"]);
+  assert.equal(manual.research.active, null);
+  tick(manual, 0.1, auto);
+  assert.equal(manual.research.active, "nuclear-pulse");
+  assertMaterials(manual);
+}
+
+// Older catalogs gain the Warp project without resetting paid research or scheduled voyages.
+{
+  const source = createSimulation();
+  tick(source, 1, { autoPropulsion: true });
+  const legacy = JSON.parse(saveSimulation(source));
+  legacy.techs = legacy.techs.filter((tech: { id: string }) => tech.id !== "warp-drive");
+  const ion = legacy.techs.find((tech: { id: string }) => tech.id === "ion-drives");
+  ion.duration = 40;
+  delete ion.cruiseSpeed;
+  const loaded = loadSimulation(JSON.stringify(legacy))!;
+  assert.deepEqual(loaded.techs, source.techs);
+  assert.deepEqual(loaded.research, source.research);
+  assert.deepEqual(loaded.ships, source.ships);
+  assert.deepEqual(loaded.ledger, source.ledger);
+  assertMaterials(loaded);
+}
+
+// A new leg uses the ship owner's drive, including a colony vessel turned away by a rival.
+{
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const target = sim.stars.filter((star) => star.owner < 0).at(-1)!;
+  assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
+  const ship = sim.ships.at(-1)!;
+  const departure = { year: ship.departureYear, arrival: ship.arrivalYear, duration: ship.totalYears };
+  sim.research.completed.push("warp-drive");
+  tick(sim, 0.1);
+  assert.equal(ship.departureYear, departure.year);
+  assert.equal(ship.arrivalYear, departure.arrival);
+  assert.equal(ship.totalYears, departure.duration);
+  const cargo = { ...ship.cargo };
+  target.owner = 1;
+  ship.progress = 1 - 0.05 / ship.totalYears;
+  const endings: { destination: string; outcome: string }[] = [];
+  const options = {
+    onCrossingEnd(finished: typeof ship, outcome: string) {
+      if (finished.id === ship.id) endings.push({ destination: finished.destination, outcome });
+    },
+  };
+  tick(sim, 0.1, options);
+  assert.equal(ship.origin, target.id);
+  assert.equal(ship.destination, sol.id);
+  assert.equal(ship.progress, 0);
+  assert.equal(ship.totalYears, travelYears(sim, target, sol, ship.owner));
+  assert.deepEqual(ship.cargo, cargo);
+  assert.deepEqual(endings, []);
+  ship.progress = 1 - 0.05 / ship.totalYears;
+  tick(sim, 0.1, options);
+  assert.deepEqual(endings, [{ destination: sol.id, outcome: "arrived" }]);
+  assertMaterials(sim);
 }
 
 // Migrating a 96-star chart preserves every physical separation and in-flight manifest.

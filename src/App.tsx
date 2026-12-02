@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   ArrowDown,
   ArrowRight,
-  Atom,
   Box,
   Check,
   ChevronDown,
@@ -13,14 +13,12 @@ import {
   Globe2,
   Layers3,
   Leaf,
-  LockKeyhole,
   Orbit,
   Radio,
   Rocket,
   RotateCcw,
   Save,
   Settings2,
-  Shield,
   Sparkles,
   Truck,
   Users,
@@ -35,10 +33,17 @@ import { presentAtlas } from "./atlas/presentation";
 import AtlasInspector from "./atlas/AtlasInspector";
 import { Header, TimeControls, type View } from "./observatory/Chrome";
 import ObservationDeck from "./observatory/ObservationDeck";
-import MapControls from "./observatory/MapControls";
+import MapControls, {
+  CameraControls,
+  DetailsControl,
+  type MapMenu,
+} from "./observatory/MapControls";
 import Chronicle from "./observatory/Chronicle";
 import Civilizations from "./observatory/Civilizations";
-import Fleets from "./observatory/Fleets";
+import Fleets, { type FleetFilters } from "./observatory/Fleets";
+import Research from "./observatory/Research";
+import ObservatoryDialog from "./observatory/ObservatoryDialog";
+import { SIM_YEARS_PER_SECOND } from "./observatory/time";
 import { getWorlds } from "./worlds";
 import type {
   AtlasLevel,
@@ -52,7 +57,6 @@ import {
   surveySystem,
   tick,
   dispatchShip,
-  queueResearch,
   intervene,
   getStats,
   resourceLabels,
@@ -61,7 +65,7 @@ import {
   distanceLY,
   shipSpeed,
 } from "./sim";
-import type { Simulation } from "./sim";
+import type { CrossingOutcome, Ship, Simulation } from "./sim";
 import {
   loadGame,
   saveGame,
@@ -78,6 +82,7 @@ function lightYears(value: number) {
 
 type Tool = "observe" | "seed" | "enrich" | "supernova";
 type Modal = "help" | "settings" | "system" | "dispatch" | null;
+const compactLayout = "(max-width: 820px)";
 const resourceIcon = {
   ore: Box,
   metal: Layers3,
@@ -95,7 +100,15 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [speed, setSpeed] = useState(10);
   const [sandbox, setSandbox] = useState(false);
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(
+    () => matchMedia(compactLayout).matches,
+  );
+  const [desktopDeck, setDesktopDeck] = useState(true);
+  const [mapMenu, setMapMenu] = useState<MapMenu>(null);
+  const hudRef = useRef<HTMLDivElement>(null);
+  const detailsButton = useRef<HTMLButtonElement>(null);
+  const godButton = useRef<HTMLButtonElement>(null);
+  const [shipCameraReset, setShipCameraReset] = useState(0);
   const [layer, setLayer] = useState<"political" | "logistics" | "resources">(
     "political",
   );
@@ -123,10 +136,30 @@ export default function App() {
   const [inspected, setInspected] = useState<AtlasTarget | null>(null);
   const navRef = useRef(exploration);
   const [followId, setFollowId] = useState<string | null>(null);
+  const [shipViewId, setShipViewId] = useState<string | null>(null);
+  const viewBeforeShip = useRef<{
+    view: "Galaxy" | "Logistics";
+    selectedId: string;
+    inspected: AtlasTarget | null;
+    followId: string | null;
+    sheetOpen: boolean;
+    trigger: HTMLElement | null;
+  } | null>(null);
+  const finishedCrossing = useRef<{
+    ship: Pick<Ship, "id" | "name" | "destination" | "destinationWorld">;
+    outcome: CrossingOutcome;
+  } | null>(null);
+  const watchedShip = useRef(shipViewId);
+  watchedShip.current = shipViewId;
   const [modal, setModal] = useState<Modal>(null);
   const [toast, setToast] = useState("");
   const [mobileInspector, setMobileInspector] = useState(false);
-  const [techId, setTechId] = useState("");
+  const [fleetFilters, setFleetFilters] = useState<FleetFilters>({
+    query: "",
+    kind: "all",
+  });
+  const fleetScroll = useRef(0);
+  const fleetReturn = useRef<string | null>(null);
   const [newSeed, setNewSeed] = useState(String(sim.seed));
   const [shipOrigin, setShipOrigin] = useState("sol");
   const [shipDestination, setShipDestination] = useState("");
@@ -134,10 +167,25 @@ export default function App() {
     "freighter",
   );
   const [factionId, setFactionId] = useState(0);
+  const sheetOpen = view === "Galaxy" && compact && mobileInspector;
+
+  useEffect(() => {
+    const query = matchMedia(compactLayout);
+    const update = () => {
+      setCompact(query.matches);
+      if (!query.matches) setMobileInspector(false);
+    };
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+
   const notice = (s: string) => {
     setToast(s);
   };
   const selected = sim.stars.find((s) => s.id === selectedId) || sim.stars[0];
+  const viewedShip = shipViewId
+    ? sim.ships.find((ship) => ship.id === shipViewId)
+    : undefined;
   const atlas = presentAtlas(sim, selected);
   const stats = getStats(sim);
   const worlds = getWorlds(sim, selected);
@@ -168,6 +216,41 @@ export default function App() {
       : band === "sector"
         ? "Sector atlas"
         : "Stellar neighborhood";
+  const cameraBlocked =
+    !!modal || sheetOpen || !!mapMenu || toolsOpen || view !== "Galaxy";
+  const zoomCamera = (delta: number) =>
+    setZoomCommand((command) => ({
+      delta,
+      key: command.key + 1,
+    }));
+
+  function openDialog(next: Exclude<Modal, null>) {
+    setMapMenu(null);
+    setToolsOpen(false);
+    setModal(next);
+  }
+
+  function closeDetails() {
+    if (compact) setMobileInspector(false);
+    else setDesktopDeck(false);
+    requestAnimationFrame(() =>
+      detailsButton.current?.focus({ preventScroll: true }),
+    );
+  }
+
+  function toggleDetails() {
+    setMapMenu(null);
+    setToolsOpen(false);
+    if (compact) setMobileInspector(true);
+    else setDesktopDeck((open) => !open);
+  }
+  function focusAtlasHeading() {
+    requestAnimationFrame(() =>
+      hudRef.current
+        ?.querySelector<HTMLElement>("h1")
+        ?.focus({ preventScroll: true }),
+    );
+  }
   function resolveStar(id: string) {
     const current = simRef.current;
     const known = current.stars.find((s) => s.id === id);
@@ -196,12 +279,16 @@ export default function App() {
             bodies.findIndex((w) => w.settled),
           ));
     setFollowId(null);
+    setShipViewId(null);
+    viewBeforeShip.current = null;
+    setMapMenu(null);
     setSelectedId(destination.id);
     setInspected(null);
     setMobileInspector(false);
     setToolsOpen(false);
     setTool("observe");
     setView("Galaxy");
+    if (view !== "Galaxy") focusAtlasHeading();
     setNavCommand((n) => ({
       key: (n?.key || 0) + 1,
       level,
@@ -241,13 +328,15 @@ export default function App() {
     }
     setFollowId(null);
     setInspected(target);
-    setMobileInspector(true);
+    if (compact) setMobileInspector(true);
   }
   function follow(target: AtlasTarget, sourceId = selectedId) {
     const vessel = sim.ships.find((s) => s.id === target.id);
     const source = sim.stars.find((s) => s.id === sourceId) || selected;
     const transfer = source.haulers.find((h) => h.id === target.id);
     if (!vessel && !transfer) return;
+    setShipViewId(null);
+    setMapMenu(null);
     if (followId === target.id) {
       setFollowId(null);
       return;
@@ -259,6 +348,7 @@ export default function App() {
         : "world";
     const starId = vessel ? vessel.origin : source.id;
     setView("Galaxy");
+    if (view !== "Galaxy") focusAtlasHeading();
     setSelectedId(starId);
     setInspected(target);
     setFollowId(target.id);
@@ -272,21 +362,119 @@ export default function App() {
       worldIndex: transfer?.originWorld ?? vessel?.originWorld ?? 0,
     }));
   }
-  const tech =
-    sim.techs.find((t) => t.id === techId) ||
-    sim.techs.find((t) => !sim.research.completed.includes(t.id)) ||
-    sim.techs[0];
+  function openShip(ship: Ship) {
+    if (
+      shipViewId === ship.id ||
+      !simRef.current.ships.some((vessel) => vessel.id === ship.id)
+    )
+      return;
+    if (!shipViewId)
+      viewBeforeShip.current = {
+        view: view === "Logistics" ? "Logistics" : "Galaxy",
+        selectedId,
+        inspected,
+        followId,
+        sheetOpen,
+        trigger:
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null,
+      };
+    finishedCrossing.current = null;
+    if (view !== "Galaxy") setNavCommand(undefined);
+    setShipViewId(ship.id);
+    setMapMenu(null);
+    setInspected({
+      kind: "ship",
+      id: ship.id,
+      label: ship.name,
+      x: 0,
+      y: 0,
+      r: 0,
+    });
+    setSelectedId(ship.origin);
+    setFollowId(null);
+    setView("Galaxy");
+    setMobileInspector(false);
+    setToolsOpen(false);
+    setTool("observe");
+    focusAtlasHeading();
+  }
+  function restoreChart() {
+    const previous = viewBeforeShip.current;
+    viewBeforeShip.current = null;
+    setShipViewId(null);
+    setMobileInspector(false);
+    if (previous) {
+      setSelectedId(previous.selectedId);
+      setInspected(previous.inspected);
+      setFollowId(previous.followId);
+    }
+    return previous;
+  }
+
+  function closeShip() {
+    const previous = restoreChart();
+    if (previous?.view === "Logistics") {
+      setView("Logistics");
+      return;
+    }
+    if (previous?.sheetOpen && compact) setMobileInspector(true);
+    requestAnimationFrame(() => {
+      const target = previous?.trigger?.isConnected
+        ? previous.trigger
+        : (previous?.trigger?.id &&
+            document.getElementById(previous.trigger.id)) ||
+          hudRef.current?.querySelector<HTMLElement>("h1");
+      target?.focus({ preventScroll: true });
+    });
+  }
+  useEffect(() => {
+    if (!shipViewId || viewedShip) return;
+    const crossing = finishedCrossing.current;
+    if (!crossing || crossing.ship.id !== shipViewId) {
+      closeShip();
+      return;
+    }
+    const {
+      name,
+      destination: destinationId,
+      destinationWorld,
+    } = crossing.ship;
+    const destination = sim.stars.find((star) => star.id === destinationId);
+    if (destination) navigate("system", destination.id, destinationWorld);
+    else closeShip();
+    viewBeforeShip.current = null;
+    finishedCrossing.current = null;
+    if (destination)
+      notice(
+        crossing.outcome === "arrived"
+          ? `${name} arrived at ${destination.name}.`
+          : `${name} was lost on its crossing to ${destination.name}.`,
+      );
+  }, [shipViewId, viewedShip, sim]);
 
   useEffect(() => {
     if (paused) return;
     let last = performance.now();
     let lastHud = last;
     let frame = 0;
+    const options = {
+      autoPropulsion: !sandbox,
+      onCrossingEnd(ship: Ship, outcome: CrossingOutcome) {
+        if (ship.id !== watchedShip.current) return;
+        const { id, name, destination, destinationWorld } = ship;
+        finishedCrossing.current = {
+          ship: { id, name, destination, destinationWorld },
+          outcome,
+        };
+      },
+    };
     const advance = (now: number) => {
       if (now <= last) return;
       const dt = Math.min((now - last) / 1000, 0.5);
       last = now;
-      tick(simRef.current, dt * speed * 0.25);
+      tick(simRef.current, dt * speed * SIM_YEARS_PER_SECOND, options);
       if (now - lastHud >= 140) {
         lastHud = now;
         render((n) => n + 1);
@@ -304,7 +492,7 @@ export default function App() {
       cancelAnimationFrame(frame);
       clearInterval(background);
     };
-  }, [paused, speed]);
+  }, [paused, speed, sandbox]);
   useEffect(() => {
     const id = window.setInterval(() => saveGame(simRef.current), 15000);
     return () => clearInterval(id);
@@ -316,23 +504,31 @@ export default function App() {
   }, [toast]);
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
+      if (modal || sheetOpen || e.defaultPrevented) return;
       if (e.key === "Escape") {
-        setModal(null);
-        setMobileInspector(false);
-        setToolsOpen(false);
-        setTool("observe");
+        if (mapMenu) setMapMenu(null);
+        else if (toolsOpen) {
+          setToolsOpen(false);
+          godButton.current?.focus({ preventScroll: true });
+        } else if (shipViewId) closeShip();
+        else if (tool !== "observe") setTool("observe");
         return;
       }
       if (
-        modal ||
+        mapMenu ||
+        toolsOpen ||
         e.ctrlKey ||
         e.metaKey ||
         e.altKey ||
-        e.defaultPrevented ||
         (e.target instanceof HTMLElement &&
           e.target.closest("input,select,textarea,[contenteditable='true']"))
       )
         return;
+      if (view === "Galaxy" && !shipViewId && e.key === "/") {
+        e.preventDefault();
+        setMapMenu("search");
+        return;
+      }
       if (
         e.code === "Space" &&
         !(e.target instanceof HTMLElement && e.target.closest("button,a"))
@@ -340,46 +536,19 @@ export default function App() {
         e.preventDefault();
         setPaused((p) => !p);
       }
-      if (e.key === "+" || e.key === "=")
-        setZoomCommand((z) => ({ delta: 1, key: z.key + 1 }));
-      if (e.key === "-") setZoomCommand((z) => ({ delta: -1, key: z.key + 1 }));
+      if (view === "Galaxy" && ["+", "=", "-"].includes(e.key)) {
+        e.preventDefault();
+        zoomCamera(e.key === "-" ? -1 : 1);
+      }
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [modal]);
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!modal || !dialog) return;
-    const trigger =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    dialog.querySelector<HTMLButtonElement>("button")?.focus();
-    const trap = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
-      const nodes = dialog.querySelectorAll<HTMLElement>(
-        "button:not(:disabled), input, select, a[href]",
-      );
-      const first = nodes[0],
-        last = nodes[nodes.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last?.focus();
-      }
-      if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first?.focus();
-      }
-    };
-    dialog.addEventListener("keydown", trap);
-    return () => {
-      dialog.removeEventListener("keydown", trap);
-      trigger?.focus();
-    };
-  }, [modal]);
+  }, [modal, sheetOpen, mapMenu, toolsOpen, shipViewId, view, tool]);
   const force = () => render((n) => n + 1);
   const chooseStar = (id: string) => {
+    setShipViewId(null);
     setFollowId(null);
+    setMapMenu(null);
     if (!resolveStar(id)) return;
     setSelectedId(id);
     setInspected(null);
@@ -402,7 +571,7 @@ export default function App() {
           s.owner === sim.stars.find((x) => x.id === origin)?.owner,
       )?.id || sim.stars.find((s) => s.id !== origin)!.id,
     );
-    setModal("dispatch");
+    openDialog("dispatch");
   };
   const launch = () => {
     const r = dispatchShip(sim, shipOrigin, shipDestination, shipKind);
@@ -431,6 +600,11 @@ export default function App() {
     setFocusKey((k) => k + 1);
     setNavCommand(undefined);
     setFollowId(null);
+    setShipViewId(null);
+    viewBeforeShip.current = null;
+    setFleetFilters({ query: "", kind: "all" });
+    fleetScroll.current = 0;
+    fleetReturn.current = null;
     setInspected(null);
     setMobileInspector(false);
     setModal(null);
@@ -443,22 +617,25 @@ export default function App() {
   const yearsLabel = (n: number) =>
     `${n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 1 : 0 })} yr`;
   const origin = sim.stars.find((s) => s.id === shipOrigin);
-  const destinations = sim.stars
-    .filter(
-      (s) =>
-        s.id !== shipOrigin &&
-        !s.destroyed &&
-        (shipKind === "freighter"
-          ? s.owner === origin?.owner
-          : shipKind === "colony"
-            ? s.owner < 0
-            : s.owner >= 0 && s.owner !== origin?.owner),
-    )
-    .sort(
-      (a, b) =>
-        Math.hypot(a.x - (origin?.x || 0), a.y - (origin?.y || 0)) -
-        Math.hypot(b.x - (origin?.x || 0), b.y - (origin?.y || 0)),
-    );
+  const destinations =
+    modal === "dispatch"
+      ? sim.stars
+          .filter(
+            (s) =>
+              s.id !== shipOrigin &&
+              !s.destroyed &&
+              (shipKind === "freighter"
+                ? s.owner === origin?.owner
+                : shipKind === "colony"
+                  ? s.owner < 0
+                  : s.owner >= 0 && s.owner !== origin?.owner),
+          )
+          .sort(
+            (a, b) =>
+              Math.hypot(a.x - (origin?.x || 0), a.y - (origin?.y || 0)) -
+              Math.hypot(b.x - (origin?.x || 0), b.y - (origin?.y || 0)),
+          )
+      : [];
   useEffect(() => {
     if (
       modal === "dispatch" &&
@@ -469,94 +646,225 @@ export default function App() {
 
   const observeSystem = (id: string) => navigate("system", id);
   function switchView(next: View) {
+    if (shipViewId) restoreChart();
     setFollowId(null);
+    setNavCommand(undefined);
     setMobileInspector(false);
+    setMapMenu(null);
     setToolsOpen(false);
     setTool("observe");
     setView(next);
   }
 
+  const detailLabel = viewedShip
+    ? "Flight details"
+    : showDetail
+      ? "Atlas inspector"
+      : "Observation deck";
+  const detailsControl = (
+    <DetailsControl
+      open={compact ? sheetOpen : desktopDeck}
+      compact={compact}
+      label={detailLabel}
+      buttonRef={detailsButton}
+      onToggle={toggleDetails}
+    />
+  );
+  const detailPanel = showDetail ? (
+    <AtlasInspector
+      sim={atlas.sim}
+      star={atlas.star}
+      paused={paused}
+      speed={speed}
+      nav={exploration}
+      inspected={inspected}
+      onClose={closeDetails}
+      onClear={() => {
+        setInspected(null);
+        setFollowId(null);
+      }}
+      followId={followId}
+      shipViewActive={!!viewedShip}
+      onInspectShip={openShip}
+      onFollow={follow}
+      onNavigate={navigate}
+      onInspect={inspect}
+      onDispatch={sandbox ? openDispatch : undefined}
+      onOverview={() => openDialog("system")}
+    />
+  ) : (
+    <ObservationDeck
+      sim={sim}
+      star={selected}
+      paused={paused}
+      onClose={closeDetails}
+      onSystem={observeSystem}
+      onFaction={(id) => {
+        setFactionId(id);
+        switchView("Civilizations");
+      }}
+      onChronicle={() => switchView("Chronicle")}
+    />
+  );
+
   return (
     <div className="observatory">
-      <div className="obs-screen" inert={!!modal}>
+      <div className="obs-screen">
         <Header
           view={view}
           sandbox={sandbox}
           onView={switchView}
-          onSettings={() => setModal("settings")}
+          onSettings={() => openDialog("settings")}
         />
         <main className="obs-workspace">
-          {view === "Galaxy" && (
-            <>
-              <section className="obs-map" aria-label="Galaxy map">
-                <Galaxy
-                  simulation={sim}
-                  paused={paused}
-                  selectedId={selectedId}
-                  onSelect={chooseStar}
-                  onResolveStar={resolveStar}
-                  inclination={inclination}
-                  layer={layer}
-                  focusKey={focusKey}
-                  zoomCommand={zoomCommand}
-                  navCommand={navCommand}
-                  onExplore={onExplore}
-                  onInspect={inspect}
-                  selectedVesselId={inspected?.id || null}
-                  followId={followId}
-                  onStopFollow={() => setFollowId(null)}
-                  tool={tool}
-                  onIntervene={godAction}
-                />
-                <MapControls
-                  sim={sim}
-                  title={
-                    exploration.level === "galaxy"
-                      ? chartTitle
-                      : exploration.level === "system"
-                        ? selected.name + " system"
-                        : selectedWorld?.name || selected.name
-                  }
-                  subtitle={
-                    exploration.level === "galaxy"
-                      ? band === "galaxy"
-                        ? `${numberFormat.format(PRIMARY_SYSTEM_COUNT + SURVEY_CAPACITY)} systems · Seed ${String(sim.seed).padStart(3, "0")}`
-                        : `${lightYears(exploration.spanLY ?? 0)} in view · ${centerRegion}`
-                      : exploration.level === "system"
-                        ? `${worlds.length} worlds · ${selected.regionName}`
-                        : (selectedWorld?.type ?? "")
-                  }
-                  stop={currentStop}
-                  layer={layer}
-                  inclination={inclination}
-                  onLayer={setLayer}
-                  onInclination={setInclination}
-                  onStop={(stop) =>
-                    stop === "system" || stop === "world"
-                      ? navigate(stop)
-                      : navigate("galaxy", selectedId, undefined, stop)
-                  }
-                  onSystem={observeSystem}
-                  onDeck={() => setMobileInspector(true)}
-                  onZoom={(delta) =>
-                    setZoomCommand((z) => ({ delta, key: z.key + 1 }))
-                  }
-                  onReset={() => navigate("galaxy")}
-                />
-                {exploration.level === "galaxy" && band !== "galaxy" && (
-                  <SectorLocator
+          <div className="obs-atlas-pane" hidden={view !== "Galaxy"}>
+            <section className="obs-map" aria-label="Galaxy map">
+              <Galaxy
+                hudRef={hudRef}
+                simulation={sim}
+                navigation={exploration}
+                paused={paused}
+                selectedId={selectedId}
+                onSelect={chooseStar}
+                onResolveStar={resolveStar}
+                inclination={inclination}
+                layer={layer}
+                focusKey={focusKey}
+                shipCameraReset={shipCameraReset}
+                zoomCommand={zoomCommand}
+                navCommand={navCommand}
+                onExplore={onExplore}
+                onInspect={inspect}
+                shipViewId={shipViewId}
+                onInspectShip={openShip}
+                inputBlocked={cameraBlocked}
+                selectedVesselId={inspected?.id || null}
+                followId={followId}
+                onStopFollow={() => setFollowId(null)}
+                tool={tool}
+                onIntervene={godAction}
+              />
+              <div className="obs-map-hud" ref={hudRef}>
+                {viewedShip ? (
+                  <>
+                    <div
+                      className="obs-chart-heading obs-ship-heading"
+                      data-atlas-obstacle
+                    >
+                      <div className="obs-chart-location">Exterior camera</div>
+                      <h1 tabIndex={-1}>{viewedShip.name}</h1>
+                      <p>
+                        {
+                          sim.stars.find(
+                            (star) => star.id === viewedShip.origin,
+                          )?.name
+                        }{" "}
+                        →{" "}
+                        {
+                          sim.stars.find(
+                            (star) => star.id === viewedShip.destination,
+                          )?.name
+                        }
+                      </p>
+                    </div>
+                    <div className="obs-ship-controls" data-atlas-obstacle>
+                      <button onClick={closeShip}>
+                        <ArrowLeft size={15} aria-hidden="true" />
+                        {viewBeforeShip.current?.view === "Logistics"
+                          ? "Back to Fleets"
+                          : "Back to chart"}
+                      </button>
+                    </div>
+                    <div className="obs-ship-bottom">
+                      <p className="obs-ship-hint" data-atlas-obstacle>
+                        Drag to orbit · Scroll or pinch to zoom
+                      </p>
+                      <div className="obs-camera-actions" data-atlas-obstacle>
+                        {detailsControl}
+                        <CameraControls
+                          onZoom={zoomCamera}
+                          onReset={() => setShipCameraReset((key) => key + 1)}
+                          resetLabel="Reset ship camera"
+                        />
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <MapControls
                     sim={sim}
-                    nav={exploration}
-                    onCenter={(point) =>
-                      navigate("galaxy", selectedId, undefined, "sector", point)
+                    title={
+                      exploration.level === "galaxy"
+                        ? chartTitle
+                        : exploration.level === "system"
+                          ? selected.name + " system"
+                          : selectedWorld?.name || selected.name
                     }
+                    location={
+                      exploration.level === "galaxy"
+                        ? band === "galaxy"
+                          ? undefined
+                          : centerRegion
+                        : exploration.level === "system"
+                          ? selected.regionName
+                          : selected.regionName + " · " + selected.name
+                    }
+                    subtitle={
+                      exploration.level === "galaxy"
+                        ? band === "galaxy"
+                          ? `${numberFormat.format(PRIMARY_SYSTEM_COUNT + SURVEY_CAPACITY)} systems · Seed ${String(sim.seed).padStart(3, "0")}`
+                          : `${lightYears(exploration.spanLY ?? 0)} in view`
+                        : exploration.level === "system"
+                          ? `${worlds.length} worlds`
+                          : (selectedWorld?.type ?? "")
+                    }
+                    stop={currentStop}
+                    layer={layer}
+                    inclination={inclination}
+                    menu={mapMenu}
+                    onMenuChange={setMapMenu}
+                    onLayer={setLayer}
+                    onInclination={setInclination}
+                    onStop={(stop) =>
+                      stop === "system" || stop === "world"
+                        ? navigate(stop)
+                        : navigate("galaxy", selectedId, undefined, stop)
+                    }
+                    onSystem={observeSystem}
+                    details={detailsControl}
+                    onZoom={zoomCamera}
+                    onReset={() => navigate("galaxy")}
                   />
                 )}
-                {sandbox && (
-                  <div className={"god-toolbar depth-" + exploration.level}>
+                {!viewedShip &&
+                  exploration.level === "galaxy" &&
+                  band !== "galaxy" && (
+                    <SectorLocator
+                      sim={sim}
+                      nav={exploration}
+                      onCenter={(point) =>
+                        navigate(
+                          "galaxy",
+                          selectedId,
+                          undefined,
+                          "sector",
+                          point,
+                        )
+                      }
+                    />
+                  )}
+                {!viewedShip && sandbox && (
+                  <div
+                    className={"god-toolbar depth-" + exploration.level}
+                    data-atlas-obstacle
+                  >
                     <button
+                      ref={godButton}
                       className={"god-trigger " + (toolsOpen ? "active" : "")}
-                      onClick={() => setToolsOpen(!toolsOpen)}
+                      aria-expanded={toolsOpen}
+                      onClick={() => {
+                        setMapMenu(null);
+                        setToolsOpen(!toolsOpen);
+                      }}
                     >
                       <Sparkles size={15} />
                       <span>
@@ -571,7 +879,7 @@ export default function App() {
                       <ChevronDown size={12} />
                     </button>
                     {toolsOpen && (
-                      <div className="god-menu">
+                      <div className="god-menu" data-atlas-obstacle>
                         <div className="micro-heading">
                           CHANGE THE COURSE OF HISTORY
                         </div>
@@ -624,6 +932,7 @@ export default function App() {
                 )}
                 {sandbox && tool !== "observe" && (
                   <div
+                    data-atlas-obstacle
                     className={
                       "tool-banner " + (tool === "supernova" ? "danger" : "")
                     }
@@ -641,10 +950,23 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {followId && (
-                  <div className="follow-chip">
+                {!viewedShip && followId && (
+                  <div className="follow-chip" data-atlas-obstacle>
                     <Crosshair size={13} />
                     <span>Following {inspected?.label}</span>
+                    {inspected?.kind === "ship" && (
+                      <button
+                        id="inspect-tracked-ship"
+                        onClick={() => {
+                          const ship = sim.ships.find(
+                            (candidate) => candidate.id === followId,
+                          );
+                          if (ship) openShip(ship);
+                        }}
+                      >
+                        Inspect ship
+                      </button>
+                    )}
                     <button
                       aria-label="Stop following vessel"
                       onClick={() => setFollowId(null)}
@@ -653,60 +975,27 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {currentStop === "galaxy" && !followId && sim.events[0] && (
-                  <button
-                    className="obs-mobile-event"
-                    onClick={() => switchView("Chronicle")}
-                  >
-                    <small>Chronicle · {sim.events[0].year.toFixed(1)}</small>
-                    <span>{sim.events[0].message}</span>
-                  </button>
-                )}
-              </section>
-              {mobileInspector && (
-                <button
-                  className="obs-scrim"
-                  aria-label="Dismiss panel"
-                  onClick={() => setMobileInspector(false)}
-                />
-              )}
-              {showDetail ? (
-                <AtlasInspector
-                  sim={atlas.sim}
-                  star={atlas.star}
-                  paused={paused}
-                  nav={exploration}
-                  inspected={inspected}
-                  mobileOpen={mobileInspector}
-                  onClose={() => setMobileInspector(false)}
-                  onClear={() => {
-                    setInspected(null);
-                    setFollowId(null);
-                  }}
-                  followId={followId}
-                  onFollow={follow}
-                  onNavigate={navigate}
-                  onInspect={inspect}
-                  onDispatch={sandbox ? openDispatch : undefined}
-                  onOverview={() => setModal("system")}
-                />
-              ) : (
-                <ObservationDeck
-                  sim={sim}
-                  star={selected}
-                  paused={paused}
-                  open={mobileInspector}
-                  onClose={() => setMobileInspector(false)}
-                  onSystem={observeSystem}
-                  onFaction={(id) => {
-                    setFactionId(id);
-                    switchView("Civilizations");
-                  }}
-                  onChronicle={() => switchView("Chronicle")}
-                />
-              )}
-            </>
-          )}
+                {!viewedShip &&
+                  currentStop === "galaxy" &&
+                  !followId &&
+                  sim.events[0] && (
+                    <button
+                      data-atlas-obstacle
+                      className="obs-mobile-event"
+                      onClick={() => switchView("Chronicle")}
+                    >
+                      <small>Chronicle · {sim.events[0].year.toFixed(1)}</small>
+                      <span>{sim.events[0].message}</span>
+                    </button>
+                  )}
+              </div>
+            </section>
+            {!compact && (
+              <div className="obs-docked-details" hidden={!desktopDeck}>
+                {detailPanel}
+              </div>
+            )}
+          </div>
           {view === "Civilizations" && (
             <Civilizations
               sim={sim}
@@ -720,7 +1009,14 @@ export default function App() {
           )}
           {view === "Logistics" && (
             <Fleets
-              sim={sim}
+              sim={atlas.sim}
+              paused={paused}
+              speed={speed}
+              filters={fleetFilters}
+              onFilters={setFleetFilters}
+              scrollPosition={fleetScroll}
+              restoreShip={fleetReturn}
+              onInspect={openShip}
               onLocate={observeSystem}
               onDispatch={sandbox ? () => openDispatch() : undefined}
               onTrack={(ship) =>
@@ -738,195 +1034,14 @@ export default function App() {
               }
             />
           )}
-          {sandbox && view === "Research" && (
-            <div className="content-view research-view">
-              <div className="view-title">
-                <div>
-                  <h1>Research</h1>
-                  <p>Technologies available to the Terran institute at Sol.</p>
-                </div>
-                <span className="view-count">
-                  {sim.research.completed.length} / {sim.techs.length}{" "}
-                  DISCOVERIES
-                </span>
-              </div>
-              <div className="research-layout">
-                <div className="tech-tree">
-                  {[1, 2, 3, 4].map((tier) => (
-                    <div className="tech-tier" key={tier}>
-                      <div className="tier-title">
-                        <span>0{tier}</span>
-                        {
-                          [
-                            "FOUNDATIONS",
-                            "INDUSTRIAL AGE",
-                            "STELLAR AGE",
-                            "DEEP FUTURE",
-                          ][tier - 1]
-                        }
-                      </div>
-                      {sim.techs
-                        .filter((t) => t.tier === tier)
-                        .map((t) => {
-                          const done = sim.research.completed.includes(t.id);
-                          const active = sim.research.active === t.id;
-                          const unlocked = t.prerequisites.every((p) =>
-                            sim.research.completed.includes(p),
-                          );
-                          return (
-                            <button
-                              key={t.id}
-                              onClick={() => setTechId(t.id)}
-                              className={
-                                "tech-node " +
-                                (tech.id === t.id ? "selected " : "") +
-                                (done
-                                  ? "complete"
-                                  : active
-                                    ? "researching"
-                                    : !unlocked
-                                      ? "locked"
-                                      : "available")
-                              }
-                            >
-                              <div className="tech-node-top">
-                                {done ? (
-                                  <Check size={16} />
-                                ) : !unlocked ? (
-                                  <LockKeyhole size={15} />
-                                ) : t.category === "Propulsion" ? (
-                                  <Rocket size={17} />
-                                ) : t.category === "Industry" ? (
-                                  <Box size={17} />
-                                ) : t.category === "Warfare" ? (
-                                  <Shield size={17} />
-                                ) : (
-                                  <Atom size={17} />
-                                )}
-                                <span>{t.category}</span>
-                                {active && <i />}
-                              </div>
-                              <b>{t.name}</b>
-                              <small>
-                                {done
-                                  ? "DISCOVERED"
-                                  : active
-                                    ? "RESEARCH IN PROGRESS"
-                                    : `${t.duration} YEARS`}
-                              </small>
-                              {active && (
-                                <div className="node-progress">
-                                  <i
-                                    style={{
-                                      width: `${sim.research.progress * 100}%`,
-                                    }}
-                                  />
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                    </div>
-                  ))}
-                </div>
-                <aside className="tech-detail">
-                  <div className="tech-art">
-                    <Atom size={66} strokeWidth={0.7} />
-                  </div>
-                  <span className="micro-heading">
-                    {tech.category.toUpperCase()} · TIER {tech.tier}
-                  </span>
-                  <h2>{tech.name}</h2>
-                  <p>{tech.description}</p>
-                  <div className="detail-rule" />
-                  <div className="micro-heading">RESEARCH REQUIREMENTS</div>
-                  <div className="research-cost">
-                    {Object.entries(tech.cost)
-                      .filter(([, n]) => n > 0)
-                      .map(([r, n]) => {
-                        const Icon =
-                          resourceIcon[r as keyof typeof resourceIcon];
-                        return (
-                          <div key={r}>
-                            <Icon size={14} />
-                            <span>
-                              {resourceLabels[r as keyof typeof resourceLabels]}
-                            </span>
-                            <b>
-                              {formatTonnes(n)}
-                              {r === "science" ? " RP" : " kt"}
-                            </b>
-                          </div>
-                        );
-                      })}
-                    <div>
-                      <Orbit size={14} />
-                      <span>Research time</span>
-                      <b>{tech.duration} yr</b>
-                    </div>
-                  </div>
-                  {tech.prerequisites.length > 0 && (
-                    <>
-                      <div className="micro-heading">PREREQUISITES</div>
-                      <div className="prerequisites">
-                        {tech.prerequisites.map((id) => (
-                          <div key={id}>
-                            {sim.research.completed.includes(id) ? (
-                              <Check size={13} />
-                            ) : (
-                              <LockKeyhole size={13} />
-                            )}
-                            <span>
-                              {sim.techs.find((t) => t.id === id)?.name}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </>
-                  )}
-                  {sim.research.active === tech.id ? (
-                    <div className="research-active">
-                      <Activity size={15} />
-                      <span>
-                        Researching · {(sim.research.progress * 100).toFixed(1)}
-                        %
-                      </span>
-                      <div className="journey-progress">
-                        <i
-                          style={{
-                            width: `${Math.min(100, sim.research.progress * 100)}%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      className="primary-button full-width"
-                      disabled={sim.research.completed.includes(tech.id)}
-                      onClick={() => {
-                        const r = queueResearch(sim, tech.id);
-                        notice(r.message);
-                        force();
-                      }}
-                    >
-                      {sim.research.completed.includes(tech.id) ? (
-                        <Check size={15} />
-                      ) : (
-                        <FlaskConical size={15} />
-                      )}{" "}
-                      {sim.research.completed.includes(tech.id)
-                        ? "Already discovered"
-                        : "Begin research"}
-                    </button>
-                  )}
-                  <div className="quiet-note">
-                    <Truck size={14} />
-                    Materials must physically reach a laboratory before research
-                    can begin.
-                  </div>
-                </aside>
-              </div>
-            </div>
+          {view === "Research" && (
+            <Research
+              sim={sim}
+              sandbox={sandbox}
+              compact={compact}
+              paused={paused}
+              onNotice={notice}
+            />
           )}
         </main>
         <TimeControls
@@ -936,10 +1051,10 @@ export default function App() {
           onPause={() => setPaused((p) => !p)}
           onSpeed={setSpeed}
           onSave={save}
-          onHelp={() => setModal("help")}
+          onHelp={() => openDialog("help")}
         />
       </div>
-      {toast && (
+      {toast && !modal && (
         <div className="toast" role="status">
           <Activity size={16} />
           <span>{toast}</span>
@@ -951,424 +1066,466 @@ export default function App() {
           </button>
         </div>
       )}
+      {sheetOpen && (
+        <ObservatoryDialog
+          label={detailLabel}
+          className="obs-details-sheet"
+          onDismiss={closeDetails}
+        >
+          {detailPanel}
+        </ObservatoryDialog>
+      )}
       {modal && (
-        <div className="modal-backdrop" onClick={() => setModal(null)}>
-          <div
-            ref={dialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={
-              modal === "system"
-                ? `${selected.name} system`
-                : modal === "dispatch"
-                  ? "Dispatch vessel"
-                  : modal === "settings"
-                    ? "Universe settings"
-                    : "How to play"
-            }
-            className={"modal " + (modal === "system" ? "system-modal" : "")}
-            onClick={(e) => e.stopPropagation()}
+        <ObservatoryDialog
+          key={modal}
+          label={
+            modal === "system"
+              ? selected.name + " system"
+              : modal === "dispatch"
+                ? "Dispatch vessel"
+                : modal === "settings"
+                  ? "Observatory settings"
+                  : "Field guide"
+          }
+          className={
+            "modal obs-dialog" + (modal === "system" ? " system-modal" : "")
+          }
+          onDismiss={() => setModal(null)}
+        >
+          <button
+            className="modal-close icon-only"
+            data-dialog-close
+            aria-label="Close dialog"
+            onClick={() => setModal(null)}
           >
-            <button
-              className="modal-close icon-only"
-              aria-label="Close dialog"
-              onClick={() => setModal(null)}
-            >
-              <X size={19} />
-            </button>
-            {modal === "help" && (
-              <>
-                <h2>Field guide</h2>
-                <div className="guide-items">
-                  <div>
-                    <Orbit />
-                    <span>
-                      <b>Explore the atlas</b>
-                      <p>
-                        Drag to pan, scroll or pinch to zoom. Select a star to
-                        observe it. Double-click to approach, or use the five
-                        map scales to move from the galaxy to a world.
-                      </p>
-                    </span>
-                  </div>
-                  <div>
-                    <Users />
-                    <span>
-                      <b>Watch a civilization</b>
-                      <p>
-                        Choose a name on the observation deck to find its home,
-                        population and inhabited systems.
-                      </p>
-                    </span>
-                  </div>
-                  <div>
-                    <Rocket />
-                    <span>
-                      <b>Follow a crossing</b>
-                      <p>
-                        Open Fleets and choose Track to travel with a ship.
-                        Panning or zooming releases the camera.
-                      </p>
-                    </span>
-                  </div>
-                  <div>
-                    <Radio />
-                    <span>
-                      <b>Witness events</b>
-                      <p>
-                        Chronicle records departures, settlements and conflicts.
-                        Select a located event to visit the system where it
-                        happened. Increase the clock speed to watch generations
-                        pass.
-                      </p>
-                    </span>
-                  </div>
-                  <div>
-                    <Settings2 />
-                    <span>
-                      <b>Observer and sandbox</b>
-                      <p>
-                        Observer mode lets civilizations act on their own.
-                        Enable sandbox controls in Settings to dispatch vessels,
-                        fund research or intervene.
-                      </p>
-                    </span>
-                  </div>
-                </div>
-                <div className="keyboard-hints">
-                  <kbd>SPACE</kbd> pause <kbd>+ / −</kbd> zoom <kbd>ESC</kbd>{" "}
-                  cancel
-                </div>
-                <button
-                  className="primary-button full-width"
-                  onClick={() => setModal(null)}
-                >
-                  Return to observatory <ArrowRight size={15} />
-                </button>
-                <a
-                  className="imagery-credits"
-                  href="/assets/worlds/CREDITS.txt"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Planetary imagery credits
-                </a>
-              </>
-            )}
-            {modal === "settings" && (
-              <>
-                <h2>Observatory settings</h2>
-                <p className="modal-lead">
-                  Your universe is saved automatically every 15 seconds on this
-                  browser.
-                </p>
-                <div className="settings-block">
-                  <h3>Observation mode</h3>
-                  <label className="obs-sandbox-setting">
-                    <input
-                      type="checkbox"
-                      checked={sandbox}
-                      onChange={(e) => {
-                        setSandbox(e.target.checked);
-                        setToolsOpen(false);
-                        setTool("observe");
-                        if (!e.target.checked && view === "Research")
-                          switchView("Galaxy");
-                      }}
-                    />
-                    Enable sandbox controls
-                  </label>
-                  <p>
-                    Allow fleet dispatch, research and direct interventions for
-                    this session.
-                  </p>
-                </div>
-                <div className="settings-block">
-                  <h3>The current universe</h3>
-                  <div>
-                    <span>Galaxy seed</span>
-                    <b className="mono">{sim.seed}</b>
-                  </div>
-                  <div>
-                    <span>Elapsed time</span>
-                    <b>{(sim.year - 2200).toFixed(1)} years</b>
-                  </div>
-                  <div>
-                    <span>Galactic population</span>
-                    <b>{formatPopulation(stats.population)}</b>
-                  </div>
-                  <button className="outline-button" onClick={save}>
-                    <Save size={15} />
-                    Save this moment
-                  </button>
-                </div>
-                <div className="settings-block">
-                  <h3>Generate a new galaxy</h3>
-                  <p>
-                    This replaces the current universe and its saved history.
-                  </p>
-                  <label htmlFor="seed-input">PROCEDURAL SEED</label>
-                  <input
-                    id="seed-input"
-                    value={newSeed}
-                    onChange={(e) => setNewSeed(e.target.value)}
-                    type="number"
-                  />
-                  <button className="primary-button full-width" onClick={reset}>
-                    <RotateCcw size={15} />
-                    Begin a new epoch
-                  </button>
-                </div>
-              </>
-            )}
-            {modal === "system" && (
-              <>
-                <span className="micro-heading">
-                  LOCAL SYSTEM · {selected.type}
-                </span>
-                <h2>
-                  {selected.name}
-                  <span className="modal-subtitle">
-                    Surface & orbital logistics
+            <X size={19} />
+          </button>
+          {modal === "help" && (
+            <>
+              <h2>Field guide</h2>
+              <div className="guide-items">
+                <div>
+                  <Orbit />
+                  <span>
+                    <b>Explore the atlas</b>
+                    <p>
+                      Drag to pan the galaxy or orbit a system or planet. Scroll
+                      or pinch to zoom. Choose a scale or double-click a star to
+                      approach it. Search for named stars and survey systems.
+                    </p>
                   </span>
-                </h2>
-                <p className="modal-lead">
-                  Resources live in specific facilities. Local haulers carry
-                  them through the production chain.
-                </p>
-                <div className="supply-chain-visual">
-                  {[
-                    { icon: Box, name: "Extraction" },
-                    { icon: Truck, name: "Surface haul" },
-                    { icon: Layers3, name: "Processing" },
-                    { icon: Truck, name: "Orbital haul" },
-                    { icon: Rocket, name: "Starport" },
-                  ].map((x, i) => (
-                    <div className="chain-step-wrap" key={x.name}>
-                      <div className="chain-step">
-                        <x.icon size={24} strokeWidth={1.2} />
-                        <span>{x.name}</span>
-                      </div>
-                      {i < 4 && <ArrowRight size={16} />}
-                    </div>
-                  ))}
                 </div>
-                <div className="facility-table">
-                  <div className="facility-table-head">
-                    <span>FACILITY</span>
-                    <span>PHYSICAL INVENTORY</span>
+                <div>
+                  <Users />
+                  <span>
+                    <b>Watch a civilization</b>
+                    <p>
+                      Choose a name on the observation deck to find its home,
+                      population and inhabited systems.
+                    </p>
+                  </span>
+                </div>
+                <div>
+                  <Rocket />
+                  <span>
+                    <b>Follow a crossing</b>
+                    <p>
+                      Choose Track route in Fleets to follow a ship on the
+                      chart. Choose Inspect ship to orbit its hull and read its
+                      flight plan.
+                    </p>
+                  </span>
+                </div>
+                <div>
+                  <Radio />
+                  <span>
+                    <b>Witness events</b>
+                    <p>
+                      Chronicle records departures, settlements and conflicts.
+                      Select a located event to visit the system where it
+                      happened. Increase the clock speed to watch generations
+                      pass.
+                    </p>
+                  </span>
+                </div>
+                <div>
+                  <Settings2 />
+                  <span>
+                    <b>Observer and sandbox</b>
+                    <p>
+                      In Observer mode, Sol develops faster drives
+                      automatically. Enable sandbox controls in Settings to
+                      dispatch vessels, fund research or intervene.
+                    </p>
+                  </span>
+                </div>
+              </div>
+              <dl className="obs-shortcuts">
+                <div>
+                  <dt>
+                    <kbd>/</kbd>
+                  </dt>
+                  <dd>Find a star system</dd>
+                </div>
+                <div>
+                  <dt>
+                    <kbd>1–5</kbd>
+                  </dt>
+                  <dd>Choose atlas scale</dd>
+                </div>
+                <div>
+                  <dt>
+                    <kbd>+</kbd> <kbd>−</kbd>
+                  </dt>
+                  <dd>Zoom camera</dd>
+                </div>
+                <div>
+                  <dt>
+                    <kbd>Home</kbd>
+                  </dt>
+                  <dd>Reset camera</dd>
+                </div>
+                <div>
+                  <dt>
+                    <kbd>Space</kbd>
+                  </dt>
+                  <dd>Pause or resume</dd>
+                </div>
+                <div>
+                  <dt>
+                    <kbd>Esc</kbd>
+                  </dt>
+                  <dd>Close the active panel</dd>
+                </div>
+              </dl>
+              <button
+                className="primary-button full-width"
+                onClick={() => setModal(null)}
+              >
+                Return to observatory <ArrowRight size={15} />
+              </button>
+              <a
+                className="imagery-credits"
+                href="/assets/worlds/CREDITS.txt"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Planetary imagery credits
+              </a>
+            </>
+          )}
+          {modal === "settings" && (
+            <>
+              <h2>Observatory settings</h2>
+              <p className="modal-lead">
+                Your universe is saved automatically every 15 seconds on this
+                browser.
+              </p>
+              <div className="settings-block">
+                <h3>Observation mode</h3>
+                <label className="obs-sandbox-setting">
+                  <input
+                    type="checkbox"
+                    checked={sandbox}
+                    onChange={(e) => {
+                      setSandbox(e.target.checked);
+                      setToolsOpen(false);
+                      setTool("observe");
+                    }}
+                  />
+                  Enable sandbox controls
+                </label>
+                <p>
+                  Control research, fleet dispatch and interventions for this
+                  session. In Observer mode, Sol researches propulsion
+                  automatically.
+                </p>
+              </div>
+              <div className="settings-block">
+                <h3>The current universe</h3>
+                <div>
+                  <span>Galaxy seed</span>
+                  <b className="mono">{sim.seed}</b>
+                </div>
+                <div>
+                  <span>Elapsed time</span>
+                  <b>{(sim.year - 2200).toFixed(1)} years</b>
+                </div>
+                <div>
+                  <span>Galactic population</span>
+                  <b>{formatPopulation(stats.population)}</b>
+                </div>
+                <button className="outline-button" onClick={save}>
+                  <Save size={15} />
+                  Save this moment
+                </button>
+              </div>
+              <div className="settings-block">
+                <h3>Generate a new galaxy</h3>
+                <p>This replaces the current universe and its saved history.</p>
+                <label htmlFor="seed-input">PROCEDURAL SEED</label>
+                <input
+                  id="seed-input"
+                  value={newSeed}
+                  onChange={(e) => setNewSeed(e.target.value)}
+                  type="number"
+                />
+                <button className="primary-button full-width" onClick={reset}>
+                  <RotateCcw size={15} />
+                  Begin a new epoch
+                </button>
+              </div>
+            </>
+          )}
+          {modal === "system" && (
+            <>
+              <span className="micro-heading">
+                LOCAL SYSTEM · {selected.type}
+              </span>
+              <h2>
+                {selected.name}
+                <span className="modal-subtitle">
+                  Surface & orbital logistics
+                </span>
+              </h2>
+              <p className="modal-lead">
+                Resources live in specific facilities. Local haulers carry them
+                through the production chain.
+              </p>
+              <div className="supply-chain-visual">
+                {[
+                  { icon: Box, name: "Extraction" },
+                  { icon: Truck, name: "Surface haul" },
+                  { icon: Layers3, name: "Processing" },
+                  { icon: Truck, name: "Orbital haul" },
+                  { icon: Rocket, name: "Starport" },
+                ].map((x, i) => (
+                  <div className="chain-step-wrap" key={x.name}>
+                    <div className="chain-step">
+                      <x.icon size={24} strokeWidth={1.2} />
+                      <span>{x.name}</span>
+                    </div>
+                    {i < 4 && <ArrowRight size={16} />}
                   </div>
-                  {selected.facilities.map((f) => (
-                    <div className="facility-row" key={f.id}>
-                      <div>
-                        <span className="status-dot" />
-                        <b>{f.name}</b>
+                ))}
+              </div>
+              <div className="facility-table">
+                <div className="facility-table-head">
+                  <span>FACILITY</span>
+                  <span>PHYSICAL INVENTORY</span>
+                </div>
+                {selected.facilities.map((f) => (
+                  <div className="facility-row" key={f.id}>
+                    <div>
+                      <span className="status-dot" />
+                      <b>{f.name}</b>
+                      <small>
+                        {f.kind}
+                        {f.kind === "mine" && f.reserves !== undefined
+                          ? ` · ${formatTonnes(f.reserves)} kt reserves`
+                          : ""}
+                      </small>
+                    </div>
+                    <div>
+                      {RESOURCES.filter((r) => f.inventory[r] > 0.05).map(
+                        (r) => (
+                          <span key={r}>
+                            {formatTonnes(f.inventory[r])}{" "}
+                            {r === "science" ? "RP" : "kt"}{" "}
+                            <small>{resourceLabels[r]}</small>
+                          </span>
+                        ),
+                      )}
+                      {Object.values(f.inventory).every((v) => v < 0.05) && (
+                        <span className="muted">Awaiting cargo</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {!selected.facilities.length && (
+                  <div className="empty-state">
+                    <Globe2 size={26} />
+                    <p>No settlement or infrastructure has been established.</p>
+                  </div>
+                )}
+              </div>
+              <div className="modal-two-col">
+                <div>
+                  <div className="micro-heading">LOCAL HAULERS</div>
+                  {selected.haulers.slice(0, 5).map((h) => (
+                    <div className="hauler-row" key={h.id}>
+                      <Truck size={14} />
+                      <span>
+                        <b>
+                          {
+                            selected.facilities.find((f) => f.id === h.origin)
+                              ?.kind
+                          }{" "}
+                          →{" "}
+                          {
+                            selected.facilities.find(
+                              (f) => f.id === h.destination,
+                            )?.kind
+                          }
+                        </b>
                         <small>
-                          {f.kind}
-                          {f.kind === "mine" && f.reserves !== undefined
-                            ? ` · ${formatTonnes(f.reserves)} kt reserves`
-                            : ""}
+                          {RESOURCES.filter((r) => h.cargo[r] > 0.001)
+                            .map(
+                              (r) =>
+                                `${formatTonnes(h.cargo[r])} ${r === "science" ? "RP" : "kt"} ${resourceLabels[r]}`,
+                            )
+                            .join(" · ")}
                         </small>
-                      </div>
-                      <div>
-                        {RESOURCES.filter((r) => f.inventory[r] > 0.05).map(
-                          (r) => (
-                            <span key={r}>
-                              {formatTonnes(f.inventory[r])}{" "}
-                              {r === "science" ? "RP" : "kt"}{" "}
-                              <small>{resourceLabels[r]}</small>
-                            </span>
-                          ),
-                        )}
-                        {Object.values(f.inventory).every((v) => v < 0.05) && (
-                          <span className="muted">Awaiting cargo</span>
-                        )}
+                      </span>
+                      <div className="journey-progress">
+                        <i style={{ width: `${h.progress * 100}%` }} />
                       </div>
                     </div>
                   ))}
-                  {!selected.facilities.length && (
-                    <div className="empty-state">
-                      <Globe2 size={26} />
-                      <p>
-                        No settlement or infrastructure has been established.
-                      </p>
-                    </div>
+                  {!selected.haulers.length && (
+                    <p className="muted">No local cargo movements.</p>
                   )}
                 </div>
-                <div className="modal-two-col">
-                  <div>
-                    <div className="micro-heading">LOCAL HAULERS</div>
-                    {selected.haulers.slice(0, 5).map((h) => (
-                      <div className="hauler-row" key={h.id}>
-                        <Truck size={14} />
-                        <span>
-                          <b>
-                            {
-                              selected.facilities.find((f) => f.id === h.origin)
-                                ?.kind
-                            }{" "}
-                            →{" "}
-                            {
-                              selected.facilities.find(
-                                (f) => f.id === h.destination,
-                              )?.kind
-                            }
-                          </b>
-                          <small>
-                            {RESOURCES.filter((r) => h.cargo[r] > 0.001)
-                              .map(
-                                (r) =>
-                                  `${formatTonnes(h.cargo[r])} ${r === "science" ? "RP" : "kt"} ${resourceLabels[r]}`,
-                              )
-                              .join(" · ")}
-                          </small>
-                        </span>
-                        <div className="journey-progress">
-                          <i style={{ width: `${h.progress * 100}%` }} />
-                        </div>
-                      </div>
-                    ))}
-                    {!selected.haulers.length && (
-                      <p className="muted">No local cargo movements.</p>
-                    )}
-                  </div>
-                  <div>
-                    <div className="micro-heading">INTERSTELLAR TRAFFIC</div>
-                    {localShips.slice(0, 4).map((s) => (
-                      <div className="inspector-ship" key={s.id}>
-                        <Rocket size={13} />
-                        <span>
-                          {s.name}
-                          <small>
-                            {yearsLabel((1 - s.progress) * s.totalYears)}{" "}
-                            remaining · {s.kind}
-                          </small>
-                        </span>
-                      </div>
-                    ))}
-                    {!localShips.length && (
-                      <p className="muted">No ships on approach.</p>
-                    )}
-                  </div>
+                <div>
+                  <div className="micro-heading">INTERSTELLAR TRAFFIC</div>
+                  {localShips.slice(0, 4).map((s) => (
+                    <div className="inspector-ship" key={s.id}>
+                      <Rocket size={13} />
+                      <span>
+                        {s.name}
+                        <small>
+                          {yearsLabel((1 - s.progress) * s.totalYears)}{" "}
+                          remaining · {s.kind}
+                        </small>
+                      </span>
+                    </div>
+                  ))}
+                  {!localShips.length && (
+                    <p className="muted">No ships on approach.</p>
+                  )}
                 </div>
-                {sandbox && (
-                  <button
-                    disabled={selected.owner < 0}
-                    className="primary-button"
-                    onClick={() => openDispatch(selected.id)}
+              </div>
+              {sandbox && (
+                <button
+                  disabled={selected.owner < 0}
+                  className="primary-button"
+                  onClick={() => openDispatch(selected.id)}
+                >
+                  <Rocket size={15} />
+                  Dispatch from {selected.name}
+                  <ArrowRight size={15} />
+                </button>
+              )}
+            </>
+          )}
+          {modal === "dispatch" && (
+            <>
+              <h2>Dispatch vessel</h2>
+              <p className="modal-lead">
+                Cargo is taken from the origin starport now. It will arrive
+                generations later.
+              </p>
+              <div className="dispatch-fields">
+                <label>
+                  ORIGIN STARPORT
+                  <select
+                    aria-label="Origin starport"
+                    value={shipOrigin}
+                    onChange={(e) => setShipOrigin(e.target.value)}
                   >
-                    <Rocket size={15} />
-                    Dispatch from {selected.name}
-                    <ArrowRight size={15} />
-                  </button>
-                )}
-              </>
-            )}
-            {modal === "dispatch" && (
-              <>
-                <h2>Dispatch vessel</h2>
-                <p className="modal-lead">
-                  Cargo is taken from the origin starport now. It will arrive
-                  generations later.
-                </p>
-                <div className="dispatch-fields">
-                  <label>
-                    ORIGIN STARPORT
-                    <select
-                      aria-label="Origin starport"
-                      value={shipOrigin}
-                      onChange={(e) => setShipOrigin(e.target.value)}
-                    >
-                      {sim.stars
-                        .filter(
-                          (s) =>
-                            s.owner >= 0 &&
-                            s.facilities.some((f) => f.kind === "port"),
-                        )
-                        .map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} · {sim.factions[s.owner]?.name}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                  <ArrowDown size={19} />
-                  <label>
-                    DESTINATION
-                    <select
-                      aria-label="Destination"
-                      value={shipDestination}
-                      onChange={(e) => setShipDestination(e.target.value)}
-                    >
-                      {destinations.map((s) => (
+                    {sim.stars
+                      .filter(
+                        (s) =>
+                          s.owner >= 0 &&
+                          s.facilities.some((f) => f.kind === "port"),
+                      )
+                      .map((s) => (
                         <option key={s.id} value={s.id}>
-                          {s.name} ·{" "}
-                          {s.owner >= 0
-                            ? sim.factions[s.owner]?.name
-                            : "Unclaimed"}
+                          {s.name} · {sim.factions[s.owner]?.name}
                         </option>
                       ))}
-                    </select>
-                  </label>
-                  <label>
-                    VESSEL CLASS
-                    <select
-                      aria-label="Vessel class"
-                      value={shipKind}
-                      onChange={(e) =>
-                        setShipKind(e.target.value as typeof shipKind)
-                      }
-                    >
-                      <option value="freighter">
-                        Freighter · Physical cargo transfer
+                  </select>
+                </label>
+                <ArrowDown size={19} />
+                <label>
+                  DESTINATION
+                  <select
+                    aria-label="Destination"
+                    value={shipDestination}
+                    onChange={(e) => setShipDestination(e.target.value)}
+                  >
+                    {destinations.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ·{" "}
+                        {s.owner >= 0
+                          ? sim.factions[s.owner]?.name
+                          : "Unclaimed"}
                       </option>
-                      <option value="colony">
-                        Generation ship · Settlers & supplies
-                      </option>
-                      <option value="warship">
-                        Warship · Territorial expedition
-                      </option>
-                    </select>
-                  </label>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  VESSEL CLASS
+                  <select
+                    aria-label="Vessel class"
+                    value={shipKind}
+                    onChange={(e) =>
+                      setShipKind(e.target.value as typeof shipKind)
+                    }
+                  >
+                    <option value="freighter">
+                      Freighter · Physical cargo transfer
+                    </option>
+                    <option value="colony">
+                      Generation ship · Settlers & supplies
+                    </option>
+                    <option value="warship">
+                      Warship · Territorial expedition
+                    </option>
+                  </select>
+                </label>
+              </div>
+              <div className="crossing-estimate">
+                <Orbit size={24} strokeWidth={1} />
+                <div>
+                  <span>CROSSING ESTIMATE</span>
+                  <b>
+                    {(() => {
+                      const a = sim.stars.find((s) => s.id === shipOrigin),
+                        b = sim.stars.find((s) => s.id === shipDestination);
+                      return a && b
+                        ? `${lightYears(distanceLY(a, b))} · ${numberFormat.format(Math.ceil(travelYears(sim, a, b)))} years`
+                        : "Select a destination";
+                    })()}
+                  </b>
                 </div>
-                <div className="crossing-estimate">
-                  <Orbit size={24} strokeWidth={1} />
-                  <div>
-                    <span>BASELINE CROSSING ESTIMATE</span>
-                    <b>
-                      {(() => {
-                        const a = sim.stars.find((s) => s.id === shipOrigin),
-                          b = sim.stars.find((s) => s.id === shipDestination);
-                        return a && b
-                          ? `${lightYears(distanceLY(a, b))} · ${numberFormat.format(Math.ceil(travelYears(sim, a, b)))} years`
-                          : "Select a destination";
-                      })()}
-                    </b>
-                  </div>
-                  <span>
-                    {shipSpeed(
-                      sim,
-                      sim.stars.find((s) => s.id === shipOrigin)?.owner,
-                    )
-                      .toFixed(3)
-                      .replace(/0$/, "")}{" "}
-                    c<br />
-                    <small>current propulsion</small>
-                  </span>
-                </div>
-                <p className="dispatch-note">
-                  Shipbuilding needs alloys and fuel at the port. Colonies need
-                  food and settlers. Launch is blocked if local supplies are
-                  insufficient.
-                </p>
-                <button className="primary-button full-width" onClick={launch}>
-                  <Rocket size={16} />
-                  Commit to the crossing <ArrowRight size={16} />
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+                <span>
+                  {shipSpeed(
+                    sim,
+                    sim.stars.find((s) => s.id === shipOrigin)?.owner,
+                  ).toLocaleString("en-US", { maximumFractionDigits: 2 })}{" "}
+                  ly/yr
+                  <br />
+                  <small>current propulsion</small>
+                </span>
+              </div>
+              <p className="dispatch-note">
+                Shipbuilding needs alloys and fuel at the port. Colonies need
+                food and settlers. Launch is blocked if local supplies are
+                insufficient.
+              </p>
+              <button className="primary-button full-width" onClick={launch}>
+                <Rocket size={16} />
+                Commit to the crossing <ArrowRight size={16} />
+              </button>
+            </>
+          )}
+          {toast && (
+            <p className="obs-dialog-note" role="status">
+              {toast}
+            </p>
+          )}
+        </ObservatoryDialog>
       )}
     </div>
   );

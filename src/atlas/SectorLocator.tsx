@@ -74,6 +74,7 @@ export function SectorLocator({
   }, [seed, center.x, center.y, span, sim.stars.length]);
   return (
     <button
+      data-atlas-obstacle
       className="sector-locator"
       title="Choose a sector on the galaxy map"
       aria-label="Choose a sector on the galaxy map"

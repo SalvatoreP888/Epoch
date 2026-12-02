@@ -8,7 +8,6 @@ export default function ObservationDeck({
   sim,
   star,
   paused,
-  open,
   onClose,
   onSystem,
   onFaction,
@@ -17,21 +16,22 @@ export default function ObservationDeck({
   sim: Simulation;
   star: Star;
   paused: boolean;
-  open: boolean;
   onClose: () => void;
   onSystem: (id: string) => void;
   onFaction: (id: number) => void;
   onChronicle: () => void;
 }) {
   return (
-    <aside
-      className={"obs-deck" + (open ? " is-open" : "")}
-      aria-label="Observation deck"
-    >
+    <aside className="obs-deck" aria-label="Observation deck">
       <div className="obs-deck-title">
         <h2>Observation deck</h2>
-        <button onClick={onClose} aria-label="Close observation deck">
-          <X size={18} />
+        <button
+          className="obs-panel-close"
+          data-dialog-close
+          onClick={onClose}
+          aria-label="Close observation deck"
+        >
+          <X size={18} aria-hidden="true" />
         </button>
       </div>
       <div className="obs-star-portrait">

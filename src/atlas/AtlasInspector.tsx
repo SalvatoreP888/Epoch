@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  Box,
   Check,
   ChevronRight,
   Clock3,
@@ -30,15 +31,18 @@ import { paintWorldThumbnail } from "./PlanetSurface";
 import type { AtlasLevel, AtlasNavigation, AtlasTarget } from "./types";
 import FlightProfile, { VesselMark } from "./FlightProfile";
 import StellarPortrait from "./StellarPortrait";
+import { eta, playbackEta } from "../observatory/time";
 
 interface Props {
   sim: Simulation;
   star: Star;
   nav: AtlasNavigation;
   inspected: AtlasTarget | null;
-  mobileOpen: boolean;
   paused?: boolean;
+  speed: number;
   followId: string | null;
+  shipViewActive: boolean;
+  onInspectShip: (ship: Ship) => void;
   onFollow: (target: AtlasTarget) => void;
   onClose: () => void;
   onClear: () => void;
@@ -46,11 +50,6 @@ interface Props {
   onInspect: (target: AtlasTarget) => void;
   onDispatch?: (starId: string) => void;
   onOverview: () => void;
-}
-export function eta(years: number) {
-  if (years < 1 / 12) return `${Math.max(0, Math.ceil(years * 365.25))} d`;
-  if (years < 1) return `${Math.ceil(years * 12)} mo`;
-  return `${years.toLocaleString("en-US", { maximumFractionDigits: years < 10 ? 1 : 0 })} yr`;
 }
 const targetFor = (
   kind: AtlasTarget["kind"],
@@ -131,9 +130,11 @@ export default function AtlasInspector({
   star,
   nav,
   inspected,
-  mobileOpen,
   paused = false,
+  speed,
   followId,
+  shipViewActive,
+  onInspectShip,
   onFollow,
   onClose,
   onClear,
@@ -282,19 +283,28 @@ export default function AtlasInspector({
   }
   return (
     <aside
-      className={"atlas-inspector " + (mobileOpen ? "mobile-open" : "")}
+      className="atlas-inspector"
       aria-label="Atlas inspector"
       data-paused={paused}
     >
       <div className="atlas-inspector-bar">
         <Crosshair size={14} />
-        <span>Inspector</span>
+        <span>{shipViewActive ? "Flight details" : "Inspector"}</span>
         <span className="inspector-mode">
-          {isDetail ? "Selection" : planetary ? "World" : "Star system"}
+          {shipViewActive
+            ? "Interstellar"
+            : isDetail
+              ? "Selection"
+              : planetary
+                ? "World"
+                : "Star system"}
         </span>
         <button
-          className="atlas-mobile-close"
-          aria-label="Close system inspector"
+          className="obs-panel-close"
+          data-dialog-close
+          aria-label={
+            shipViewActive ? "Close flight details" : "Close atlas inspector"
+          }
           onClick={onClose}
         >
           <X size={16} />
@@ -304,7 +314,7 @@ export default function AtlasInspector({
         className="atlas-inspector-body"
         key={`${star.id}-${nav.level}-${nav.worldIndex}-${isDetail ? inspected?.id : ""}`}
       >
-        {isDetail && (
+        {isDetail && !shipViewActive && (
           <button className="atlas-back" onClick={onClear}>
             <ArrowLeft size={13} />
             Back to {planetary ? world.name : star.name}
@@ -369,31 +379,64 @@ export default function AtlasInspector({
                     {facilityName(h.origin)} → {facilityName(h.destination)}
                   </p>
                 )}
-                <div className="flight-eta">
-                  <Clock3 size={16} />
-                  <span>Time to arrival</span>
-                  <b>{eta(arrival)}</b>
-                </div>
-                <div className="flight-progress">
-                  <i style={{ transform: `scaleX(${carrier.progress})` }} />
-                </div>
-                <div className="flight-time">
-                  <span>{(carrier.progress * 100).toFixed(1)}% complete</span>
-                  <span>Arrives {carrier.arrivalYear.toFixed(1)}</span>
+                <div className="obs-flight-readout">
+                  <div className="flight-eta">
+                    <Clock3 size={16} aria-hidden="true" />
+                    <span>Time to arrival</span>
+                    <b>
+                      {eta(arrival)} <small>sim.</small>
+                    </b>
+                  </div>
+                  <progress
+                    value={carrier.progress}
+                    max={1}
+                    aria-label="Crossing progress"
+                  />
+                  <div className="flight-time">
+                    <span>{(carrier.progress * 100).toFixed(1)}% complete</span>
+                    <span>Year {carrier.arrivalYear.toFixed(1)}</span>
+                  </div>
+                  {!paused && (
+                    <p className="obs-playback-estimate">
+                      {playbackEta(arrival, speed)} at {speed}× playback
+                    </p>
+                  )}
                 </div>
                 <Section>Cargo manifest</Section>
                 <Stockpile inventory={carrier.cargo} />
                 {sh &&
-                  dataRow("People aboard", formatPopulation(sh.population))}
-                <button
-                  aria-pressed={followId === carrier.id}
-                  className="atlas-primary atlas-follow"
-                  onClick={() => onFollow(inspected!)}
-                >
-                  <Crosshair size={15} />
-                  {followId === carrier.id ? "Stop tracking" : "Track vessel"}
-                  <ArrowRight size={14} />
-                </button>
+                  dataRow(
+                    "People aboard",
+                    sh.population < 0.1
+                      ? Math.round(sh.population * 1_000_000).toLocaleString(
+                          "en-US",
+                        )
+                      : formatPopulation(sh.population),
+                  )}
+                {sh && !shipViewActive && (
+                  <button
+                    id="inspect-selected-ship"
+                    className="atlas-primary atlas-follow"
+                    onClick={() => onInspectShip(sh)}
+                  >
+                    <Box size={15} /> Inspect ship <ArrowRight size={14} />
+                  </button>
+                )}
+                {!shipViewActive && (
+                  <button
+                    aria-pressed={followId === carrier.id}
+                    className="atlas-primary atlas-follow"
+                    onClick={() => onFollow(inspected!)}
+                  >
+                    <Crosshair size={15} />
+                    {followId === carrier.id
+                      ? "Stop tracking"
+                      : sh
+                        ? "Track route"
+                        : "Track vessel"}
+                    <ArrowRight size={14} />
+                  </button>
+                )}
                 <div className="atlas-detail-actions">
                   {sh ? (
                     <>

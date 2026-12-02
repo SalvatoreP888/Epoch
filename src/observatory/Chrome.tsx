@@ -54,9 +54,7 @@ export function Header({
       </button>
       <span className="obs-brand-name">Observatory</span>
       <nav aria-label="Main navigation">
-        {sections
-          .filter((s) => sandbox || s.id !== "Research")
-          .map(({ id, label, icon: Icon }) => (
+        {sections.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               onClick={() => onView(id)}
