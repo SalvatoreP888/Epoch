@@ -7,9 +7,9 @@ import { createSimulation, materialTotals, RESOURCES, tick } from "./sim";
  * loop: frontier pressure ignites first wars, mobilization fields garrisons,
  * invasions capture worlds, exhaustion truces grievance-driven reignitions
  * in time. Assertions carry generous margins around the measured values
- * recorded in the Task 4 report (first war 2336, war in 100% of sampled
- * reviews after it, 45 declarations, 2 truces, 2 reignitions, 8 captures,
- * peak troops 0.42, 159 orbital conflicts, ~1e-6 material drift, ~3s local).
+ * recorded in the Task 4 report (first war 2336, war in ~96% of sampled
+ * reviews after it, 124 declarations, 71 truces, 68 reignitions, 11 captures,
+ * peak troops 0.50, 157 orbital conflicts, ~1e-6 material drift, ~3s local).
  */
 test("seeded long run: wars ignite, recur after truces, fronts move, nothing is invented", () => {
   const sim = createSimulation(7);
@@ -88,12 +88,15 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
   assert.ok(truceEntries >= 1, `truceEntries=${truceEntries}`);
   assert.ok(reignitions >= 1, `reignitions=${reignitions}`);
 
-  // Fronts actually move, armies exist, and people die in wars (not just starvation).
+  // Fronts actually move and armies exist. troopsLost aggregates starvation
+  // and battle losses alike; civilianWarDeaths isolates ground-battle
+  // collateral, so its threshold (measured 0.035 on this seed) proves real
+  // fighting, not just hungry garrisons.
   assert.ok(captures >= 2, `captures=${captures}`);
   assert.ok(peakTroops > 0.2, `peakTroops=${peakTroops}`);
   assert.ok(troopsNow() > 0, "troops still fielded at the end");
   assert.ok(sim.troopsLost > 1, `troopsLost=${sim.troopsLost}`);
-  assert.ok(sim.civilianWarDeaths > 0, `civilianWarDeaths=${sim.civilianWarDeaths}`);
+  assert.ok(sim.civilianWarDeaths > 0.017, `civilianWarDeaths=${sim.civilianWarDeaths}`);
   assert.ok(sim.conflicts >= 20, `conflicts=${sim.conflicts}`);
   assert.ok(sim.factions.some((f) => f.militarization >= 0.8), "militarization ratcheted up somewhere");
   assert.ok(sim.relations.some((r) => r.grievance > 0), "grievance remembered somewhere");

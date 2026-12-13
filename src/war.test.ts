@@ -22,6 +22,7 @@ import {
   consumeMilitarySupplies,
   equipTroops,
   EXHAUSTION_TRUCE_YEARS,
+  FIELDABLE_MIN_TROOPS,
   fieldableForce,
   garrisonCapFraction,
   GRIEVANCE_PER_CAPTURE,
@@ -34,6 +35,8 @@ import {
   MOBILIZATION_WAR_BASE_FRACTION,
   nearestNeighbourSystems,
   reviewWar,
+  suppliedTroopLimit,
+  TROOP_CIVILIAN_RESERVE,
   TROOP_EQUIPMENT_METAL_PER_UNIT,
   WARSHIP_BUILD_FUEL_RESERVE,
   WARSHIP_BUILD_METAL_RESERVE,
@@ -1711,6 +1714,67 @@ test("war has no timer truce: exhaustion alone ends it and grievance can reignit
   reviewWar(sim);
   assert.equal(relation.status, "war", "grievance + pressure + militarization + force reignites war");
   assertMaterials(sim);
+});
+
+test("an epsilon rebuild path below FIELDABLE_MIN_TROOPS does not count as fieldable", () => {
+  // (a) Epsilon supplies, plenty of civilians: the supply bound is below the minimum.
+  const epsilon = createSimulation();
+  const epsilonSol = epsilon.stars[0];
+  emptyStar(epsilon, epsilonSol);
+  epsilonSol.population = 10;
+  epsilonSol.troops = 0;
+  epsilonSol.warships = 0;
+  stockPort(epsilon, epsilonSol, { food: 1, fuel: 1, metal: 1 });
+  assert.ok(suppliedTroopLimit(epsilon, epsilonSol) > 0, "supplies can equip an epsilon force");
+  assert.ok(suppliedTroopLimit(epsilon, epsilonSol) < FIELDABLE_MIN_TROOPS);
+  assert.equal(fieldableForce(epsilon, 0).canField, false);
+
+  // (b) Adequate supplies (but below a hull's cost), civilians almost all reserved:
+  // the civilian bound is below the minimum, so the joint bound fails too.
+  const civilianBound = createSimulation();
+  const boundSol = civilianBound.stars[0];
+  emptyStar(civilianBound, boundSol);
+  boundSol.population = TROOP_CIVILIAN_RESERVE + FIELDABLE_MIN_TROOPS / 2;
+  boundSol.troops = 0;
+  boundSol.warships = 0;
+  stockPort(civilianBound, boundSol, { food: 100, fuel: 100, metal: 100 });
+  assert.ok(suppliedTroopLimit(civilianBound, boundSol) >= FIELDABLE_MIN_TROOPS, "supplies alone would suffice");
+  assert.equal(fieldableForce(civilianBound, 0).canField, false);
+
+  // (c) The same stocks with a real civilian pool: genuinely equip-able, hence fieldable.
+  const equipable = createSimulation();
+  const readySol = equipable.stars[0];
+  emptyStar(equipable, readySol);
+  readySol.population = 10;
+  readySol.troops = 0;
+  readySol.warships = 0;
+  stockPort(equipable, readySol, { food: 100, fuel: 100, metal: 100 });
+  assert.ok(suppliedTroopLimit(equipable, readySol) >= FIELDABLE_MIN_TROOPS);
+  assert.equal(fieldableForce(equipable, 0).canField, true);
+
+  // And the exhaustion path actually fires against the epsilon side: repeated
+  // reviews with no fieldable force on one side produce the armistice.
+  const war = createSimulation();
+  war.nextAutonomy = Infinity;
+  const warSol = war.stars[0];
+  const rival = war.stars[1];
+  moveNearSol(war, rival);
+  assert.ok(intervene(war, rival.id, "seed").ok);
+  const relation = relationFor(war, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = war.year;
+  warSol.population = 100;
+  warSol.troops = 1;
+  stockPort(war, warSol, { food: 100000, fuel: 100000, metal: 100000 });
+  emptyStar(war, rival);
+  rival.population = TROOP_CIVILIAN_RESERVE + FIELDABLE_MIN_TROOPS / 2;
+  rival.troops = 0;
+  rival.warships = 0;
+  stockPort(war, rival, { food: 1, fuel: 1, metal: 1 });
+  assert.equal(fieldableForce(war, rival.owner).canField, false);
+  for (let i = 0; i < 3; i++) reviewWar(war);
+  assert.equal(relation.status, "truce", "epsilon rebuild path cannot avert exhaustion");
+  assertMaterials(war);
 });
 
 test("grievance decays only in truce or accord, one step per war review", () => {

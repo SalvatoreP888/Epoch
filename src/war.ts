@@ -161,7 +161,12 @@ export const GRIEVANCE_DECAY_PER_REVIEW = 1;
 export const EXHAUSTION_TRUCE_YEARS = 12;
 /** Consecutive war reviews with a side unable to field forces required before an exhaustion armistice. */
 export const EXHAUSTION_REVIEWS_REQUIRED = 3;
-/** Troop strength (population units) below which a faction counts as having near-zero fieldable force, absent ships or a rebuild path. */
+/**
+ * Troop strength (population units) below which a faction counts as having
+ * near-zero fieldable force, absent ships or a rebuild path. Also the
+ * minimum force a port must be able to (re)equip — supplies and civilians
+ * above the reserve considered jointly — for its rebuild path to count.
+ */
 export const FIELDABLE_MIN_TROOPS = 0.01;
 /** Reignition score (grievance + weighted pressure + weighted militarization) that restarts a truce/accord/rivalry into war. */
 export const REIGNITION_SCORE_THRESHOLD = 110;
@@ -452,10 +457,12 @@ export interface FieldableForce {
 /**
  * What a faction can actually put in the field (or rebuild this review):
  * operating ports, stationed + invading + embarked troops, stationed +
- * in-flight hulls, and — failing all of those — a port whose stocks could
- * still equip troops or build a hull. `canField` is false only when the
- * force is near zero on every axis; wars end by exhaustion only after
- * repeated reviews in that state, never by timer.
+ * in-flight hulls, and — failing all of those — a port that could still
+ * equip at least `FIELDABLE_MIN_TROOPS` more (bounded jointly by its
+ * supplies and its civilians above the reserve) or build a hull.
+ * `canField` is false only when the force is near zero on every axis;
+ * wars end by exhaustion only after repeated reviews in that state,
+ * never by timer.
  */
 export function fieldableForce(sim: Simulation, factionId: number): FieldableForce {
   let ports = 0;
@@ -473,8 +480,18 @@ export function fieldableForce(sim: Simulation, factionId: number): FieldableFor
     const port = star.facilities.find((f) => f.kind === "port");
     if (!port) continue;
     ports++;
+    // A rebuild path must be able to field a real minimum force, not an
+    // epsilon: jointly bounded by what the port can equip and by the
+    // civilians it may actually raise above its reserve.
+    const civilianAvailable = Math.max(
+      0,
+      population
+        - Math.min(population, Math.max(0, finiteOrZero(star.troops)))
+        - TROOP_CIVILIAN_RESERVE,
+    );
+    const rebuildableTroops = Math.min(suppliedTroopLimit(sim, star), civilianAvailable);
     if (
-      suppliedTroopLimit(sim, star) > 1e-12
+      rebuildableTroops >= FIELDABLE_MIN_TROOPS
       || (Math.max(0, finiteOrZero(port.inventory.metal)) >= WARSHIP_METAL_COST
         && Math.max(0, finiteOrZero(port.inventory.fuel)) >= WARSHIP_FUEL_COST)
     )
