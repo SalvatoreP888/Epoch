@@ -34,6 +34,7 @@ import { presentAtlas } from "./atlas/presentation";
 import AtlasInspector from "./atlas/AtlasInspector";
 import { Header, TimeControls, type View } from "./observatory/Chrome";
 import ObservationDeck from "./observatory/ObservationDeck";
+import WarRoomCard from "./observatory/WarRoom";
 import MapControls, {
   CameraControls,
   DetailsControl,
@@ -719,6 +720,17 @@ export default function App() {
       onToggle={toggleDetails}
     />
   );
+  const timeControls = (
+    <TimeControls
+      year={sim.year}
+      paused={paused}
+      speed={speed}
+      onPause={() => setPaused((p) => !p)}
+      onSpeed={setSpeed}
+      onSave={save}
+      onHelp={() => openDialog("help")}
+    />
+  );
   const detailPanel = showDetail ? (
     <AtlasInspector
       sim={atlas.sim}
@@ -1010,13 +1022,19 @@ export default function App() {
                       <span>{sim.events[0].message}</span>
                     </button>
                   )}
+                {!viewedShip && <WarRoomCard sim={sim} stats={stats} />}
+                {!compact && (
+                  <div
+                    className="obs-floating-deck"
+                    data-atlas-obstacle
+                    hidden={!desktopDeck}
+                  >
+                    {detailPanel}
+                  </div>
+                )}
+                {timeControls}
               </div>
             </section>
-            {!compact && (
-              <div className="obs-docked-details" hidden={!desktopDeck}>
-                {detailPanel}
-              </div>
-            )}
           </div>
           {view === "Civilizations" && (
             <Civilizations
@@ -1058,15 +1076,7 @@ export default function App() {
             />
           )}
         </main>
-        <TimeControls
-          year={sim.year}
-          paused={paused}
-          speed={speed}
-          onPause={() => setPaused((p) => !p)}
-          onSpeed={setSpeed}
-          onSave={save}
-          onHelp={() => openDialog("help")}
-        />
+        {view !== "Galaxy" && timeControls}
       </div>
       {toast && !modal && (
         <div className="toast" role="status">
