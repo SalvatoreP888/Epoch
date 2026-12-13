@@ -92,6 +92,11 @@ export function formatPopulation(n: number) {
     ? `${(n / 1000).toFixed(1)}B`
     : `${n.toFixed(n < 10 ? 1 : 0)}M`;
 }
+/** Exact people count for small troop numbers (population units are millions). */
+export function formatPeople(n: number) {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  return Math.round(n * 1_000_000).toLocaleString("en-US");
+}
 export function formatTonnes(n: number) {
   return n >= 10000
     ? `${(n / 1000).toFixed(1)}k`

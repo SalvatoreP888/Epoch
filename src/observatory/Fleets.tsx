@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
 import { ArrowRight, Box, Crosshair, Plus, Search } from "lucide-react";
 import { eta, playbackEta } from "./time";
 import { VesselMark } from "../atlas/FlightProfile";
-import { formatPopulation, formatTonnes } from "../persistence";
+import { formatPeople, formatTonnes } from "../persistence";
 import { tradeLegNames } from "../diplomacy";
 import { stationedHulls } from "../war";
 import { resourceLabels } from "../sim";
@@ -199,7 +199,7 @@ export default function Fleets({
                         )}
                         {(ship.troops ?? 0) > 0 && (
                           <small className="obs-trade-leg">
-                            {formatPopulation(ship.troops!)} troops aboard
+                            {formatPeople(ship.troops!)} troops aboard
                           </small>
                         )}
                       </div>

@@ -2271,6 +2271,25 @@ test("dispatchTroops treats non-finite port stocks as zero instead of launching 
   assert.ok(dispatchTroops(sim, sol.id, rival.id, 0.1).ok, "finite stocks launch normally afterwards");
 });
 
+test("troop departure logs show exact people counts, not raw population floats", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  sol.population = 10;
+  sol.troops = 0.1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const result = dispatchTroops(sim, sol.id, rival.id, 0.023848);
+  assert.ok(result.ok);
+  assert.match(result.message, /23,848 troops aboard/);
+  assert.doesNotMatch(result.message, /\d+\.\d{6,}/);
+  const departure = sim.events[0];
+  assert.match(departure.message, /23,848 troops aboard/);
+});
+
 test("dispatch (generic) rejects NaN port stock without mutating ships, stocks or relation", () => {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;

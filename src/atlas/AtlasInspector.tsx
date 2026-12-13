@@ -27,7 +27,7 @@ import {
   resourceUnits,
 } from "../sim";
 import { getFacilityWorld, getWorlds, type World } from "../worlds";
-import { formatPopulation, formatTonnes } from "../persistence";
+import { formatPeople, formatPopulation, formatTonnes } from "../persistence";
 import { paintWorldThumbnail } from "./PlanetSurface";
 import type { AtlasLevel, AtlasNavigation, AtlasTarget } from "./types";
 import FlightProfile, { VesselMark } from "./FlightProfile";
@@ -464,7 +464,7 @@ export default function AtlasInspector({
                   )}
                 {sh &&
                   (sh.troops ?? 0) > 0 &&
-                  dataRow("Troops aboard", formatPopulation(sh.troops!))}
+                  dataRow("Troops aboard", `${formatPeople(sh.troops!)} troops`)}
                 {sh && !shipViewActive && (
                   <button
                     id="inspect-selected-ship"
@@ -678,7 +678,7 @@ export default function AtlasInspector({
                         {star.invasion &&
                           dataRow(
                             "Invasion",
-                            `${sim.factions[star.invasion.factionId]?.name ?? "Unknown"} · ${formatPopulation(star.invasion.troops)} troops`,
+                            `${sim.factions[star.invasion.factionId]?.name ?? "Unknown"} · ${formatPeople(star.invasion.troops)} troops`,
                           )}
                         {star.invasion &&
                           dataRow(

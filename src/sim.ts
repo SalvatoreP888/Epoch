@@ -1361,6 +1361,10 @@ function dispatch(
     message: `${ship.name} launched. ${Math.ceil(ship.totalYears)} years to ${destination.name}. Cargo is aboard; no resources teleport.`,
   };
 }
+/** Exact people count for log text (population units are millions). */
+function formatTroopCount(n: number): string {
+  return Math.round(n * 1_000_000).toLocaleString("en-US");
+}
 /**
  * Launch one troop transport carrying `troops` stationed soldiers from the
  * origin to a claimed destination. The soldiers and the ship's crew leave
@@ -1485,12 +1489,12 @@ function launchTroopTransport(
   log(
     sim,
     "logistics",
-    `${ship.name} departed ${origin.name} for ${destination.name} with ${troops} troops aboard. Estimated transit: ${Math.ceil(ship.totalYears)} years.`,
+    `${ship.name} departed ${origin.name} for ${destination.name} with ${formatTroopCount(troops)} troops aboard. Estimated transit: ${Math.ceil(ship.totalYears)} years.`,
     origin.id,
   );
   return {
     ok: true,
-    message: `${ship.name} launched with ${troops} troops aboard. ${Math.ceil(ship.totalYears)} years to ${destination.name}. The soldiers leave ${origin.name} now and arrive only with the ship.`,
+    message: `${ship.name} launched with ${formatTroopCount(troops)} troops aboard. ${Math.ceil(ship.totalYears)} years to ${destination.name}. The soldiers leave ${origin.name} now and arrive only with the ship.`,
   };
 }
 export function nextPropulsionTech(sim: Simulation): Tech | undefined {
