@@ -5,9 +5,12 @@
  * (1.0 = 1,000,000 people): raising a garrison only relabels people,
  * while supply and battle losses remove people from both counts.
  * Orbital `defense` points are built works: they only change when
- * metal is actually spent from the port stockpile.
+ * metal is actually spent from the port stockpile (or destroyed in an
+ * orbital battle, then rebuilt only by spending metal again).
  *
- * Everything here is deterministic (no RNG draws) so chunked ticks and
+ * Ground combat is fully deterministic. The one seeded draw in this
+ * module is the attacker roll inside `resolveOrbitalBattle`, which runs
+ * only during arrival processing in a tick step, so chunked ticks and
  * whole ticks produce identical outcomes.
  */
 import type {
@@ -18,6 +21,7 @@ import type {
   Star,
   ActionResult,
 } from "./sim";
+import { relationFor } from "./diplomacy";
 
 // The launch itself lives in sim.ts beside launchVessel; re-exported here so
 // war callers (planner, tests) need only this module for troop movement.
@@ -50,6 +54,19 @@ export const TROOP_SUPPLY_PER_YEAR: Record<"food" | "fuel" | "metal", number> = 
 export const DEFENSE_METAL_PER_POINT = 2;
 /** Maximum orbital-defence points one world can repair/build per year. */
 export const DEFENSE_REPAIR_PER_YEAR = 5;
+
+/** Metal (kt) spent from the port stockpile to build one stationed warship hull. */
+export const WARSHIP_METAL_COST = 190;
+/** Fuel (kt) spent from the port stockpile to build one stationed warship hull. */
+export const WARSHIP_FUEL_COST = 90;
+/** Strength contributed by one hull in an orbital battle, before the tech factor. */
+export const ORBITAL_HULL_STRENGTH = 100;
+/**
+ * A troop transport may not land at an enemy world while its defender
+ * strength is above this: any stationed hulls, or more than this many
+ * orbital-defence points, turn the transport back toward home.
+ */
+export const ORBITAL_BLOCKADE_THRESHOLD = 10;
 
 /** Ground-battle loss rates: troops lost per opposing troop-unit per year (deterministic). */
 export const GROUND_INVADER_LOSS_PER_DEFENDER_YEAR = 0.3;
@@ -269,6 +286,148 @@ export function repairOrbitalDefense(
   );
   defense += paid / DEFENSE_METAL_PER_POINT;
   star.defense = defense;
+}
+
+/** Sanitized stationed-hull count: finite, non-negative, whole hulls only. */
+export function stationedHulls(star: Star): number {
+  return Math.floor(Math.max(0, finiteOrZero(star.warships)));
+}
+
+/**
+ * Build one warship hull in orbit, paid for from the port stockpile:
+ * exactly `WARSHIP_METAL_COST` metal and `WARSHIP_FUEL_COST` fuel leave
+ * the port (recorded in the ledger) and `star.warships` grows by one.
+ * The hull can then be dispatched without carrying its build supplies.
+ */
+export function buildWarship(sim: Simulation, star: Star): ActionResult {
+  if (!star || star.destroyed)
+    return { ok: false, message: "This system cannot build warships." };
+  if (star.owner < 0)
+    return { ok: false, message: "An unclaimed system has no port authority to build warships." };
+  const port = star.facilities.find((f) => f.kind === "port");
+  if (!port)
+    return { ok: false, message: `${star.name} has no orbital terminal to build warships.` };
+  const metal = Math.max(0, finiteOrZero(port.inventory.metal));
+  const fuel = Math.max(0, finiteOrZero(port.inventory.fuel));
+  if (metal + 1e-9 < WARSHIP_METAL_COST || fuel + 1e-9 < WARSHIP_FUEL_COST)
+    return {
+      ok: false,
+      message: `${star.name} orbital terminal needs ${WARSHIP_METAL_COST} metal and ${WARSHIP_FUEL_COST} fuel to build a warship.`,
+    };
+  consumeFrom(sim, port.inventory, "metal", WARSHIP_METAL_COST);
+  consumeFrom(sim, port.inventory, "fuel", WARSHIP_FUEL_COST);
+  star.warships = stationedHulls(star) + 1;
+  return {
+    ok: true,
+    message: `Built one warship hull in orbit at ${star.name} (${star.warships} stationed).`,
+  };
+}
+
+/** Tech strength multiplier for a faction's hulls, as in the original single-ship battle. */
+function warshipTechFactor(sim: Simulation, factionId: number): number {
+  return factionId === 0 && sim.research.completed.includes("kinetic-fleets")
+    ? 2.2
+    : 1.25;
+}
+
+/**
+ * The simulation's seeded stream (same algorithm as `rnd` in sim.ts),
+ * advanced on `sim.rng`. Used only for the attacker roll in
+ * `resolveOrbitalBattle`, which runs during tick arrival processing.
+ */
+function seededDraw(sim: Simulation): number {
+  let t = (sim.rng += 0x6d2b79f5);
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+export interface OrbitalBattleResult {
+  attackerHullsLost: number;
+  defenderHullsLost: number;
+  /** Orbital-defence points actually destroyed (added damage past the hulls). */
+  orbitalDamage: number;
+}
+
+const noOrbitalBattle: OrbitalBattleResult = {
+  attackerHullsLost: 0,
+  defenderHullsLost: 0,
+  orbitalDamage: 0,
+};
+
+/**
+ * Resolve one orbital battle at `target` between the arriving attacker
+ * hulls and the world's defenders (stationed hulls plus orbital-defence
+ * points). Called once per arriving warship during arrival processing,
+ * after the military-order checks in sim.ts.
+ *
+ * Strengths: each hull contributes `ORBITAL_HULL_STRENGTH` (100) times
+ * its owner's tech factor (Terran kinetic fleets 2.2, otherwise 1.25).
+ * The attacker power is rolled once with the seeded stream
+ * (`0.85 + rnd() * 0.5`, the original battle roll); defender power is
+ * its hulls' strength plus its current defence points.
+ *
+ * Attrition is mutual and discrete in whole hulls: attacker damage
+ * destroys defender hulls at `100 * defenderFactor` damage each, and
+ * any overflow damage destroys orbital points one-for-one (floored at
+ * zero defence); defender damage destroys attacker hulls at
+ * `100 * attackerFactor` each. Destroyed defender hulls decrement
+ * `target.warships`; the caller accounts for destroyed attacker hulls
+ * (its ships and their cargo). Defence damage persists in
+ * `target.defense` and is rebuilt only by metal spending.
+ *
+ * Counts exactly one battle: `relation.battles` and `sim.conflicts`
+ * each rise by one per call with arriving hulls (once per arriving ship).
+ */
+export function resolveOrbitalBattle(
+  sim: Simulation,
+  target: Star,
+  attackerFactionId: number,
+  arrivingWarships: number,
+): OrbitalBattleResult {
+  const arriving = Math.floor(Math.max(0, finiteOrZero(arrivingWarships)));
+  if (
+    !target ||
+    target.destroyed ||
+    target.owner < 0 ||
+    attackerFactionId === target.owner ||
+    !Number.isInteger(attackerFactionId) ||
+    attackerFactionId < 0 ||
+    arriving <= 0
+  )
+    return { ...noOrbitalBattle };
+
+  const attackerFactor = warshipTechFactor(sim, attackerFactionId);
+  const defenderFactor = warshipTechFactor(sim, target.owner);
+  const defenderHulls = stationedHulls(target);
+  const pointsBefore = Math.max(0, finiteOrZero(target.defense));
+
+  const attackerRoll = 0.85 + seededDraw(sim) * 0.5;
+  const attackerPower = arriving * ORBITAL_HULL_STRENGTH * attackerFactor * attackerRoll;
+  const defenderPower =
+    defenderHulls * ORBITAL_HULL_STRENGTH * defenderFactor + pointsBefore;
+
+  const hullDamageThreshold = ORBITAL_HULL_STRENGTH * defenderFactor;
+  const defenderHullsLost = Math.min(
+    defenderHulls,
+    Math.floor(attackerPower / hullDamageThreshold),
+  );
+  const overflowDamage =
+    attackerPower - defenderHullsLost * hullDamageThreshold;
+  const orbitalDamage = Math.min(pointsBefore, Math.max(0, overflowDamage));
+  const attackerHullsLost = Math.min(
+    arriving,
+    Math.floor(defenderPower / (ORBITAL_HULL_STRENGTH * attackerFactor)),
+  );
+
+  target.warships = defenderHulls - defenderHullsLost;
+  target.defense = Math.max(0, pointsBefore - orbitalDamage);
+
+  const relation = relationFor(sim, attackerFactionId, target.owner);
+  if (relation) relation.battles++;
+  sim.conflicts++;
+
+  return { attackerHullsLost, defenderHullsLost, orbitalDamage };
 }
 
 function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): void {

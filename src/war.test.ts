@@ -7,6 +7,7 @@ import {
   intervene,
   loadSimulation,
   materialTotals,
+  readyWarship,
   saveSimulation,
   tick,
   travelYears,
@@ -17,13 +18,18 @@ import {
 } from "./sim";
 import { relationFor } from "./diplomacy";
 import {
+  buildWarship,
   consumeMilitarySupplies,
   consumeTransportSupplies,
   dispatchTroops,
+  ORBITAL_BLOCKADE_THRESHOLD,
   raiseTroops,
   repairOrbitalDefense,
   resolveGroundBattle,
+  resolveOrbitalBattle,
   troopTransportCargo,
+  WARSHIP_FUEL_COST,
+  WARSHIP_METAL_COST,
   DEFENSE_METAL_PER_POINT,
   DEFENSE_REPAIR_PER_YEAR,
   GROUND_COLLATERAL_FRACTION,
@@ -660,7 +666,9 @@ test("enemy landing creates and strengthens an invasion without changing ownersh
   emptyStar(sim, rival);
   rival.population = 10;
   rival.troops = 0;
-  rival.defense = 125;
+  // Orbital defence is suppressed (at/below the blockade threshold), so the
+  // transports are allowed to land; a capable defence would turn them back.
+  rival.defense = 0;
   rival.facilities.find((f) => f.kind === "farm")!.inventory.food = 1000;
   sim.ledger.initial.food += 1000;
 
@@ -809,4 +817,359 @@ test("capture clamps surviving invaders to the remaining population", () => {
   near(sol.troops, populationLeft, 1e-12);
   near(sim.troopsLost, defenderLoss + invaderLoss + (remainingInvaders - populationLeft));
   assertMaterials(sim);
+});
+
+test("building a warship consumes exact metal and fuel and stations one hull", () => {
+  assert.equal(WARSHIP_METAL_COST, 190);
+  assert.equal(WARSHIP_FUEL_COST, 90);
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  assert.equal(sol.warships, 0);
+  stockPort(sim, sol, { metal: 1000, fuel: 500 });
+  const port = portOf(sol);
+  const metalBefore = port.inventory.metal;
+  const fuelBefore = port.inventory.fuel;
+  const consumedBefore = { ...sim.ledger.consumed };
+
+  assert.ok(buildWarship(sim, sol).ok);
+  assert.equal(sol.warships, 1);
+  near(port.inventory.metal, metalBefore - WARSHIP_METAL_COST);
+  near(port.inventory.fuel, fuelBefore - WARSHIP_FUEL_COST);
+  near(sim.ledger.consumed.metal - consumedBefore.metal, WARSHIP_METAL_COST);
+  near(sim.ledger.consumed.fuel - consumedBefore.fuel, WARSHIP_FUEL_COST);
+
+  // No automatic cap on stationed hulls.
+  assert.ok(buildWarship(sim, sol).ok);
+  assert.equal(sol.warships, 2);
+  assertMaterials(sim);
+
+  // Insufficient supplies refuse the build with no side effects.
+  sim.ledger.consumed.metal += port.inventory.metal - (WARSHIP_METAL_COST - 1);
+  port.inventory.metal = WARSHIP_METAL_COST - 1;
+  sim.ledger.consumed.fuel += port.inventory.fuel - (WARSHIP_FUEL_COST - 1);
+  port.inventory.fuel = WARSHIP_FUEL_COST - 1;
+  const consumedAtShortage = { ...sim.ledger.consumed };
+  assert.equal(buildWarship(sim, sol).ok, false);
+  assert.equal(sol.warships, 2);
+  near(port.inventory.metal, WARSHIP_METAL_COST - 1);
+  near(port.inventory.fuel, WARSHIP_FUEL_COST - 1);
+  near(sim.ledger.consumed.metal, consumedAtShortage.metal);
+  near(sim.ledger.consumed.fuel, consumedAtShortage.fuel);
+
+  // Unclaimed and destroyed systems cannot build.
+  const unclaimed = sim.stars.find((s) => s.owner < 0)!;
+  assert.equal(buildWarship(sim, unclaimed).ok, false);
+  const destroyed = sim.stars.find((s) => s.id !== sol.id)!;
+  destroyed.owner = 0;
+  destroyed.destroyed = true;
+  destroyed.facilities = facilitiesForBuildTest(destroyed);
+  // The fixture port's invented stock enters initial stock so conservation can be checked.
+  for (const f of destroyed.facilities)
+    for (const r of RESOURCES) sim.ledger.initial[r] += f.inventory[r];
+  assert.equal(buildWarship(sim, destroyed).ok, false);
+  assertMaterials(sim);
+});
+
+function facilitiesForBuildTest(star: Star) {
+  // Give the destroyed fixture an operating-looking port so only destruction refuses.
+  return star.facilities.length
+    ? star.facilities
+    : [
+        {
+          id: `${star.id}-port`,
+          kind: "port" as const,
+          name: "Orbital freight terminal",
+          inventory: { ore: 0, metal: 1000, fuel: 1000, food: 0, science: 0 },
+          production: 0,
+          worldIndex: 0,
+          location: "orbit" as const,
+        },
+      ];
+}
+
+test("dispatching a warship consumes a stationed hull before building a new hull", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+
+  sol.warships = 2;
+  const port = portOf(sol);
+  // No build supplies remain: only the stationed-hull path can launch.
+  for (const r of ["metal", "fuel"] as const) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 1, "one stationed hull left orbit");
+  const first = sim.ships.at(-1)!;
+  assert.equal(first.kind, "warship");
+  for (const r of RESOURCES) near(first.cargo[r], 0);
+  near(first.population, 0.0004);
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 0, "second stationed hull left orbit");
+  for (const r of RESOURCES) near(sim.ships.at(-1)!.cargo[r], 0);
+
+  // With no stationed hulls and no supplies, the build-and-launch path refuses.
+  const shipsBefore = sim.ships.length;
+  assert.equal(dispatchShip(sim, sol.id, rival.id, "warship").ok, false);
+  assert.equal(sim.ships.length, shipsBefore);
+  assert.equal(sol.warships, 0);
+
+  // Stocking exactly one hull's supplies preserves today's build-and-launch cargo.
+  stockPort(sim, sol, { metal: WARSHIP_METAL_COST, fuel: WARSHIP_FUEL_COST });
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 0, "build-and-launch does not invent a stationed hull");
+  near(sim.ships.at(-1)!.cargo.metal, WARSHIP_METAL_COST);
+  near(sim.ships.at(-1)!.cargo.fuel, WARSHIP_FUEL_COST);
+  assertMaterials(sim);
+});
+
+test("warship readiness has no two-ship cap and accepts stationed hulls without supplies", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  stockPort(sim, sol, { metal: 100000, fuel: 100000 });
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(
+    sim.ships.filter((s) => s.kind === "warship" && s.owner === sol.owner).length,
+    2,
+  );
+  assert.ok(
+    readyWarship(sim, { star: sol, terminal: portOf(sol) }),
+    "two warships already in flight must not cap readiness",
+  );
+
+  // A stationed hull makes the port ready even with empty metal/fuel stocks.
+  sol.warships = 1;
+  const port = portOf(sol);
+  for (const r of ["metal", "fuel"] as const) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  assert.ok(readyWarship(sim, { star: sol, terminal: portOf(sol) }));
+
+  sol.warships = 0;
+  assert.equal(readyWarship(sim, { star: sol, terminal: portOf(sol) }), false);
+  assertMaterials(sim);
+});
+
+test("orbital battle inflicts mutual discrete hull losses and persistent defence damage", () => {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 1;
+  rival.defense = 100;
+  // Terran kinetic doctrine (factor 2.2) also lets the attacker kill the hull:
+  // attacker power 187-297 vs hull threshold 125, defender power 125+100=225
+  // vs attacker threshold 220, so exactly one hull falls on each side.
+  sim.research.completed.push("kinetic-fleets");
+  const relation = relationFor(sim, 0, rival.owner)!;
+  const conflictsBefore = sim.conflicts;
+  const battlesBefore = relation.battles;
+
+  const result = resolveOrbitalBattle(sim, rival, 0, 1);
+
+  assert.equal(result.attackerHullsLost, 1);
+  assert.equal(result.defenderHullsLost, 1);
+  assert.equal(rival.warships, 0, "destroyed defender hulls leave station");
+  assert.ok(result.orbitalDamage >= 62 && result.orbitalDamage <= 100);
+  near(rival.defense, 100 - result.orbitalDamage);
+  assert.equal(sim.conflicts, conflictsBefore + 1, "one battle counted once");
+  assert.equal(relation.battles, battlesBefore + 1);
+
+  // Damage persists: without port metal there is no free repair.
+  const port = portOf(rival);
+  sim.ledger.consumed.metal += port.inventory.metal;
+  port.inventory.metal = 0;
+  const defenseAfterBattle = rival.defense;
+  repairOrbitalDefense(sim, rival, 1);
+  near(rival.defense, defenseAfterBattle, 0);
+  assertMaterials(sim);
+
+  // A weaker attacker that dies still damages orbital points in proportion.
+  const weak = createSimulation();
+  const weakRival = weak.stars[1];
+  assert.ok(intervene(weak, weakRival.id, "seed").ok);
+  weakRival.warships = 0;
+  weakRival.defense = 125;
+  const weakResult = resolveOrbitalBattle(weak, weakRival, 0, 1);
+  assert.equal(weakResult.attackerHullsLost, 1);
+  assert.equal(weakResult.defenderHullsLost, 0);
+  assert.ok(weakResult.orbitalDamage >= 106 && weakResult.orbitalDamage <= 125);
+  near(weakRival.defense, 125 - weakResult.orbitalDamage);
+  assertMaterials(weak);
+});
+
+test("a warship that suppresses an enemy orbit returns home instead of capturing or stationing", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.defense = 50;
+  rival.warships = 0;
+  stockPort(sim, sol, { metal: 100000, fuel: 100000 });
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const ship = sim.ships.at(-1)!;
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+
+  assert.equal(rival.owner, 1, "a warship alone never flips ownership");
+  assert.equal(rival.defense, 0, "defence points are suppressed, not transferred");
+  assert.equal(rival.warships, 0, "survivors do not station at a hostile world");
+  assert.ok(sim.ships.includes(ship), "the surviving hull heads home");
+  assert.equal(ship.destination, sol.id);
+  assert.deepEqual(ship.militaryOrder, { kind: "returning" });
+  near(ship.cargo.metal, WARSHIP_METAL_COST);
+  near(ship.cargo.fuel, WARSHIP_FUEL_COST);
+  assert.equal(sim.conflicts, 1);
+  assert.equal(relationFor(sim, 0, 1)?.battles, 1);
+  assertMaterials(sim);
+});
+
+test("a warship arriving at a friendly star stations its surviving hull", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 0;
+
+  sol.warships = 1;
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 0, "hull left station at launch");
+  const ship = sim.ships.at(-1)!;
+  ship.totalYears = 0.1;
+  // The target becomes friendly while the warship is crossing (e.g. ground capture).
+  rival.owner = 0;
+  tick(sim, 0.1);
+
+  assert.equal(sim.ships.includes(ship), false);
+  assert.equal(rival.warships, 1, "surviving hull stations under the owning faction");
+  assert.equal(sim.conflicts, 0, "no battle against a friendly fleet");
+  assertMaterials(sim);
+});
+
+test("blockade turns troop transports back while defenders remain capable", () => {
+  assert.equal(ORBITAL_BLOCKADE_THRESHOLD, 10);
+
+  const blockedByDefense = createSimulation();
+  blockedByDefense.nextAutonomy = Infinity;
+  const first = launchEnemyTransport(blockedByDefense, 0.1);
+  emptyStar(blockedByDefense, first.rival);
+  first.rival.population = 10;
+  first.rival.troops = 0;
+  first.rival.defense = 125;
+  first.rival.warships = 0;
+  const launchedCargo = { ...first.ship.cargo };
+  first.ship.totalYears = 0.1;
+  tick(blockedByDefense, 0.1);
+  assert.equal(first.rival.owner, 1);
+  assert.equal(first.rival.invasion, undefined, "blocked transports never land");
+  assert.ok(blockedByDefense.ships.includes(first.ship), "blocked transport returns home");
+  assert.equal(first.ship.destination, first.sol.id);
+  assert.deepEqual(first.ship.militaryOrder, { kind: "returning" });
+  near(first.ship.troops!, 0.1, 0);
+  near(first.ship.cargo.metal, launchedCargo.metal, 0);
+  near(first.ship.cargo.fuel, launchedCargo.fuel, 0);
+  near(blockedByDefense.troopsLost, 0, 0);
+  assertMaterials(blockedByDefense);
+
+  const blockedByHulls = createSimulation();
+  blockedByHulls.nextAutonomy = Infinity;
+  const second = launchEnemyTransport(blockedByHulls, 0.1);
+  emptyStar(blockedByHulls, second.rival);
+  second.rival.population = 10;
+  second.rival.troops = 0;
+  second.rival.defense = 0;
+  second.rival.warships = 1;
+  second.ship.totalYears = 0.1;
+  tick(blockedByHulls, 0.1);
+  assert.equal(second.rival.invasion, undefined, "stationed hulls blockade the landing");
+  assert.ok(blockedByHulls.ships.includes(second.ship));
+  assert.equal(second.ship.destination, second.sol.id);
+  near(second.ship.troops!, 0.1, 0);
+  near(blockedByHulls.troopsLost, 0, 0);
+  assertMaterials(blockedByHulls);
+
+  // At the threshold exactly, the orbit is suppressed enough to land.
+  const suppressed = createSimulation();
+  suppressed.nextAutonomy = Infinity;
+  const third = launchEnemyTransport(suppressed, 0.1);
+  emptyStar(suppressed, third.rival);
+  third.rival.population = 10;
+  third.rival.troops = 0;
+  third.rival.defense = ORBITAL_BLOCKADE_THRESHOLD;
+  third.rival.warships = 0;
+  third.ship.totalYears = 0.1;
+  tick(suppressed, 0.1);
+  assert.equal(third.rival.invasion?.factionId, 0);
+  near(third.rival.invasion!.troops, 0.1, 0);
+  assert.equal(suppressed.ships.includes(third.ship), false);
+  assertMaterials(suppressed);
+});
+
+function sameTickFixture() {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  emptyStar(sim, rival);
+  rival.population = 10;
+  rival.troops = 0;
+  rival.defense = 50;
+  rival.warships = 0;
+  rival.facilities.find((f) => f.kind === "farm")!.inventory.food = 1000;
+  sim.ledger.initial.food += 1000;
+  emptyStar(sim, sol);
+  sol.population = 10;
+  sol.troops = 0.1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  // The transport is launched first, so ship order alone would land it before
+  // the escort; grouping by destination/kind must still fly the warship first.
+  assert.ok(dispatchTroops(sim, sol.id, rival.id, 0.1).ok);
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const transport = sim.ships.find((s) => s.kind === "troopTransport")!;
+  const warship = sim.ships.find((s) => s.kind === "warship")!;
+  transport.totalYears = 0.1;
+  warship.totalYears = 0.1;
+  return { sim, sol, rival, transport, warship };
+}
+
+test("same-tick arrivals resolve warships before troop transports at a destination", () => {
+  const { sim, sol, rival, transport, warship } = sameTickFixture();
+  tick(sim, 0.1);
+
+  assert.equal(rival.defense, 0, "escort suppressed the orbital defence first");
+  assert.equal(rival.warships, 0);
+  assert.equal(rival.owner, 1, "the landing creates an invasion, not a capture");
+  assert.equal(rival.invasion?.factionId, 0, "transport lands after suppression in the same tick");
+  near(rival.invasion!.troops, 0.1, 0);
+  assert.equal(sim.ships.includes(transport), false);
+  assert.ok(sim.ships.includes(warship), "surviving escort redirects home");
+  assert.equal(warship.destination, sol.id);
+  assertMaterials(sim);
+});
+
+test("grouped arrivals are invariant to tick chunking", () => {
+  const whole = sameTickFixture();
+  tick(whole.sim, 0.2);
+  const chunked = sameTickFixture();
+  tick(chunked.sim, 0.1);
+  tick(chunked.sim, 0.1);
+  assert.deepEqual(chunked.sim, whole.sim);
 });

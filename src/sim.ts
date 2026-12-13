@@ -39,8 +39,11 @@ import type { World, InterstellarRoute, TransportMode } from "./worlds";
 import {
   consumeMilitarySupplies,
   consumeTransportSupplies,
+  ORBITAL_BLOCKADE_THRESHOLD,
   repairOrbitalDefense,
   resolveGroundBattle,
+  resolveOrbitalBattle,
+  stationedHulls,
   troopTransportCargo,
   TROOP_TRANSPORT_CAPACITY,
 } from "./war";
@@ -1210,7 +1213,11 @@ function dispatch(
   const port = operatingPort(origin);
   if (!port)
     return { ok: false, message: "This system has no orbital terminal." };
-  const requirements = shipSupplies[kind];
+  // A stationed hull leaves orbit as-is (its build material was spent when
+  // it was built); with none stationed, dispatch builds-and-launches, so
+  // the hull's metal/fuel must be in the port and travels aboard.
+  const useStationedHull = kind === "warship" && stationedHulls(origin) > 0;
+  const requirements = useStationedHull ? emptyCargo() : shipSupplies[kind];
   const passengers = passengersFor(sim, origin.owner, kind);
   if (origin.population < passengers + populationReserve)
     return {
@@ -1223,6 +1230,7 @@ function dispatch(
         ok: false,
         message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - port.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
+  if (useStationedHull) origin.warships = stationedHulls(origin) - 1;
   const ship = launchVessel(sim, origin, destination, port, {
     kind,
     cargo: requirements,
@@ -1767,6 +1775,14 @@ function recordFrontierSettlement(sim: Simulation, star: Star, ship: Ship) {
   }
 }
 
+/** Same-tick arrival order at one destination: warships, transports, then the rest. */
+const ARRIVAL_KIND_PRIORITY: Record<ShipKind, number> = {
+  warship: 0,
+  troopTransport: 1,
+  freighter: 2,
+  colony: 3,
+};
+
 function arriveTrade(
   sim: Simulation,
   ship: Ship,
@@ -1957,6 +1973,19 @@ function arriveTroopTransport(
   if (!relation) return divertHome();
   if (target.invasion && target.invasion.factionId !== ship.owner)
     return divertHome();
+  // Blockade: while stationed defender hulls remain, or orbital defence
+  // points remain above the suppression threshold, the transport cannot
+  // land. It turns for home with troops and cargo aboard (never destroyed
+  // for this). A beachhead already held by this faction is exempt, as are
+  // friendly destinations (handled above).
+  const defensePoints = Number.isFinite(target.defense)
+    ? Math.max(0, target.defense)
+    : 0;
+  if (
+    target.invasion?.factionId !== ship.owner &&
+    (stationedHulls(target) > 0 || defensePoints > ORBITAL_BLOCKADE_THRESHOLD)
+  )
+    return divertHome();
   // Enemy landing: the survivors join the world's people and form (or
   // reinforce) the invasion with the ship's remaining cargo as supply.
   // Ownership never changes here — resolveGroundBattle owns capture.
@@ -2035,40 +2064,14 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       else log(sim, "logistics", message, target.id);
       return "return";
     }
-    relation.battles++;
-    sim.conflicts++;
-    const strength =
-      ship.health *
-      (ship.owner === 0 && sim.research.completed.includes("kinetic-fleets")
-        ? 2.2
-        : 1.25) *
-      (0.85 + rnd(sim) * 0.5);
-    if (strength > target.defense) {
-      const old = target.owner;
-      target.owner = ship.owner;
-      target.defense = strength * 0.28;
-      target.population *= 0.98;
-      // Temporary capture compatibility (ground invasions arrive in Task 2):
-      // the defeated world's garrison and stationed hulls do not transfer.
-      target.troops = 0;
-      target.warships = 0;
-      if (target.invasion) {
-        const capturedPort = target.facilities.find((f) => f.kind === "port");
-        for (const r of RESOURCES) {
-          if (capturedPort) capturedPort.inventory[r] += target.invasion.supplies[r];
-          else sim.ledger.consumed[r] += target.invasion.supplies[r];
-        }
-        delete target.invasion;
-      }
-      log(
-        sim,
-        "conflict",
-        `${sim.factions[ship.owner].name} captured ${target.name} from ${sim.factions[old]?.name || "local defenders"}.`,
-        target.id,
-        "engagement",
-      );
-    } else {
-      target.defense = Math.max(10, target.defense - strength * 0.45);
+    // Orbital battle against the stationed hulls and defence points.
+    // A warship never captures a world by itself: ownership changes only
+    // when landed ground troops collapse the garrison. The surviving
+    // hull cannot dock or station at a hostile world either, so it
+    // fights, then redirects home; transports arriving later (including
+    // later in this same tick) meet whatever defence remains.
+    const battle = resolveOrbitalBattle(sim, target, ship.owner, 1);
+    if (battle.attackerHullsLost > 0) {
       log(
         sim,
         "conflict",
@@ -2078,6 +2081,33 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       );
       return loseCargo(sim, ship);
     }
+    const home = friendlyTerminal(sim, ship, target, ship.origin);
+    if (!home) {
+      log(
+        sim,
+        "conflict",
+        `${ship.name} survived the battle of ${target.name} but was lost without a friendly terminal.`,
+        target.id,
+        "engagement",
+      );
+      return loseCargo(sim, ship);
+    }
+    ship.militaryOrder = { kind: "returning" };
+    redirectVessel(sim, ship, target, home);
+    const suppressed =
+      stationedHulls(target) === 0 &&
+      (Number.isFinite(target.defense) ? Math.max(0, target.defense) : 0) <=
+        ORBITAL_BLOCKADE_THRESHOLD;
+    log(
+      sim,
+      "conflict",
+      suppressed
+        ? `${ship.name} suppressed the defences of ${target.name} in orbit and is returning to ${home.name}. The defenders still hold the world.`
+        : `${ship.name} fought at ${target.name} and is returning to ${home.name}. The defenders still hold the world.`,
+      target.id,
+      "engagement",
+    );
+    return "return";
   }
   if (ship.kind === "colony" && target.owner < 0) {
     target.owner = ship.owner;
@@ -2132,6 +2162,10 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
   if (port) {
     unloadCargo(target, port, ship, sim.year);
     receivePassengers(target, ship);
+    // A surviving warship stations in orbit instead of vanishing into
+    // its crew. Build-and-launch hulls unload their cargo above; hulls
+    // dispatched from station arrive empty-handed by construction.
+    if (ship.kind === "warship") target.warships = stationedHulls(target) + 1;
     target.stocks = getInventory(target);
     syncWorlds(target);
     if (ship.kind === "freighter")
@@ -2193,16 +2227,18 @@ function byTravelTime(a: ForeignRoute, b: ForeignRoute) {
   );
 }
 
-function readyWarship(sim: Simulation, { star, terminal }: PortSite) {
+export function readyWarship(sim: Simulation, { star, terminal }: PortSite) {
+  void sim;
+  // Ready when a hull can leave now: either one is already stationed, or
+  // the port can build-and-launch one from its stocks. No cap on how
+  // many warships a faction may have in flight.
   return (
     star.population >= crossingCrew + populationReserve &&
-    RESOURCES.every(
-      (resource) =>
-        terminal.inventory[resource] + 1e-9 >= shipSupplies.warship[resource],
-    ) &&
-    sim.ships.filter(
-      (ship) => ship.owner === star.owner && ship.kind === "warship",
-    ).length < 2
+    (stationedHulls(star) > 0 ||
+      RESOURCES.every(
+        (resource) =>
+          terminal.inventory[resource] + 1e-9 >= shipSupplies.warship[resource],
+      ))
   );
 }
 
@@ -2554,6 +2590,17 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
       ship.progress += dt / ship.totalYears;
       if (ship.progress >= 1) completed.push(ship);
     }
+    // Arrivals at one destination resolve warships first, then troop
+    // transports, then freighters/colonies, so an escort can suppress
+    // the orbit for a transport landing in the same tick. Destination,
+    // kind priority, then ship id keeps the order stable for any
+    // tick chunking.
+    completed.sort(
+      (a, b) =>
+        a.destination.localeCompare(b.destination) ||
+        ARRIVAL_KIND_PRIORITY[a.kind] - ARRIVAL_KIND_PRIORITY[b.kind] ||
+        a.id.localeCompare(b.id),
+    );
     for (const ship of completed) {
       const result = arrive(sim, ship);
       if (result === "return") continue;

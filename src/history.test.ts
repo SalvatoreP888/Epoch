@@ -108,10 +108,16 @@ test("sandbox founds alien empires and grants independence with distinct lineage
 
   assert.ok(dispatchShip(sim, sol.id, frontier.id, "warship").ok);
   frontier.defense = 0;
-  landNextStep(sim.ships.at(-1)!);
+  const warship = sim.ships.at(-1)!;
+  landNextStep(warship);
   tick(sim, 0.1);
-  assert.equal(frontier.owner, 0);
-  assert.ok(frontier.humanShare > 0 && frontier.humanShare < 0.00001);
+  // A warship alone destroys or suppresses defences; it never captures.
+  // The survivor turns for home and its crew never joins the frontier.
+  assert.equal(frontier.owner, 1);
+  assert.equal(frontier.defense, 0);
+  assert.equal(frontier.humanShare, 0);
+  assert.ok(sim.ships.includes(warship));
+  assert.equal(warship.destination, sol.id);
   assertMaterials(sim);
 });
 

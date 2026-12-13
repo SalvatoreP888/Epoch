@@ -124,6 +124,7 @@ function assertMaterials(sim: Simulation) {
     battles,
     "A fleet must not attack a friendly system after ownership changes",
   );
+  assert.equal(target.warships, 1, "The surviving friendly warship stations in orbit");
   assertMaterials(sim);
 }
 {
