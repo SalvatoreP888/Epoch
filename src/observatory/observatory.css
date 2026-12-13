@@ -1262,9 +1262,10 @@
   justify-content: center;
   gap: 7px;
   padding: 9px 11px;
-  color: #efcf96;
-  border: 1px solid #6f6046;
-  border-radius: 3px;
+  color: #9fdcf0;
+  border: 1px solid rgba(127, 212, 232, 0.35);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
 }
 .obs-fleet-actions {
   display: flex;
@@ -1281,9 +1282,9 @@
   white-space: nowrap;
 }
 .obs-fleet-actions .obs-inspect-ship {
-  color: #f7dfb6;
-  background: #27221d;
-  border-color: #a58452;
+  color: #cdeffb;
+  background: rgba(127, 212, 232, 0.14);
+  border-color: rgba(127, 212, 232, 0.4);
 }
 .obs-ship-controls {
   position: absolute;
