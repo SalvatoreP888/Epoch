@@ -1022,7 +1022,9 @@ export default function App() {
                       <span>{sim.events[0].message}</span>
                     </button>
                   )}
-                {!viewedShip && <WarRoomCard sim={sim} stats={stats} />}
+                {!viewedShip && tool === "observe" && (
+                  <WarRoomCard sim={sim} stats={stats} />
+                )}
                 {!compact && (
                   <div
                     className="obs-floating-deck"
@@ -1032,7 +1034,7 @@ export default function App() {
                     {detailPanel}
                   </div>
                 )}
-                {timeControls}
+                {view === "Galaxy" && timeControls}
               </div>
             </section>
           </div>

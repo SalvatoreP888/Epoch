@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import React from "react";
+import { renderToString } from "react-dom/server";
+import WarRoomCard from "./observatory/WarRoom";
 import {
   createSimulation,
   dispatchShip,
@@ -2325,6 +2328,44 @@ test("dispatch (generic) rejects NaN port stock without mutating ships, stocks o
 
   port.inventory.metal = 100000;
   assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok, "finite stocks launch normally afterwards");
+});
+
+test("WarRoom card shows live data after the same sim object is mutated in place", () => {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  for (const relation of sim.relations) relation.status = "neutral";
+  const sol = sim.stars[0];
+  sol.troops = 0;
+
+  const renderWarRoom = () =>
+    renderToString(
+      React.createElement(WarRoomCard, { sim, stats: getStats(sim) }),
+    ).replace(/<!-- -->/g, "");
+
+  const peaceful = renderWarRoom();
+  assert.ok(peaceful.includes("No wars yet"), "peace-time card shows no wars");
+  assert.ok(!peaceful.includes(" vs "), "peace-time card lists no war pair");
+
+  // App mutates the sim in place (same object identity) every tick, so a
+  // memo keyed on the sim reference alone can never see this change.
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  sol.troops = 123.4;
+
+  const atWar = renderWarRoom();
+  const firstName = sim.factions[0].name.split(" ")[0];
+  const secondName = sim.factions[rival.owner].name.split(" ")[0];
+  assert.ok(
+    atWar.includes(`${firstName} vs ${secondName}`),
+    `war card lists the fighting pair: ${atWar.slice(atWar.indexOf("obs-warroom-wars"))}`,
+  );
+  assert.ok(
+    atWar.includes('data-war="true">1<'),
+    "war card shows a fighting count of 1",
+  );
+  assert.ok(atWar.includes("123M"), "war card shows the new troop total");
 });
 
 test("clampedGarrisonTroops matches the stats clamp: troops never display beyond population", () => {

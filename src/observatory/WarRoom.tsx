@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Swords } from "lucide-react";
 import type { Simulation, Stats } from "../sim";
 import { formatPopulation } from "../persistence";
@@ -21,32 +21,37 @@ export default function WarRoomCard({
       window.matchMedia("(min-width: 821px)").matches,
   );
 
-  const signature = useMemo(() => {
-    const owned = sim.stars
-      .filter((star) => star.owner >= 0 && !star.destroyed)
-      .map((star) => `${star.id}:${star.owner}`)
-      .join(",");
-    const wars = sim.relations
-      .filter((relation) => relation.status === "war")
-      .map(
-        (relation) =>
-          `${relation.factions[0]}-${relation.factions[1]}:${relation.sinceYear}`,
-      )
-      .join(",");
-    return `${owned}|${wars}`;
-  }, [sim]);
+  // App mutates the sim in place, so the signature must be rebuilt on every
+  // render (never memoised on the sim reference) for the card to stay live.
+  const signature = `${sim.stars
+    .filter((star) => star.owner >= 0 && !star.destroyed)
+    .map((star) => `${star.id}:${star.owner}`)
+    .join(",")}|${sim.relations
+    .filter((relation) => relation.status === "war")
+    .map(
+      (relation) =>
+        `${relation.factions[0]}-${relation.factions[1]}:${relation.sinceYear}`,
+    )
+    .join(",")}`;
 
-  const { wars, frontCount } = useMemo(() => {
-    const activeWars = sim.relations.filter(
-      (relation) => relation.status === "war",
-    );
-    return {
-      wars: activeWars,
-      frontCount: frontlinePairs(sim).length,
-    };
+  const wars = sim.relations.filter((relation) => relation.status === "war");
+  const frontCount = useMemo(
+    () => frontlinePairs(sim).length,
     // signature captures every input frontlinePairs depends on
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
+    [signature],
+  );
+
+  const pillRef = useRef<HTMLButtonElement>(null);
+  const collapseRef = useRef<HTMLButtonElement>(null);
+  const focusPill = () =>
+    requestAnimationFrame(() =>
+      pillRef.current?.focus({ preventScroll: true }),
+    );
+  const focusCollapse = () =>
+    requestAnimationFrame(() =>
+      collapseRef.current?.focus({ preventScroll: true }),
+    );
 
   const everAtWar = stats.conflicts > 0 || stats.troopsLost > 0;
 
@@ -54,20 +59,29 @@ export default function WarRoomCard({
     return (
       <button
         type="button"
+        ref={pillRef}
+        id="obs-warroom-pill"
         className="obs-warroom-pill"
         data-atlas-obstacle
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          setOpen(true);
+          focusCollapse();
+        }}
         aria-expanded={open}
+        aria-controls="obs-warroom-card"
       >
         <Swords size={14} aria-hidden="true" />
         <span>War room</span>
-        <b>{wars.length > 0 ? `${wars.length} fighting` : "peaceful"}</b>
+        <b data-war={wars.length > 0}>
+          {wars.length > 0 ? `${wars.length} fighting` : "peaceful"}
+        </b>
       </button>
     );
   }
 
   return (
     <section
+      id="obs-warroom-card"
       className="obs-warroom"
       data-atlas-obstacle
       aria-label="War room statistics"
@@ -78,8 +92,13 @@ export default function WarRoomCard({
         </h2>
         <button
           type="button"
-          onClick={() => setOpen(false)}
+          ref={collapseRef}
+          onClick={() => {
+            setOpen(false);
+            focusPill();
+          }}
           aria-expanded={open}
+          aria-controls="obs-warroom-pill"
           aria-label="Collapse war room"
         >
           –

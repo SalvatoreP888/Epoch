@@ -110,7 +110,11 @@ export function TimeControls({
           ? "The age of expansion"
           : "The deep future";
   return (
-    <footer className="obs-clock" aria-label="Simulation time controls">
+    <footer
+      className="obs-clock"
+      data-atlas-obstacle
+      aria-label="Simulation time controls"
+    >
       <div className="obs-time-readout">
         <span className="obs-live" data-paused={paused}>
           <i />
