@@ -10,7 +10,18 @@
  * Everything here is deterministic (no RNG draws) so chunked ticks and
  * whole ticks produce identical outcomes.
  */
-import type { Cargo, Resource, Simulation, Star, ActionResult } from "./sim";
+import type {
+  Cargo,
+  Resource,
+  Ship,
+  Simulation,
+  Star,
+  ActionResult,
+} from "./sim";
+
+// The launch itself lives in sim.ts beside launchVessel; re-exported here so
+// war callers (planner, tests) need only this module for troop movement.
+export { dispatchTroops } from "./sim";
 
 /**
  * Yearly upkeep per 1.0 population-units of stationed troops, in kt.
@@ -45,6 +56,46 @@ export const GROUND_INVADER_LOSS_PER_DEFENDER_YEAR = 0.3;
 export const GROUND_DEFENDER_LOSS_PER_INVADER_YEAR = 0.2;
 /** Civilian deaths as a fraction of total military deaths in a ground battle. */
 export const GROUND_COLLATERAL_FRACTION = 0.25;
+
+/**
+ * One troop transport carries at most this many troops, in population units
+ * (0.1 = 100,000 embarked soldiers, plus a 0.0004 crew that is not counted here).
+ */
+export const TROOP_TRANSPORT_CAPACITY = 0.1;
+/** Extra food fraction loaded beyond the exact en-route need, for delays. */
+export const TROOP_TRANSPORT_FOOD_BUFFER_FRACTION = 0.25;
+/** One-off equipment metal (kt) loaded per 1.0 troop-units embarked. */
+export const TROOP_TRANSPORT_METAL_PER_TROOP = 500;
+/** Hull fuel (kt) loaded for any troop-transport voyage, before distance fuel. */
+export const TROOP_TRANSPORT_BASE_FUEL = 40;
+/** Hull fuel (kt) loaded per voyage year. */
+export const TROOP_TRANSPORT_FUEL_PER_YEAR = 5;
+
+/**
+ * Cargo a troop transport must load at its origin port: food for the whole
+ * voyage (plus buffer, since embarked troops eat from the hold in transit),
+ * equipment metal scaled to the embarked force, and hull fuel scaled to the
+ * voyage length. Computed from the voyage years before anything is launched,
+ * so an understocked port refuses the launch instead of stranding troops.
+ */
+export function troopTransportCargo(troops: number, years: number): Cargo {
+  const embarked = Math.max(0, finiteOrZero(troops));
+  const voyage = Math.max(0, finiteOrZero(years));
+  return {
+    ore: 0,
+    metal: Math.ceil(embarked * TROOP_TRANSPORT_METAL_PER_TROOP),
+    fuel: Math.ceil(
+      TROOP_TRANSPORT_BASE_FUEL + TROOP_TRANSPORT_FUEL_PER_YEAR * voyage,
+    ),
+    food: Math.ceil(
+      embarked *
+        TROOP_FOOD_PER_YEAR *
+        voyage *
+        (1 + TROOP_TRANSPORT_FOOD_BUFFER_FRACTION),
+    ),
+    science: 0,
+  };
+}
 
 const finiteOrZero = (value: unknown): number =>
   typeof value === "number" && Number.isFinite(value) ? value : 0;
@@ -149,6 +200,37 @@ export function consumeMilitarySupplies(
   sim.troopsLost += loss;
 }
 
+/**
+ * Feed embarked troops from the transport's own hold while it crosses.
+ * Any food shortfall starves soldiers: `ship.troops` and the ship's
+ * population fall together and `troopsLost` records them, exactly like a
+ * starving garrison. Called from the tick progress loop in sim.ts.
+ */
+export function consumeTransportSupplies(
+  sim: Simulation,
+  ship: Ship,
+  dt: number,
+): void {
+  if (!Number.isFinite(dt) || dt <= 0) return;
+  const population = Math.max(0, finiteOrZero(ship.population));
+  let troops = Math.max(0, finiteOrZero(ship.troops));
+  if (troops > population) troops = population;
+  ship.troops = troops;
+  if (troops <= 0) return;
+  const need = troops * TROOP_FOOD_PER_YEAR * dt;
+  if (need <= 0) return;
+  const taken = consumeFrom(sim, ship.cargo, "food", need);
+  const deficit = Math.max(0, 1 - taken / need);
+  if (deficit <= 0) return;
+  const loss = Math.min(
+    troops,
+    troops * STARVED_TROOP_ATTRITION_PER_YEAR * deficit * dt,
+  );
+  ship.troops = troops - loss;
+  ship.population = Math.max(0, population - loss);
+  sim.troopsLost += loss;
+}
+
 /** Orbital-defence ceiling for a world, mirroring the research-gated caps in sim.ts. */
 export function orbitalDefenseCap(sim: Simulation, star: Star): number {
   const has = (id: string) =>
@@ -202,11 +284,15 @@ function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): v
 
 /**
  * One deterministic tick of ground combat between the stationed
- * garrison and a landed invasion. Both sides lose soldiers in
- * proportion to the opposing force (defenders inflict more), and
- * civilians die separately as collateral. The world only changes
- * hands when the garrison collapses; surviving invaders then become
- * the new garrison and their remaining supplies enter the port.
+ * garrison and a landed invasion. Invaders first eat and maintain from
+ * their own landed supplies (`invasion.supplies`, never the defender's
+ * port — garrison upkeep already ran in the world simulation); any
+ * shortfall attrites invaders before battle losses are struck. Both
+ * sides then lose soldiers in proportion to the opposing force
+ * (defenders inflict more), and civilians die separately as collateral.
+ * The world only changes hands when the garrison collapses; surviving
+ * invaders then become the new garrison (clamped to the remaining
+ * population) and their remaining supplies enter the port.
  * A star with no invasion is untouched.
  */
 export function resolveGroundBattle(
@@ -234,6 +320,31 @@ export function resolveGroundBattle(
       delete star.invasion;
     }
     return;
+  }
+
+  // Invader upkeep draws only on the invasion's own landed supplies.
+  let supplied = 1;
+  for (const resource of ["food", "fuel", "metal"] as const) {
+    const need = invaders * TROOP_SUPPLY_PER_YEAR[resource] * dt;
+    if (need <= 0) continue;
+    const taken = consumeFrom(sim, invasion.supplies, resource, need);
+    supplied = Math.min(supplied, taken / need);
+  }
+  const deficit = Math.max(0, 1 - supplied);
+  if (deficit > 0) {
+    const attrition = Math.min(
+      invaders,
+      invaders * STARVED_TROOP_ATTRITION_PER_YEAR * deficit * dt,
+    );
+    invaders -= attrition;
+    invasion.troops = invaders;
+    star.population = Math.max(0, finiteOrZero(star.population) - attrition);
+    sim.troopsLost += attrition;
+    if (invaders <= 0) {
+      settleInvasionSupplies(sim, star, invasion.supplies);
+      delete star.invasion;
+      return;
+    }
   }
 
   const defenders = star.troops;
@@ -271,10 +382,14 @@ export function resolveGroundBattle(
     return;
   }
   if (star.troops <= 0) {
-    // Defender collapse: the survivors take the world as the new garrison.
+    // Defender collapse: the survivors take the world as the new garrison,
+    // clamped to the people actually left; phantom excess counts as lost.
     const supplies = invasion.supplies;
     star.owner = invasion.factionId;
-    star.troops = invaders;
+    const capacity = Math.max(0, finiteOrZero(star.population));
+    const stationed = Math.min(invaders, capacity);
+    if (stationed < invaders) sim.troopsLost += invaders - stationed;
+    star.troops = stationed;
     delete star.invasion;
     settleInvasionSupplies(sim, star, supplies);
   }

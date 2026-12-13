@@ -35,6 +35,7 @@ function Hull({ kind }: { kind: VesselClass }) {
           <path d="M8 17v2h10v-2 M21 14h2" />
         </>
       );
+    case "troopTransport":
     case "colony":
       return (
         <>

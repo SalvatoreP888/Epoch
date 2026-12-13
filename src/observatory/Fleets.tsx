@@ -11,6 +11,7 @@ const kinds: Record<ShipKind, string> = {
   freighter: "Freighter",
   colony: "Colony ship",
   warship: "Warship",
+  troopTransport: "Troop transport",
 };
 
 export type FleetFilters = { query: string; kind: ShipKind | "all" | "trade" };

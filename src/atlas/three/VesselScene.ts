@@ -405,7 +405,7 @@ export class VesselScene {
       this.rings = model.rings;
     } else {
       this.jets =
-        ship.kind === "freighter"
+        ship.kind === "freighter" || ship.kind === "troopTransport"
           ? freighter(this.hull, palette)
           : warship(this.hull, palette);
     }

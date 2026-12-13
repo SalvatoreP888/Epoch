@@ -38,8 +38,11 @@ import {
 import type { World, InterstellarRoute, TransportMode } from "./worlds";
 import {
   consumeMilitarySupplies,
+  consumeTransportSupplies,
   repairOrbitalDefense,
   resolveGroundBattle,
+  troopTransportCargo,
+  TROOP_TRANSPORT_CAPACITY,
 } from "./war";
 export {
   getWorlds,
@@ -73,7 +76,7 @@ export const resourceUnits: Record<Resource, string> = {
   science: "RP",
 };
 export type FacilityKind = "mine" | "refinery" | "farm" | "port" | "lab";
-export type ShipKind = "freighter" | "colony" | "warship";
+export type ShipKind = "freighter" | "colony" | "warship" | "troopTransport";
 export type Intervention = "seed" | "independence" | "enrich" | "supernova";
 export type EventType =
   | "logistics"
@@ -179,6 +182,8 @@ export interface Ship {
   progress: number;
   totalYears: number;
   population: number;
+  /** Embarked soldiers in population units; only troop transports carry these. */
+  troops?: number;
   humanShare: number;
   health: number;
   originWorld: number;
@@ -1012,6 +1017,9 @@ const shipSupplies: Record<ShipKind, Cargo> = {
   freighter: cargo(freighterSupplies),
   colony: cargo({ metal: 220, fuel: 100, food: 140 }),
   warship: cargo({ metal: 190, fuel: 90 }),
+  // Troop-transport cargo is computed per voyage in dispatchTroops; the
+  // generic dispatch path refuses this kind, so no fixed manifest applies.
+  troopTransport: cargo({}),
 };
 const crossingCrew = 0.0004;
 const populationReserve = 0.01;
@@ -1088,9 +1096,10 @@ function launchVessel(
   terminal: Facility,
   launch: Pick<
     Ship,
-    "kind" | "cargo" | "population" | "trade" | "militaryOrder"
+    "kind" | "cargo" | "population" | "trade" | "militaryOrder" | "troops"
   >,
 ) {
+  const { troops: embarkedTroops, ...vessel } = launch;
   for (const resource of RESOURCES)
     terminal.inventory[resource] -= launch.cargo[resource];
   const id = sim.nextId++;
@@ -1112,7 +1121,7 @@ function launchVessel(
     ? "TSS"
     : faction.name.split(" ").slice(0, 2).map((word) => word[0]).join("") + "S";
   const ship: Ship = {
-    ...launch,
+    ...vessel,
     id: `ship-${id}`,
     name: `${prefix} ${names[id % names.length]}`,
     origin: origin.id,
@@ -1125,6 +1134,13 @@ function launchVessel(
     humanShare: origin.humanShare,
     ...routeFields(sim, origin, destination, sim.year, totalYears),
   };
+  if (embarkedTroops !== undefined) {
+    ship.troops = embarkedTroops;
+    origin.troops = Math.max(
+      0,
+      (Number.isFinite(origin.troops) ? origin.troops : 0) - embarkedTroops,
+    );
+  }
   origin.population -= ship.population;
   syncWorlds(origin);
   sim.ships.push(ship);
@@ -1148,6 +1164,12 @@ function dispatch(
   kind: ShipKind,
   intent: "deliberate" | "autonomous",
 ): ActionResult {
+  if (kind === "troopTransport")
+    return {
+      ok: false,
+      message:
+        "Troop transports are launched with dispatchTroops so their cargo can be sized to the voyage.",
+    };
   const origin = sim.stars.find((s) => s.id === originId),
     destination = sim.stars.find((s) => s.id === destinationId);
   if (!origin || !destination || origin === destination)
@@ -1232,6 +1254,133 @@ function dispatch(
   return {
     ok: true,
     message: `${ship.name} launched. ${Math.ceil(ship.totalYears)} years to ${destination.name}. Cargo is aboard; no resources teleport.`,
+  };
+}
+/**
+ * Launch one troop transport carrying `troops` stationed soldiers from the
+ * origin to a claimed destination. The soldiers and the ship's crew leave
+ * the origin's population (and garrison) at launch; nobody arrives until
+ * the crossing completes. Launching at an enemy deliberately opens war,
+ * mirroring a warship dispatch.
+ */
+export function dispatchTroops(
+  sim: Simulation,
+  originId: string,
+  destinationId: string,
+  troops: number,
+): ActionResult {
+  return launchTroopTransport(sim, originId, destinationId, troops, "deliberate");
+}
+
+function launchTroopTransport(
+  sim: Simulation,
+  originId: string,
+  destinationId: string,
+  troops: number,
+  intent: "deliberate" | "autonomous",
+): ActionResult {
+  const origin = sim.stars.find((s) => s.id === originId),
+    destination = sim.stars.find((s) => s.id === destinationId);
+  if (!origin || !destination || origin === destination)
+    return { ok: false, message: "Choose two different star systems." };
+  if (origin.owner < 0 || origin.destroyed || destination.destroyed)
+    return {
+      ok: false,
+      message: "A functioning colony and destination are required.",
+    };
+  if (destination.owner < 0)
+    return {
+      ok: false,
+      message:
+        "Troop transports need a claimed destination; unclaimed systems take colony ships.",
+    };
+  if (!Number.isFinite(troops) || troops <= 0)
+    return { ok: false, message: "Choose a positive number of troops to embark." };
+  if (troops > TROOP_TRANSPORT_CAPACITY)
+    return {
+      ok: false,
+      message: `One troop transport carries at most ${TROOP_TRANSPORT_CAPACITY} troops; launch several transports for a larger force.`,
+    };
+  const population = Number.isFinite(origin.population)
+    ? Math.max(0, origin.population)
+    : 0;
+  const stationed = Math.min(
+    population,
+    Number.isFinite(origin.troops) ? Math.max(0, origin.troops) : 0,
+  );
+  if (troops > stationed)
+    return {
+      ok: false,
+      message: `${origin.name} has ${stationed} troops stationed; raise more before embarking ${troops}.`,
+    };
+  const passengers = troops + crossingCrew;
+  if (population < passengers + populationReserve)
+    return {
+      ok: false,
+      message: `${origin.name} has too few residents to crew this vessel while sustaining its settlement.`,
+    };
+  const enemy = destination.owner !== origin.owner;
+  const relation = enemy
+    ? relationFor(sim, origin.owner, destination.owner)
+    : undefined;
+  if (enemy && !relation)
+    return {
+      ok: false,
+      message: "This military crossing has no known opposing civilization.",
+    };
+  if (enemy && intent === "autonomous" && relation!.status !== "war")
+    return {
+      ok: false,
+      message: "This military crossing requires an active war.",
+    };
+  const port = operatingPort(origin);
+  if (!port)
+    return { ok: false, message: "This system has no orbital terminal." };
+  // Cargo is sized before launch from the computed voyage, exactly like
+  // dispatch() validates the origin port — nothing sails on credit.
+  const years = travelYears(sim, origin, destination);
+  const requirements = troopTransportCargo(troops, years);
+  for (const r of RESOURCES)
+    if (port.inventory[r] + 1e-9 < requirements[r])
+      return {
+        ok: false,
+        message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - port.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
+      };
+  const ship = launchVessel(sim, origin, destination, port, {
+    kind: "troopTransport",
+    cargo: requirements,
+    population: passengers,
+    troops,
+  });
+  if (enemy && relation) {
+    rememberPorts(relation, origin, destination);
+    if (intent === "deliberate" && relation.status !== "war")
+      changeRelation(
+        sim,
+        relation,
+        "war",
+        `${sim.factions[origin.owner].name} opened hostilities with ${sim.factions[destination.owner].name} by dispatching ${ship.name} with embarked troops to ${destination.name}.`,
+        destination.id,
+        ship.id,
+      );
+    ship.militaryOrder =
+      intent === "deliberate"
+        ? { kind: "deliberate", targetFactionId: destination.owner }
+        : {
+            kind: "autonomous",
+            targetFactionId: destination.owner,
+            warSince: relation.sinceYear,
+          };
+  }
+  log(
+    sim,
+    "logistics",
+    `${ship.name} departed ${origin.name} for ${destination.name} with ${troops} troops aboard. Estimated transit: ${Math.ceil(ship.totalYears)} years.`,
+    origin.id,
+  );
+  return {
+    ok: true,
+    message: `${ship.name} launched with ${troops} troops aboard. ${Math.ceil(ship.totalYears)} years to ${destination.name}. The soldiers leave ${origin.name} now and arrive only with the ship.`,
   };
 }
 export function nextPropulsionTech(sim: Simulation): Tech | undefined {
@@ -1538,6 +1687,16 @@ function friendlyTerminal(
 function loseCargo(sim: Simulation, ship: Ship): "lost" {
   for (const resource of RESOURCES)
     sim.ledger.consumed[resource] += ship.cargo[resource];
+  if (ship.kind === "troopTransport") {
+    // Every embarked soldier aboard a lost transport is accounted as lost,
+    // exactly once: this path runs once per terminal crossing.
+    const embarked = Math.max(0, Number.isFinite(ship.troops) ? ship.troops! : 0);
+    const aboard = Math.max(
+      0,
+      Number.isFinite(ship.population) ? ship.population : 0,
+    );
+    sim.troopsLost += Math.min(embarked, aboard);
+  }
   return "lost";
 }
 
@@ -1734,6 +1893,103 @@ function permittedBattle(sim: Simulation, ship: Ship, target: Star) {
   return relation;
 }
 
+function arriveTroopTransport(
+  sim: Simulation,
+  ship: Ship,
+  target: Star,
+): Arrival {
+  const aboard = Math.max(
+    0,
+    Number.isFinite(ship.population) ? ship.population : 0,
+  );
+  const embarked = Math.min(
+    aboard,
+    Math.max(0, Number.isFinite(ship.troops) ? ship.troops! : 0),
+  );
+  ship.population = aboard;
+  ship.troops = embarked;
+  if (target.owner === ship.owner) {
+    const port = operatingPort(target);
+    if (!port) return loseCargo(sim, ship);
+    unloadCargo(target, port, ship, sim.year);
+    receivePassengers(target, ship);
+    const capacity = Math.max(
+      0,
+      target.population - Math.max(0, target.invasion?.troops || 0),
+    );
+    const garrison = Math.max(0, Number.isFinite(target.troops) ? target.troops : 0);
+    const stationed = garrison + embarked;
+    if (stationed > capacity) sim.troopsLost += stationed - capacity;
+    target.troops = Math.min(stationed, capacity);
+    target.stocks = getInventory(target);
+    syncWorlds(target);
+    log(
+      sim,
+      "logistics",
+      `${ship.name} delivered ${embarked} troops to ${target.name}.`,
+      target.id,
+    );
+    return "arrived";
+  }
+  const home = friendlyTerminal(sim, ship, target, ship.origin);
+  const divertHome = (): Arrival => {
+    if (!home) {
+      log(
+        sim,
+        "conflict",
+        `${ship.name} could not land at ${target.name} and was lost without a friendly terminal.`,
+        target.id,
+      );
+      return loseCargo(sim, ship);
+    }
+    ship.militaryOrder = { kind: "returning" };
+    redirectVessel(sim, ship, target, home);
+    log(
+      sim,
+      "logistics",
+      `${ship.name} could not land at ${target.name} and is returning to ${home.name} with its troops aboard.`,
+      target.id,
+    );
+    return "return";
+  };
+  if (target.owner < 0) return divertHome();
+  const relation = permittedBattle(sim, ship, target);
+  if (!relation) return divertHome();
+  if (target.invasion && target.invasion.factionId !== ship.owner)
+    return divertHome();
+  // Enemy landing: the survivors join the world's people and form (or
+  // reinforce) the invasion with the ship's remaining cargo as supply.
+  // Ownership never changes here — resolveGroundBattle owns capture.
+  receivePassengers(target, ship);
+  const existing = Math.max(0, target.invasion?.troops || 0);
+  const capacity = Math.max(
+    0,
+    target.population -
+      Math.max(0, Number.isFinite(target.troops) ? target.troops : 0) -
+      existing,
+  );
+  const landing = Math.min(embarked, capacity);
+  if (landing < embarked) sim.troopsLost += embarked - landing;
+  if (!target.invasion)
+    target.invasion = { factionId: ship.owner, troops: 0, supplies: emptyCargo() };
+  target.invasion.troops = existing + landing;
+  for (const r of RESOURCES)
+    target.invasion.supplies[r] += Math.max(
+      0,
+      Number.isFinite(ship.cargo[r]) ? ship.cargo[r] : 0,
+    );
+  target.stocks = getInventory(target);
+  syncWorlds(target);
+  log(
+    sim,
+    "conflict",
+    `${sim.factions[ship.owner].name} landed ${landing} troops at ${target.name} aboard ${ship.name}. The defenders still hold the world.`,
+    target.id,
+    "engagement",
+  );
+  return "arrived";
+}
+
 function arrive(sim: Simulation, ship: Ship): Arrival {
   const target = sim.stars.find((s) => s.id === ship.destination)!;
   if (target.destroyed) {
@@ -1751,6 +2007,8 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     return loseCargo(sim, ship);
   }
   if (ship.trade) return arriveTrade(sim, ship, target, ship.trade);
+  if (ship.kind === "troopTransport")
+    return arriveTroopTransport(sim, ship, target);
   if (ship.kind === "warship" && target.owner !== ship.owner) {
     const relation = permittedBattle(sim, ship, target);
     if (!relation) {
@@ -2291,6 +2549,8 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
     for (const star of inhabited) resolveGroundBattle(sim, star, dt);
     const completed: Ship[] = [];
     for (const ship of sim.ships) {
+      if (ship.kind === "troopTransport")
+        consumeTransportSupplies(sim, ship, dt);
       ship.progress += dt / ship.totalYears;
       if (ship.progress >= 1) completed.push(ship);
     }
@@ -2599,7 +2859,18 @@ export function migrateSimulation(value: unknown): Simulation | null {
     ship.departureYear ??= fields.departureYear;
     ship.arrivalYear ??= fields.arrivalYear;
     ship.route ??= fields.route;
-    if (ship.kind === "warship" && !ship.militaryOrder)
+    if (ship.kind === "troopTransport" || ship.troops !== undefined) {
+      const aboard = Number.isFinite(ship.population)
+        ? Math.max(0, ship.population)
+        : 0;
+      ship.troops = Number.isFinite(ship.troops)
+        ? Math.min(aboard, Math.max(0, ship.troops!))
+        : 0;
+    }
+    if (
+      (ship.kind === "warship" || ship.kind === "troopTransport") &&
+      !ship.militaryOrder
+    )
       ship.militaryOrder = destination.owner >= 0 && destination.owner !== ship.owner
         ? { kind: "deliberate", targetFactionId: destination.owner }
         : { kind: "returning" };

@@ -371,7 +371,9 @@ export class GalacticScene {
       if (
         focused ||
         (frame.layer === "diplomacy"
-          ? ship.trade || ship.kind === "warship"
+          ? ship.trade ||
+            ship.kind === "warship" ||
+            ship.kind === "troopTransport"
           : frame.layer !== "resources")
       ) {
         const steps = 12;
