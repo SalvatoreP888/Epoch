@@ -36,6 +36,11 @@ import {
   makeOrbitEndpoint,
 } from "./worlds";
 import type { World, InterstellarRoute, TransportMode } from "./worlds";
+import {
+  consumeMilitarySupplies,
+  repairOrbitalDefense,
+  resolveGroundBattle,
+} from "./war";
 export {
   getWorlds,
   getFacilityWorld,
@@ -117,6 +122,11 @@ export interface CargoReceipt {
   cargo: Cargo;
   mode: TransportMode | "interstellar";
 }
+export interface Invasion {
+  factionId: number;
+  troops: number;
+  supplies: Cargo;
+}
 export interface Star {
   id: string;
   name: string;
@@ -128,12 +138,19 @@ export interface Star {
   type: string;
   planets: number;
   population: number;
+  /** Stationed soldiers: a labeled subset of population, in the same million-person units. */
+  troops: number;
+  /** Stationed warship hulls held in orbit at this system. */
+  warships: number;
+  /** Landed enemy force, present from Task 2 invasions; its troops count in population. */
+  invasion?: Invasion;
   humanShare: number;
   stocks: Cargo;
   facilities: Facility[];
   haulers: Hauler[];
   richness: number;
   habitability: number;
+  /** Built orbital-defence points. Only metal spending changes them; never free growth. */
   defense: number;
   destroyed: boolean;
   worlds: World[];
@@ -192,7 +209,7 @@ export interface Tech {
   description: string;
   cruiseSpeed?: number;
 }
-export const SIMULATION_VERSION = 5;
+export const SIMULATION_VERSION = 6;
 export interface Simulation {
   version: typeof SIMULATION_VERSION;
   seed: number;
@@ -206,6 +223,10 @@ export interface Simulation {
   techs: Tech[];
   research: { active: string | null; progress: number; completed: string[] };
   ledger: { initial: Cargo; produced: Cargo; consumed: Cargo };
+  /** Cumulative soldiers lost, in population units (1.0 = 1,000,000 people). */
+  troopsLost: number;
+  /** Cumulative civilians lost to war, in population units. */
+  civilianWarDeaths: number;
   conflicts: number;
   nextId: number;
   remainder: number;
@@ -276,6 +297,7 @@ export function materialTotals(sim: Simulation): Cargo {
   for (const star of sim.stars) {
     star.facilities.forEach((f) => add(f.inventory));
     star.haulers.forEach((h) => add(h.cargo));
+    if (star.invasion) add(star.invasion.supplies);
   }
   sim.ships.forEach((s) => add(s.cargo));
   return c;
@@ -641,6 +663,8 @@ export function createUnclaimedSystem(seed: number, data: SurveySystem): Star {
     regionName: data.regionName ?? "Outer Survey",
     owner: -1,
     population: 0,
+    troops: 0,
+    warships: 0,
     humanShare: 0,
     defense: 0,
     destroyed: false,
@@ -800,6 +824,8 @@ export function createSimulation(seed = 7): Simulation {
       produced: emptyCargo(),
       consumed: emptyCargo(),
     },
+    troopsLost: 0,
+    civilianWarDeaths: 0,
     conflicts: 0,
     nextId: 1,
     remainder: 0,
@@ -917,6 +943,8 @@ export function createSimulation(seed = 7): Simulation {
           : stellarTypes[Math.floor(rnd(sim) * stellarTypes.length)],
       planets: i === 0 ? 8 : 1 + Math.floor(rnd(sim) * 9),
       population: home ? 8400 : 0,
+      troops: 0,
+      warships: 0,
       humanShare: home ? 1 : 0,
       stocks: emptyCargo(),
       facilities: home ? facilities(id, true) : [],
@@ -1428,6 +1456,9 @@ function simulateWorld(
   star.population *= Math.exp(
     (adequate ? 0.0007 : -0.006) * dt * (complete("posthuman") ? 2 : 1),
   );
+  // Stationed troops then draw their own food/fuel/metal from the port;
+  // any shortfall starves soldiers out of both troops and population.
+  consumeMilitarySupplies(sim, star, dt);
   const work = Math.min(
     lab.production * dt,
     lab.inventory.metal / 0.12,
@@ -1473,14 +1504,8 @@ function simulateWorld(
   startHauler(sim, star, refinery, lab, ["fuel"], labTarget);
   startHauler(sim, star, farm, port, ["food"], 1800);
   startHauler(sim, star, port, lab, ["metal", "fuel", "food"], labTarget);
-  star.defense = Math.min(
-    complete("relativistic-weapons")
-      ? 350
-      : complete("railgun-batteries")
-        ? 200
-        : 125,
-    star.defense + dt * 0.03,
-  );
+  // Orbital defence is built works: it only grows by spending port metal.
+  repairOrbitalDefense(sim, star, dt);
   star.stocks = getInventory(star);
 }
 export type CrossingOutcome = "arrived" | "lost";
@@ -1765,6 +1790,18 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       target.owner = ship.owner;
       target.defense = strength * 0.28;
       target.population *= 0.98;
+      // Temporary capture compatibility (ground invasions arrive in Task 2):
+      // the defeated world's garrison and stationed hulls do not transfer.
+      target.troops = 0;
+      target.warships = 0;
+      if (target.invasion) {
+        const capturedPort = target.facilities.find((f) => f.kind === "port");
+        for (const r of RESOURCES) {
+          if (capturedPort) capturedPort.inventory[r] += target.invasion.supplies[r];
+          else sim.ledger.consumed[r] += target.invasion.supplies[r];
+        }
+        delete target.invasion;
+      }
       log(
         sim,
         "conflict",
@@ -1790,6 +1827,13 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     placeFacilities(target);
     for (const f of target.facilities) f.inventory = emptyCargo();
     target.defense = 15;
+    target.troops = 0;
+    target.warships = 0;
+    if (target.invasion) {
+      for (const r of RESOURCES)
+        sim.ledger.consumed[r] += target.invasion.supplies[r];
+      delete target.invasion;
+    }
     const origin = sim.stars.find(({ id }) => id === ship.origin)!;
     const event = log(
       sim,
@@ -2120,6 +2164,9 @@ function foundCivilization(sim: Simulation, star: Star, parent?: Faction, interv
     sim.relations.push(newRelation(other.id, id, sim.year));
   sim.factions.push(faction);
   star.owner = id;
+  // The world's existing garrison and hulls stay with the world under its new owner.
+  star.troops ??= 0;
+  star.warships ??= 0;
   return faction;
 }
 
@@ -2241,6 +2288,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
     for (const star of inhabited) simulateWorld(sim, star, dt, labTarget);
+    for (const star of inhabited) resolveGroundBattle(sim, star, dt);
     const completed: Ship[] = [];
     for (const ship of sim.ships) {
       ship.progress += dt / ship.totalYears;
@@ -2296,6 +2344,9 @@ export function intervene(
       return { ok: false, message: "Choose an unclaimed system for the alien empire." };
     const faction = foundCivilization(sim, star);
     star.population = 150;
+    star.troops = 0;
+    star.warships = 0;
+    delete star.invasion;
     star.humanShare = 0;
     star.facilities = facilities(star.id, true);
     placeFacilities(star);
@@ -2345,9 +2396,28 @@ export function intervene(
       for (const r of RESOURCES) sim.ledger.consumed[r] += f.inventory[r];
     for (const h of star.haulers)
       for (const r of RESOURCES) sim.ledger.consumed[r] += h.cargo[r];
+    if (star.invasion)
+      for (const r of RESOURCES) sim.ledger.consumed[r] += star.invasion.supplies[r];
+    // Everyone on the lost worlds is accounted: soldiers apart, civilians apart.
+    const soldiersLost = Math.min(
+      Math.max(0, star.troops || 0),
+      Math.max(0, star.population || 0),
+    );
+    const invadersLost = Math.min(
+      Math.max(0, star.invasion?.troops || 0),
+      Math.max(0, (star.population || 0) - soldiersLost),
+    );
+    sim.troopsLost += soldiersLost + invadersLost;
+    sim.civilianWarDeaths += Math.max(
+      0,
+      (star.population || 0) - soldiersLost - invadersLost,
+    );
     star.facilities = [];
     star.haulers = [];
     star.owner = -1;
+    star.troops = 0;
+    star.warships = 0;
+    delete star.invasion;
     star.population = 0;
     star.humanShare = 0;
     star.defense = 0;
@@ -2445,6 +2515,37 @@ export function migrateSimulation(value: unknown): Simulation | null {
       return null;
     getWorlds(sim, star);
     star.humanShare ??= star.population > 0 ? 1 : 0;
+    // War fields: older saves gain them as zero — never invented troops or hulls.
+    const population = Number.isFinite(star.population)
+      ? Math.max(0, star.population)
+      : 0;
+    star.troops = Number.isFinite(star.troops)
+      ? Math.min(population, Math.max(0, star.troops))
+      : 0;
+    star.warships = Number.isFinite(star.warships)
+      ? Math.max(0, Math.floor(star.warships))
+      : 0;
+    if (star.invasion !== undefined) {
+      const invasion = star.invasion;
+      if (
+        !invasion ||
+        !Number.isFinite(invasion.factionId) ||
+        !Number.isFinite(invasion.troops) ||
+        invasion.troops < 0 ||
+        !invasion.supplies
+      ) {
+        delete star.invasion;
+      } else {
+        invasion.troops = Math.min(
+          invasion.troops,
+          Math.max(0, population - star.troops),
+        );
+        for (const r of RESOURCES)
+          invasion.supplies[r] = Number.isFinite(invasion.supplies[r])
+            ? Math.max(0, invasion.supplies[r])
+            : 0;
+      }
+    }
     if (!Array.isArray(star.receipts)) star.receipts = [];
     for (const f of star.facilities) {
       if (
@@ -2505,6 +2606,12 @@ export function migrateSimulation(value: unknown): Simulation | null {
   }
   if (version < 4 || !Array.isArray(sim.relations))
     sim.relations = initialRelations(sim.factions, sim.year);
+  sim.troopsLost = Number.isFinite(sim.troopsLost)
+    ? Math.max(0, sim.troopsLost)
+    : 0;
+  sim.civilianWarDeaths = Number.isFinite(sim.civilianWarDeaths)
+    ? Math.max(0, sim.civilianWarDeaths)
+    : 0;
   sim.version = SIMULATION_VERSION;
   sim.techs = technologies();
   return sim;

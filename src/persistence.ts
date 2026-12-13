@@ -16,6 +16,9 @@ function saveStar(star: Star, seed: number): Star | string {
     star.owner >= 0 ||
     star.destroyed ||
     star.population ||
+    star.troops ||
+    star.warships ||
+    star.invasion ||
     star.defense ||
     star.facilities.length ||
     star.haulers.length ||
@@ -45,7 +48,7 @@ export function loadGame(): Simulation {
     if (raw) {
       const data = JSON.parse(raw);
       if (
-        [1, 2, 3, 4, SIMULATION_VERSION].includes(data.version) &&
+        [1, 2, 3, 4, 5, SIMULATION_VERSION].includes(data.version) &&
         Array.isArray(data.sim.stars) &&
         Array.isArray(data.sim.techs) &&
         Array.isArray(data.sim.factions) &&
