@@ -1975,15 +1975,15 @@ function arriveTroopTransport(
     return divertHome();
   // Blockade: while stationed defender hulls remain, or orbital defence
   // points remain above the suppression threshold, the transport cannot
-  // land. It turns for home with troops and cargo aboard (never destroyed
-  // for this). A beachhead already held by this faction is exempt, as are
-  // friendly destinations (handled above).
+  // land — including reinforcements for this faction's own beachhead.
+  // It turns for home with troops and cargo aboard (never destroyed for
+  // this). Friendly destinations are handled above and never reach here.
   const defensePoints = Number.isFinite(target.defense)
     ? Math.max(0, target.defense)
     : 0;
   if (
-    target.invasion?.factionId !== ship.owner &&
-    (stationedHulls(target) > 0 || defensePoints > ORBITAL_BLOCKADE_THRESHOLD)
+    stationedHulls(target) > 0 ||
+    defensePoints > ORBITAL_BLOCKADE_THRESHOLD
   )
     return divertHome();
   // Enemy landing: the survivors join the world's people and form (or

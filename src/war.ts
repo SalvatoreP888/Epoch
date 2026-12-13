@@ -369,9 +369,12 @@ const noOrbitalBattle: OrbitalBattleResult = {
  *
  * Attrition is mutual and discrete in whole hulls: attacker damage
  * destroys defender hulls at `100 * defenderFactor` damage each, and
- * any overflow damage destroys orbital points one-for-one (floored at
- * zero defence); defender damage destroys attacker hulls at
- * `100 * attackerFactor` each. Destroyed defender hulls decrement
+ * only once every defender hull is destroyed does any remaining
+ * overflow damage destroy orbital points one-for-one (floored at zero
+ * defence) — while hulls survive, the remainder is discarded (partial
+ * damage to the next hull is not tracked); defender damage destroys
+ * attacker hulls at `100 * attackerFactor` each. Destroyed defender
+ * hulls decrement
  * `target.warships`; the caller accounts for destroyed attacker hulls
  * (its ships and their cargo). Defence damage persists in
  * `target.defense` and is rebuilt only by metal spending.
@@ -412,8 +415,12 @@ export function resolveOrbitalBattle(
     defenderHulls,
     Math.floor(attackerPower / hullDamageThreshold),
   );
+  // Overflow reaches the orbital guns only once all defender hulls are
+  // destroyed; while any survive, the remainder is discarded.
   const overflowDamage =
-    attackerPower - defenderHullsLost * hullDamageThreshold;
+    defenderHullsLost < defenderHulls
+      ? 0
+      : attackerPower - defenderHullsLost * hullDamageThreshold;
   const orbitalDamage = Math.min(pointsBefore, Math.max(0, overflowDamage));
   const attackerHullsLost = Math.min(
     arriving,
@@ -451,7 +458,11 @@ function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): v
  * (defenders inflict more), and civilians die separately as collateral.
  * The world only changes hands when the garrison collapses; surviving
  * invaders then become the new garrison (clamped to the remaining
- * population) and their remaining supplies enter the port.
+ * population) and their remaining supplies enter the port. The former
+ * owner's stationed hulls are destroyed in the collapse (`warships`
+ * cleared to zero): hulls are bare counts whose build materials were
+ * already recorded as consumed at build/dispatch time, so clearing the
+ * count needs no ledger entry and invents no material.
  * A star with no invasion is untouched.
  */
 export function resolveGroundBattle(
@@ -543,8 +554,12 @@ export function resolveGroundBattle(
   if (star.troops <= 0) {
     // Defender collapse: the survivors take the world as the new garrison,
     // clamped to the people actually left; phantom excess counts as lost.
+    // The former owner's stationed hulls are destroyed with the collapse
+    // and never transfer intact (their build materials were consumed at
+    // build time, so no ledger entry is due for the cleared count).
     const supplies = invasion.supplies;
     star.owner = invasion.factionId;
+    star.warships = 0;
     const capacity = Math.max(0, finiteOrZero(star.population));
     const stationed = Math.min(invaders, capacity);
     if (stationed < invaders) sim.troopsLost += invaders - stationed;

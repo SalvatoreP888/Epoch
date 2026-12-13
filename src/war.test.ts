@@ -1173,3 +1173,103 @@ test("grouped arrivals are invariant to tick chunking", () => {
   tick(chunked.sim, 0.1);
   assert.deepEqual(chunked.sim, whole.sim);
 });
+
+test("blockade turns back reinforcements to an existing beachhead", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const { sol, rival, ship } = launchEnemyTransport(sim, 0.1);
+  emptyStar(sim, rival);
+  rival.population = 10;
+  // A surviving garrison, so the beachhead does not capture the world on
+  // the ground-battle step that runs before the transport arrives. Its
+  // port stocks keep it supplied for that step (no starvation attrition).
+  rival.troops = 0.05;
+  stockPort(sim, rival, { food: 100, fuel: 100, metal: 100 });
+  // The attackers already hold a beachhead, but the defenders have rebuilt
+  // stationed hulls and orbital defence since the landing.
+  rival.invasion = {
+    factionId: 0,
+    troops: 0.05,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  rival.warships = 1;
+  rival.defense = 50;
+  const launchedCargo = { ...ship.cargo };
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+
+  assert.equal(rival.owner, 1);
+  assert.equal(rival.invasion?.factionId, 0);
+  // One ground-battle step ran first (fully supplied, so only battle losses:
+  // invaders lose 0.05 defenders * 0.3 * 0.1yr = 0.0015, plus upkeep), then
+  // the blockade turned the transport back without reinforcing anything.
+  near(rival.invasion!.troops, 0.05 - 0.05 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * 0.1);
+  near(rival.invasion!.supplies.food, 1000 - 0.05 * TROOP_FOOD_PER_YEAR * 0.1);
+  near(rival.invasion!.supplies.fuel, 1000 - 0.05 * TROOP_FUEL_PER_YEAR * 0.1);
+  near(rival.invasion!.supplies.metal, 1000 - 0.05 * TROOP_METAL_PER_YEAR * 0.1);
+  assert.ok(sim.ships.includes(ship), "reinforcement turns back home instead of landing");
+  assert.equal(ship.destination, sol.id);
+  assert.deepEqual(ship.militaryOrder, { kind: "returning" });
+  near(ship.troops!, 0.1, 0);
+  near(ship.cargo.metal, launchedCargo.metal, 0);
+  near(ship.cargo.fuel, launchedCargo.fuel, 0);
+  near(
+    sim.troopsLost,
+    0.05 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * 0.1 +
+      0.05 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR * 0.1,
+  );
+  assertMaterials(sim);
+});
+
+test("orbital overflow does not damage defence while defender hulls survive", () => {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 3;
+  rival.defense = 125;
+  // Two plain attacker hulls: power 212-338 destroys 1-2 of the 3 defender
+  // hulls (threshold 125) but can never destroy all three, whatever the roll;
+  // defender power 3*125+125=500 destroys both attacker hulls (threshold 125).
+  const result = resolveOrbitalBattle(sim, rival, 0, 2);
+
+  assert.ok(result.defenderHullsLost >= 1, "defender still loses hulls");
+  assert.ok(result.attackerHullsLost >= 1, "attacker still loses hulls");
+  assert.ok(rival.warships > 0, "defender hulls survive the battle");
+  assert.equal(rival.warships, 3 - result.defenderHullsLost);
+  assert.equal(result.orbitalDamage, 0, "no overflow reaches the guns while hulls remain");
+  near(rival.defense, 125, 0, "orbital defence is unchanged while hulls survive");
+  assertMaterials(sim);
+});
+
+test("ground capture destroys the former owner's stationed hulls", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = sim.factions.length - 1;
+
+  sol.population = 10;
+  sol.troops = 0.01;
+  sol.warships = 3;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 7, fuel: 2.5, food: 11, science: 0 },
+  };
+  sim.ledger.initial.metal += 7;
+  sim.ledger.initial.fuel += 2.5;
+  sim.ledger.initial.food += 11;
+
+  resolveGroundBattle(sim, sol, 1);
+
+  assert.equal(sol.owner, invaderId, "garrison collapse captures the world");
+  assert.equal(sol.warships, 0, "former owner's stationed hulls do not transfer intact");
+  assert.equal(sol.invasion, undefined);
+  const invaderLoss = 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  near(sol.troops, 0.1 - invaderLoss);
+  assert.ok(sol.troops > 0, "survivors garrison the captured world");
+  assertMaterials(sim);
+});
