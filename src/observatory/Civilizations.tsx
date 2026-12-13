@@ -147,17 +147,17 @@ export default function Civilizations({
           )}
           <dl className="obs-facts">
             <div>
-              <dt>Inhabited systems</dt>
+              <dt>Systems controlled</dt>
               <dd>{systems.length}</dd>
             </div>
             <div>
-              <dt>Active vessels</dt>
+              <dt>Ships flying now</dt>
               <dd>
                 {sim.ships.filter((ship) => ship.owner === faction.id).length}
               </dd>
             </div>
             <div>
-              <dt>Militarization</dt>
+              <dt>War readiness</dt>
               <dd>{Math.round((faction.militarization ?? 0) * 100)}%</dd>
             </div>
             <div>
@@ -165,9 +165,9 @@ export default function Civilizations({
               <dd>{formatPopulation(military.totalTroops)}</dd>
               {military.totalTroops > 0 && (
                 <small>
-                  {formatPopulation(military.garrisonTroops)} garrison ·{" "}
-                  {formatPopulation(military.invasionTroops)} invading ·{" "}
-                  {formatPopulation(military.embarkedTroops)} embarked
+                  {formatPopulation(military.garrisonTroops)} guarding ·{" "}
+                  {formatPopulation(military.invasionTroops)} attacking ·{" "}
+                  {formatPopulation(military.embarkedTroops)} on ships
                 </small>
               )}
             </div>
@@ -176,8 +176,8 @@ export default function Civilizations({
               <dd>{military.totalWarships}</dd>
               {military.totalWarships > 0 && (
                 <small>
-                  {military.stationedWarships} stationed ·{" "}
-                  {military.warshipsInFlight} in transit
+                  {military.stationedWarships} parked ·{" "}
+                  {military.warshipsInFlight} flying
                 </small>
               )}
             </div>
@@ -270,7 +270,7 @@ export default function Civilizations({
               })}
             </ul>}
           </section>
-          <h3>Inhabited systems</h3>
+          <h3>Systems controlled</h3>
           <div className="obs-systems">
             {systems.length ? (
               systems.map((star) => (

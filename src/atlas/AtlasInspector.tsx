@@ -653,22 +653,22 @@ export default function AtlasInspector({
                     )}
                     {star.owner >= 0 && (
                       <>
-                        <Section>Defence</Section>
+                        <Section>Planet defence</Section>
                         {dataRow(
-                          "Garrison troops",
+                          "Soldiers guarding planet",
                           formatPopulation(garrison),
                         )}
                         {dataRow(
-                          "Stationed warships",
+                          "Warships parked here",
                           `${stationedHulls(star)}`,
                         )}
                         {dataRow(
-                          "Orbital defence",
-                          `${Math.round(star.defense)} points`,
+                          "Space defence",
+                          `${Math.round(star.defense)} strength`,
                         )}
                         {garrison > 0 &&
                           dataRow(
-                            "Garrison supplies",
+                            "Soldier supplies",
                             supplyLabel(
                               garrison,
                               star.facilities.find((f) => f.kind === "port")
@@ -682,7 +682,7 @@ export default function AtlasInspector({
                           )}
                         {star.invasion &&
                           dataRow(
-                            "Invasion supplies",
+                            "Attacker supplies",
                             supplyLabel(
                               star.invasion.troops,
                               star.invasion.supplies,

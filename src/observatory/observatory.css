@@ -1975,13 +1975,15 @@
   gap: 12px 20px;
 }
 .obs-primary-action {
-  background: #e4c48e;
-  border-color: #d3b57f;
-  color: #19151c;
+  background: #7fd4e8;
+  border-color: #7fd4e8;
+  color: #06202b;
+  border-radius: 10px;
+  font-weight: 700;
 }
 .obs-primary-action:hover {
-  background: #f4d8a6;
-  color: #19151c;
+  background: #a5e3f2;
+  color: #06202b;
 }
 .obs-primary-action:disabled {
   opacity: 0.62;
