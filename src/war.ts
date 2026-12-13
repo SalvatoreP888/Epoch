@@ -313,23 +313,64 @@ export function addMilitarization(sim: Simulation, factionId: number, amount: nu
 }
 
 /**
+ * Single-pass top-k nearest systems among `candidates` to `star`, nearest
+ * first (ties broken by system id for determinism). Distance is computed
+ * exactly as the old full sort did (hypot, scaled), so tie behaviour is
+ * bit-identical; only the current top-k (and its worst entry) is retained
+ * — no full-map/sort copy of every candidate.
+ */
+function nearestAmong(
+  candidates: Iterable<Star>,
+  star: Star,
+  count: number,
+  accept: (other: Star) => boolean,
+): Star[] {
+  const wanted = Math.floor(count);
+  if (wanted <= 0) return [];
+  const best: Array<{ other: Star; distance: number }> = [];
+  let worstIndex = -1;
+  const compare = (
+    a: { other: Star; distance: number },
+    b: { other: Star; distance: number },
+  ) => a.distance - b.distance || a.other.id.localeCompare(b.other.id);
+  const refreshWorst = () => {
+    worstIndex = -1;
+    for (let i = 0; i < best.length; i++)
+      if (worstIndex < 0 || compare(best[i], best[worstIndex]) > 0) worstIndex = i;
+  };
+  for (const other of candidates) {
+    if (other.id === star.id || !accept(other)) continue;
+    const entry = {
+      other,
+      distance: Math.hypot(other.x - star.x, other.y - star.y) * LIGHT_YEARS_PER_UNIT,
+    };
+    if (best.length < wanted) {
+      best.push(entry);
+      if (worstIndex < 0 || compare(entry, best[worstIndex]) > 0) worstIndex = best.length - 1;
+    } else if (compare(entry, best[worstIndex]) < 0) {
+      best[worstIndex] = entry;
+      refreshWorst();
+    }
+  }
+  return best.sort(compare).map(({ other }) => other);
+}
+
+/**
  * Nearest other systems to `star` by distance, nearest first (ties broken by
  * system id for determinism). Destroyed systems are excluded. This is the
  * one border/frontier helper shared by the war planner and the visuals.
+ *
+ * Candidate restriction note: frontier/war-cap callers below intentionally
+ * keep this all-undestroyed neighbourhood. Restricting them to owned
+ * systems would NOT be semantics-preserving — unclaimed systems currently
+ * crowd the nearest-K list, and removing that crowd-out would flag more
+ * stars as frontier/belligerent-adjacent. They gain only the single-pass
+ * top-k above. `frontlinePairs` is the caller that restricts candidates
+ * (to owned systems), where survey materialization must not matter.
  */
 export function nearestNeighbourSystems(sim: Simulation, star: Star, count: number): Star[] {
   if (!star || !Number.isFinite(count)) return [];
-  const wanted = Math.floor(count);
-  if (wanted <= 0) return [];
-  return sim.stars
-    .filter((other) => other.id !== star.id && !other.destroyed)
-    .map((other) => ({
-      other,
-      distance: Math.hypot(other.x - star.x, other.y - star.y) * LIGHT_YEARS_PER_UNIT,
-    }))
-    .sort((a, b) => a.distance - b.distance || a.other.id.localeCompare(b.other.id))
-    .slice(0, wanted)
-    .map(({ other }) => other);
+  return nearestAmong(sim.stars, star, count, (other) => !other.destroyed);
 }
 
 /** Neighbourhood size scanned for frontlines (each end must list the other, or be listed by it, within this many nearest systems). */
@@ -343,13 +384,20 @@ export const FRONTLINE_NEIGHBOUR_COUNT = 6;
  * (neighbours are usually mutual; the either-direction rule keeps fronts
  * readable at the ragged edges of a border). Pairs are deduped and
  * returned in a stable id order.
+ *
+ * The neighbourhood here is among owned, undestroyed systems only: the
+ * owned list is built once and scanned per owned star, so materializing
+ * tens of thousands of unowned survey stars can neither crowd a front out
+ * of the nearest-K list nor slow this per-frame helper. The pair
+ * definition itself (distinct owners, at war, undestroyed, either-end
+ * nearest) is unchanged.
  */
 export function frontlinePairs(sim: Simulation): Array<[Star, Star]> {
   const pairs = new Map<string, [Star, Star]>();
-  for (const star of sim.stars) {
-    if (star.destroyed || star.owner < 0) continue;
-    for (const other of nearestNeighbourSystems(sim, star, FRONTLINE_NEIGHBOUR_COUNT)) {
-      if (other.owner < 0 || other.owner === star.owner) continue;
+  const owned = sim.stars.filter((star) => !star.destroyed && star.owner >= 0);
+  for (const star of owned) {
+    for (const other of nearestAmong(owned, star, FRONTLINE_NEIGHBOUR_COUNT, () => true)) {
+      if (other.owner === star.owner) continue;
       if (relationFor(sim, star.owner, other.owner)?.status !== "war") continue;
       const [first, second] =
         star.id.localeCompare(other.id) <= 0 ? [star, other] : [other, star];
@@ -928,10 +976,11 @@ export function resolveGroundBattle(
     return;
   }
   if (invasion.factionId === star.owner || invaders <= 0) {
-    if (invaders <= 0) {
-      settleInvasionSupplies(sim, star, invasion.supplies);
-      delete star.invasion;
-    }
+    // A same-faction invasion is already home (or there is nobody left to
+    // invade with): its landed supplies settle into the port/ledger and
+    // the invasion clears, exactly like a destroyed invasion's leftovers.
+    settleInvasionSupplies(sim, star, invasion.supplies);
+    delete star.invasion;
     return;
   }
 

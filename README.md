@@ -6,6 +6,8 @@ A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Wa
 
 Download a launcher for your platform, then extract the entire ZIP before playing. [EPOCH v1.0.0 downloads](https://github.com/SalvatoreP888/Epoch/releases/tag/v1.0.0)
 
+> **Important:** those v1.0.0 ZIPs predate the war simulation — they are the earlier peaceful build, without garrisons, invasions, frontlines or endless wars. For the current war rules, use **Play from source** below (`npm ci`, then `npm run dev`). No rebuilt launcher with the war rules has been packaged yet.
+
 - **Mac (Apple silicon or Intel)** — Extract `EPOCH-macOS.zip`, open the resulting EPOCH folder, and double-click **Play EPOCH.command**.
 - **Windows x64** — Extract `EPOCH-Windows.zip` and double-click **EPOCH.exe**.
 - **Mac with the release’s source bundle** — Download and extract the attached `EPOCH-source.zip`, open the `launcher` folder, and double-click **Play EPOCH.command**. The source ZIP includes both Mac executables. If you edit the game, rebuild the launchers to play your changes or use the development server below.

@@ -24,6 +24,7 @@ import type { ChartLayer, GalaxyBand } from "../types";
 import { GalacticCatalog } from "./GalacticCatalog";
 import { galacticHaze } from "./galacticHaze";
 import { crossingPosition, starPosition } from "./galacticGeometry";
+import { chartSpans } from "./cameras";
 
 let fullField: StellarField | undefined;
 const palette = pigments.map(([r, g, b]) =>
@@ -105,6 +106,9 @@ export class GalacticScene {
   private readonly xyz = new THREE.Vector3();
   private readonly scratch = new THREE.Vector3();
   private readonly previousEvents = new Map<number, number>();
+  private frontlineCache: Array<[Star, Star]> = [];
+  private frontlineSignature = "";
+  private frontlineSim: Simulation | undefined;
 
   constructor(sim: Simulation) {
     const { seed } = sim;
@@ -278,6 +282,35 @@ export class GalacticScene {
   }
 
   /**
+   * Cached frontline pairs, recomputed only when the ownership/relation
+   * signature changes. The signature is cheap to build per frame (owned
+   * undestroyed `id:owner` entries plus every relation's faction pair,
+   * status and sinceYear), so captures, destructions and war toggles —
+   * including a truce reigniting at a new sinceYear — always invalidate,
+   * while an unchanged galaxy reuses the pairs instead of rescanning
+   * every owned star against every materialized survey star per frame.
+   */
+  private frontlinesFor(sim: Simulation): Array<[Star, Star]> {
+    const parts: string[] = [];
+    for (const star of sim.stars)
+      if (star.owner >= 0 && !star.destroyed) parts.push(`${star.id}:${star.owner}`);
+    parts.push("#relations");
+    for (const relation of sim.relations) {
+      const [first, second] = relation.factions;
+      parts.push(
+        `${Math.min(first, second)}-${Math.max(first, second)}:${relation.status}:${relation.sinceYear}`,
+      );
+    }
+    const signature = parts.join("\u0000");
+    if (signature !== this.frontlineSignature || sim !== this.frontlineSim) {
+      this.frontlineSignature = signature;
+      this.frontlineSim = sim;
+      this.frontlineCache = frontlinePairs(sim);
+    }
+    return this.frontlineCache;
+  }
+
+  /**
    * Frontlines between neighbouring opposing systems at war. Shown on the
    * political layer (dimmer, thinner — territory hulls stay subordinate)
    * and on the diplomacy layer (brighter, thicker, labelled like a war
@@ -291,13 +324,22 @@ export class GalacticScene {
     if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
     const diplomacy = frame.layer === "diplomacy";
     const ink = this.ink(WAR_COLOR);
-    const pad = (frame.span / LIGHT_YEARS_PER_UNIT) * 0.006;
+    // Pad and contrast grow modestly toward galaxy span (above the galaxy
+    // band threshold) so fronts read against the whole disk, while sector
+    // and neighbourhood zooms keep the thinner original treatment.
+    const galaxyZoom = clamp(
+      (frame.span - 14000) / (chartSpans.galaxy - 14000),
+      0,
+      1,
+    );
+    const pad = (frame.span / LIGHT_YEARS_PER_UNIT) * 0.006 * (1 + galaxyZoom * 0.9);
     const offsets = diplomacy ? [-1.5, -0.75, 0, 0.75, 1.5] : [-1, 0, 1];
     const segments = diplomacy ? 6 : 4;
-    const baseLight = diplomacy ? 0.95 : 0.42;
+    const baseLight =
+      (diplomacy ? 0.95 : 0.42) * (1 + galaxyZoom * (diplomacy ? 0.05 : 0.3));
     const start = new THREE.Vector3();
     const end = new THREE.Vector3();
-    for (const [a, b] of frontlinePairs(frame.sim)) {
+    for (const [a, b] of this.frontlinesFor(frame.sim)) {
       const from = this.positions.get(a.id);
       const to = this.positions.get(b.id);
       if (!from || !to) continue;

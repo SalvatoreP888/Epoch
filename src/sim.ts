@@ -1301,12 +1301,18 @@ function dispatch(
       ok: false,
       message: `${origin.name} has too few residents to crew this vessel while sustaining its settlement.`,
     };
-  for (const r of RESOURCES)
-    if (port.inventory[r] + 1e-9 < requirements[r])
+  for (const r of RESOURCES) {
+    // Non-finite stocks read as zero, mirroring dispatchTroops: NaN must
+    // never satisfy the check and launch on credit.
+    const available = Number.isFinite(port.inventory[r])
+      ? Math.max(0, port.inventory[r])
+      : 0;
+    if (available + 1e-9 < requirements[r])
       return {
         ok: false,
-        message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - port.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
+        message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - available)} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
+  }
   if (useStationedHull) origin.warships = stationedHulls(origin) - 1;
   const ship = launchVessel(sim, origin, destination, port, {
     kind,
@@ -2035,10 +2041,13 @@ function arriveTroopTransport(
     target.troops = Math.min(stationed, capacity);
     target.stocks = getInventory(target);
     syncWorlds(target);
+    // Chronicle the troops actually stationed after the capacity clamp,
+    // not the embarked count: any excess was already recorded as lost.
+    const stationedDelta = Math.max(0, target.troops - garrison);
     log(
       sim,
       "logistics",
-      `${ship.name} delivered ${embarked} troops to ${target.name}.`,
+      `${ship.name} delivered ${stationedDelta} troops to ${target.name}.`,
       target.id,
     );
     return "arrived";

@@ -406,6 +406,34 @@ test("a collapsed garrison lets the invasion capture and station its survivors",
   assertMaterials(sim);
 });
 
+test("a same-faction invasion settles its supplies and clears instead of lingering", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 10;
+  sol.troops = 0.2;
+  sol.invasion = {
+    factionId: sol.owner,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 7, fuel: 2.5, food: 11, science: 0 },
+  };
+  sim.ledger.initial.metal += 7;
+  sim.ledger.initial.fuel += 2.5;
+  sim.ledger.initial.food += 11;
+  const portMetalBefore = portOf(sol).inventory.metal;
+  const portFoodBefore = portOf(sol).inventory.food;
+  const portFuelBefore = portOf(sol).inventory.fuel;
+
+  resolveGroundBattle(sim, sol, 1);
+
+  assert.equal(sol.invasion, undefined, "same-faction invasion is cleared");
+  near(portOf(sol).inventory.metal, portMetalBefore + 7);
+  near(portOf(sol).inventory.food, portFoodBefore + 11);
+  near(portOf(sol).inventory.fuel, portFuelBefore + 2.5);
+  near(sol.troops, 0.2, 1e-9);
+  near(sol.population, 10, 0);
+  assertMaterials(sim);
+});
+
 test("a v5-shaped fixture migrates with zero troops, warships and invasion, preserving ships and cargo", () => {
   const source = createSimulation(7);
   tick(source, 1);
@@ -682,6 +710,62 @@ test("friendly landing transfers exact survivors, troops and remaining cargo to 
   near(port.inventory.metal, launchedCargo.metal);
   assert.equal(sim.ships.includes(ship), false);
   assertMaterials(sim);
+});
+
+test("friendly landing log reports the actually-stationed delta after the capacity clamp", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  moveNearSol(sim, neutral);
+  assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
+  sim.ships.at(-1)!.totalYears = 0.1;
+  tick(sim, 0.1);
+  assert.equal(neutral.owner, 0);
+
+  // An enemy beachhead plus a full garrison leaves almost no capacity:
+  // troops + invasion already exceed this world's people, so most of the
+  // embarked troops cannot be stationed on landing.
+  const rival = sim.stars.find((s) => s.owner < 0 && s !== neutral)!;
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = rival.owner;
+  emptyStar(sim, neutral);
+  neutral.population = 0.1;
+  neutral.troops = 0.1;
+  neutral.defense = 125;
+  neutral.facilities.find((f) => f.kind === "farm")!.inventory.food = 1000;
+  sim.ledger.initial.food += 1000;
+  neutral.invasion = {
+    factionId: invaderId,
+    troops: 0.05,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+
+  emptyStar(sim, sol);
+  sol.population = 10;
+  sol.troops = 0.1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  assert.ok(dispatchTroops(sim, sol.id, neutral.id, 0.08).ok);
+  const ship = sim.ships.at(-1)!;
+  ship.totalYears = 0.1;
+
+  tick(sim, 0.1);
+
+  assert.equal(sim.ships.includes(ship), false, "transport landed friendly");
+  const message = sim.events
+    .map((e) => e.message)
+    .find((m) => m.includes("delivered") && m.includes("troops to"));
+  assert.ok(message, "friendly delivery must be chronicled");
+  assert.ok(!message!.includes("delivered 0.08 troops"), `log must not claim the full embarked count when clamped: ${message}`);
+  const match = /delivered ([\d.]+) troops/.exec(message!);
+  assert.ok(match, `log carries a delivered count: ${message}`);
+  const delivered = Number(match[1]);
+  assert.ok(delivered > 0 && delivered < 0.08, `delivered delta ${delivered} is clamped below the embarked 0.08`);
+  assert.ok(neutral.troops <= neutral.population + 1e-9, "stationed garrison stays within population");
 });
 
 test("enemy landing creates and strengthens an invasion without changing ownership", () => {
@@ -2185,6 +2269,43 @@ test("dispatchTroops treats non-finite port stocks as zero instead of launching 
 
   port.inventory.fuel = 100000;
   assert.ok(dispatchTroops(sim, sol.id, rival.id, 0.1).ok, "finite stocks launch normally afterwards");
+});
+
+test("dispatch (generic) rejects NaN port stock without mutating ships, stocks or relation", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  sol.population = 10;
+  sol.troops = 0;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const port = portOf(sol);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "accord";
+  const shipsBefore = sim.ships.length;
+  const eventsBefore = sim.events.length;
+  const populationBefore = sol.population;
+  const warshipsBefore = sol.warships;
+  const fuelBefore = port.inventory.fuel;
+  const foodBefore = port.inventory.food;
+
+  port.inventory.metal = Number.NaN;
+  const rejected = dispatchShip(sim, sol.id, rival.id, "warship");
+  assert.equal(rejected.ok, false, "NaN metal cannot launch a warship on credit");
+  assert.equal(sim.ships.length, shipsBefore, "no ship launched");
+  assert.equal(sim.events.length, eventsBefore, "no departure chronicled");
+  assert.equal(sol.warships, warshipsBefore, "no hull consumed");
+  near(sol.population, populationBefore, 0);
+  assert.ok(Number.isNaN(port.inventory.metal), "stock left untouched");
+  near(port.inventory.fuel, fuelBefore, 0);
+  near(port.inventory.food, foodBefore, 0);
+  assert.equal(relation.status, "accord", "rejected dispatch must not open war");
+
+  port.inventory.metal = 100000;
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok, "finite stocks launch normally afterwards");
 });
 
 test("clampedGarrisonTroops matches the stats clamp: troops never display beyond population", () => {
