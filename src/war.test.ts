@@ -8,6 +8,7 @@ import {
   intervene,
   loadSimulation,
   materialTotals,
+  surveySystem,
   readyWarship,
   saveSimulation,
   tick,
@@ -18,8 +19,11 @@ import {
   type Star,
 } from "./sim";
 import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
+import { loadGame, saveGame } from "./persistence";
+import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import {
   buildWarship,
+  clampedGarrisonTroops,
   consumeMilitarySupplies,
   equipTroops,
   EXHAUSTION_TRUCE_YEARS,
@@ -29,6 +33,8 @@ import {
   fieldableForce,
   garrisonCapFraction,
   GRIEVANCE_PER_CAPTURE,
+  BORDER_PRESSURE_PER_REVIEW,
+  MILITARIZATION_DECAY_PER_REVIEW,
   MILITARIZATION_PER_CAPTURE,
   MILITARIZATION_PER_GROUND_BATTLE_YEAR,
   MILITARIZATION_PER_ORBITAL_BATTLE,
@@ -1988,4 +1994,213 @@ test("capturing a world logs the capture with its surviving garrison", () => {
   assert.ok(message, "the capture must be chronicled");
   assert.match(message, /now garrison the world/);
   assertMaterials(sim);
+});
+
+// --- Task 6: persistence proof, migration clamp, and cheap deferred minors ---
+
+function stubLocalStorage(storage: Map<string, string>) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    },
+  });
+  return () => {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  };
+}
+
+test("loadGame accepts a v5 payload instead of falling back to a fresh galaxy, and saveGame stamps v6", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const source = createSimulation(7);
+    tick(source, 0.2);
+    // A v5-shaped payload: outer and inner version 5, none of the war fields.
+    const legacy = JSON.parse(saveSimulation(source));
+    legacy.version = 5;
+    for (const star of legacy.stars) {
+      delete star.troops;
+      delete star.warships;
+      delete star.invasion;
+    }
+    for (const faction of legacy.factions) delete faction.militarization;
+    for (const relation of legacy.relations ?? []) {
+      delete relation.grievance;
+      delete relation.stalemateReviews;
+    }
+    delete legacy.troopsLost;
+    delete legacy.civilianWarDeaths;
+    delete legacy.nextWarReview;
+    storage.set("epoch-galaxy-v1", JSON.stringify({ version: 5, sim: legacy }));
+
+    const loaded = loadGame();
+    // The same galaxy came back — a fresh fallback would have a random seed and year 2200.
+    assert.equal(loaded.seed, source.seed, "v5 payload must load, not fall back to a fresh galaxy");
+    assert.equal(loaded.year, source.year);
+    assert.equal(loaded.factions.length, source.factions.length);
+    assert.equal(loaded.version, SIMULATION_VERSION);
+    assert.ok(
+      loaded.stars.every((s) => s.troops === 0 && s.warships === 0 && !s.invasion),
+      "a v5 save gains zero phantom troops, hulls or invasions",
+    );
+
+    assert.ok(saveGame(loaded));
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    assert.equal(saved.version, SIMULATION_VERSION, "outer wrapper stamps the current version");
+    assert.equal(saved.sim.version, SIMULATION_VERSION, "inner payload stamps the current version");
+    assert.deepEqual(loadGame(), loaded, "the v6 save round-trips through loadGame");
+  } finally {
+    restore();
+  }
+});
+
+test("saveGame compacts an untouched survey star but keeps a war-touched one as a full object", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    const untouched = surveySystem(sim, lookupSurveySystem(sim.seed, "survey-14")!);
+    const touched = surveySystem(sim, lookupSurveySystem(sim.seed, "survey-9800")!);
+    touched.troops = 0.05;
+    touched.warships = 2;
+    touched.invasion = { factionId: 0, troops: 0.03, supplies: emptyCargo() };
+
+    assert.ok(saveGame(sim));
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    const untouchedEntry = saved.sim.stars.find(
+      (s: unknown) => typeof s === "string" && s === untouched.id,
+    );
+    assert.equal(untouchedEntry, untouched.id, "untouched survey star compacts to its id string");
+    const touchedEntry = saved.sim.stars.find(
+      (s: unknown) =>
+        typeof s === "object" &&
+        s !== null &&
+        (s as { id?: string }).id === touched.id,
+    ) as
+      | { troops: number; warships: number; invasion?: { factionId: number; troops: number } }
+      | undefined;
+    assert.ok(touchedEntry, "a survey star with troops/warships/invasion saves as a full object, not an id");
+    assert.equal(touchedEntry.troops, 0.05);
+    assert.equal(touchedEntry.warships, 2);
+    assert.equal(touchedEntry.invasion?.factionId, 0);
+    assert.equal(touchedEntry.invasion?.troops, 0.03);
+
+    const reloaded = loadGame();
+    assert.ok(reloaded.stars.some((s) => s.id === untouched.id), "compacted star reloads by id");
+    assert.ok(reloaded.stars.some((s) => s.id === touched.id), "war-touched star reloads as an object");
+  } finally {
+    restore();
+  }
+});
+
+test("migration clamps a stale nextWarReview up to the current year", () => {
+  const sim = createSimulation(7);
+  const legacy = JSON.parse(saveSimulation(sim));
+  legacy.nextWarReview = sim.year - 10;
+  const clamped = loadSimulation(JSON.stringify(legacy))!;
+  assert.ok(clamped);
+  assert.equal(clamped.nextWarReview, clamped.year, "a past war-review date must not fire immediately forever");
+
+  legacy.nextWarReview = sim.year + 7;
+  const future = loadSimulation(JSON.stringify(legacy))!;
+  assert.equal(future.nextWarReview, future.year + 7, "a future war-review date is preserved");
+});
+
+test("frontier pressure accrues even when a relation lists its factions in reverse order", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  sim.stars.forEach((s, i) => {
+    if (s !== sol && s !== rival) {
+      s.x = 100 + i * 10;
+      s.y = 100;
+    }
+  });
+  sol.x = 0;
+  sol.y = 0;
+  rival.x = 0.001;
+  rival.y = 0;
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "accord";
+  relation.sinceYear = sim.year;
+  relation.grievance = 0;
+  relation.pressure = 0;
+  relation.factions.reverse();
+
+  reviewWar(sim);
+  assert.equal(relation.pressure, BORDER_PRESSURE_PER_REVIEW);
+  assert.equal(relation.status, "accord", "low scores must not reignite on their own");
+});
+
+test("militarization does not decay during rivalry, only in genuine peace", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  rival.x = sol.x + 100;
+  rival.y = sol.y;
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "rivalry";
+  relation.sinceYear = sim.year;
+  relation.grievance = 0;
+  relation.pressure = 0;
+  sim.factions[0].militarization = 0.8;
+
+  reviewWar(sim);
+  near(sim.factions[0].militarization, 0.8, 1e-12);
+
+  relation.status = "accord";
+  reviewWar(sim);
+  near(sim.factions[0].militarization, 0.8 - MILITARIZATION_DECAY_PER_REVIEW, 1e-12);
+});
+
+test("dispatchTroops treats non-finite port stocks as zero instead of launching on credit", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  sol.population = 10;
+  sol.troops = 0.1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const port = portOf(sol);
+  const shipsBefore = sim.ships.length;
+
+  port.inventory.food = Number.NaN;
+  assert.equal(dispatchTroops(sim, sol.id, rival.id, 0.1).ok, false, "NaN food cannot launch a transport");
+  assert.equal(sim.ships.length, shipsBefore);
+  near(sol.troops, 0.1);
+
+  port.inventory.food = 100000;
+  port.inventory.fuel = Number.POSITIVE_INFINITY;
+  assert.equal(dispatchTroops(sim, sol.id, rival.id, 0.1).ok, false, "infinite fuel reads as zero stock, not plenty");
+  assert.equal(sim.ships.length, shipsBefore);
+  near(sol.troops, 0.1);
+
+  port.inventory.fuel = 100000;
+  assert.ok(dispatchTroops(sim, sol.id, rival.id, 0.1).ok, "finite stocks launch normally afterwards");
+});
+
+test("clampedGarrisonTroops matches the stats clamp: troops never display beyond population", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 2;
+  sol.troops = 5;
+  assert.equal(clampedGarrisonTroops(sol), 2);
+  sol.troops = Number.NaN;
+  assert.equal(clampedGarrisonTroops(sol), 0);
+  sol.troops = -1;
+  assert.equal(clampedGarrisonTroops(sol), 0);
+  sol.population = Number.POSITIVE_INFINITY;
+  sol.troops = 0.5;
+  assert.equal(clampedGarrisonTroops(sol), 0, "non-finite population reads as zero, like the other sanitizers");
+  sol.population = 2;
+  sol.troops = 0.5;
+  assert.equal(clampedGarrisonTroops(sol), 0.5);
 });

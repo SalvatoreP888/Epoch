@@ -41,6 +41,7 @@ import {
   BEACHHEAD_SUPPLY_HORIZON_YEARS,
   BORDER_PRESSURE_PER_REVIEW,
   buildWarship,
+  clampedGarrisonTroops,
   consumeMilitarySupplies,
   consumeTransportSupplies,
   equipTroops,
@@ -1438,12 +1439,17 @@ function launchTroopTransport(
   // dispatch() validates the origin port — nothing sails on credit.
   const years = travelYears(sim, origin, destination);
   const requirements = troopTransportCargo(troops, years);
-  for (const r of RESOURCES)
-    if (port.inventory[r] + 1e-9 < requirements[r])
+  for (const r of RESOURCES) {
+    // Non-finite stocks read as zero: NaN must never satisfy the check and launch on credit.
+    const available = Number.isFinite(port.inventory[r])
+      ? Math.max(0, port.inventory[r])
+      : 0;
+    if (available + 1e-9 < requirements[r])
       return {
         ok: false,
-        message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - port.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
+        message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - available)} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
+  }
   const ship = launchVessel(sim, origin, destination, port, {
     kind: "troopTransport",
     cargo: requirements,
@@ -2926,7 +2932,7 @@ export function reviewWar(sim: Simulation) {
 
     if (
       (relation.status === "accord" || relation.status === "rivalry" || relation.status === "truce")
-      && frontierPairs.has(`${firstId}-${secondId}`)
+      && frontierPairs.has(`${Math.min(firstId, secondId)}-${Math.max(firstId, secondId)}`)
     )
       relation.pressure = Math.max(0, Number.isFinite(relation.pressure) ? relation.pressure : 0)
         + BORDER_PRESSURE_PER_REVIEW;
@@ -2991,9 +2997,15 @@ export function reviewWar(sim: Simulation) {
     }
   }
 
-  // Militarization decays toward the disposition floor only in genuine peace.
+  // Militarization decays toward the disposition floor only in genuine peace —
+  // a rivalry is armed suspicion, not peace, so it holds its militarization.
   for (const faction of sim.factions) {
-    if (relationsByFaction(faction.id).some((r) => r.status === "war")) continue;
+    if (
+      relationsByFaction(faction.id).some(
+        (r) => r.status === "war" || r.status === "rivalry",
+      )
+    )
+      continue;
     const floor = dispositionMilitarizationFloor(faction.disposition);
     const current = factionMilitarization(sim, faction.id);
     if (current > floor)
@@ -3304,9 +3316,7 @@ export function getStats(sim: Simulation): Stats {
   let warships = 0;
   for (const star of sim.stars) {
     if (star.destroyed) continue;
-    const population = Number.isFinite(star.population) ? Math.max(0, star.population) : 0;
-    const garrison = Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0;
-    troops += Math.min(population, garrison);
+    troops += clampedGarrisonTroops(star);
     if (star.invasion && Number.isFinite(star.invasion.troops))
       troops += Math.max(0, star.invasion.troops);
     warships += stationedHulls(star);
@@ -3517,8 +3527,9 @@ export function migrateSimulation(value: unknown): Simulation | null {
         : 0;
     }
   }
+  // A stale (past) review date clamps up to now; a future one is preserved.
   sim.nextWarReview = Number.isFinite(sim.nextWarReview)
-    ? sim.nextWarReview
+    ? Math.max(sim.year, sim.nextWarReview)
     : sim.year + WAR_REVIEW_INTERVAL_YEARS;
   sim.version = SIMULATION_VERSION;
   sim.techs = technologies();

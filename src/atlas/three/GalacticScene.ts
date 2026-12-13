@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { Simulation, Star } from "../../sim";
-import { relationFor, relationNames } from "../../diplomacy";
+import { relationNames } from "../../diplomacy";
 import { frontlinePairs } from "../../war";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import {
@@ -333,8 +333,9 @@ export class GalacticScene {
         }
       }
       if (!diplomacy) continue;
-      const battles = relationFor(frame.sim, a.owner, b.owner)?.battles ?? 0;
-      const label = `Front · ${a.name} – ${b.name} · ${battles} battles`;
+      // No battle count here: relation.battles is war-wide, so repeating it on
+      // every front segment of the same war would misattribute it to each pair.
+      const label = `Front · ${a.name} – ${b.name}`;
       contacts.push({
         position: mid.clone(),
         target: {

@@ -34,7 +34,7 @@ import FlightProfile, { VesselMark } from "./FlightProfile";
 import StellarPortrait from "./StellarPortrait";
 import { eta, playbackEta } from "../observatory/time";
 import { tradeLegNames } from "../diplomacy";
-import { stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
+import { clampedGarrisonTroops, stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
 
 interface Props {
   sim: Simulation;
@@ -217,6 +217,7 @@ export default function AtlasInspector({
   const facilityName = (id: string) =>
     star.facilities.find((x) => x.id === id)?.name || id;
   const systemName = star.id === "sol" ? "Solar System" : `${star.name} system`;
+  const garrison = clampedGarrisonTroops(star);
   const path = (a: string, b: string) => (
     <div className="flight-path">
       <div>
@@ -655,7 +656,7 @@ export default function AtlasInspector({
                         <Section>Defence</Section>
                         {dataRow(
                           "Garrison troops",
-                          formatPopulation(star.troops),
+                          formatPopulation(garrison),
                         )}
                         {dataRow(
                           "Stationed warships",
@@ -665,11 +666,11 @@ export default function AtlasInspector({
                           "Orbital defence",
                           `${Math.round(star.defense)} points`,
                         )}
-                        {star.troops > 0 &&
+                        {garrison > 0 &&
                           dataRow(
                             "Garrison supplies",
                             supplyLabel(
-                              star.troops,
+                              garrison,
                               star.facilities.find((f) => f.kind === "port")
                                 ?.inventory ?? emptyCargo(),
                             ),

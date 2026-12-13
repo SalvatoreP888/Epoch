@@ -236,6 +236,18 @@ function consumeFrom(
   return taken;
 }
 
+/**
+ * Read-only sanitized garrison count: troops clamped inside population,
+ * non-finite values read as zero. This is the one clamp shared by galaxy
+ * stats and the inspector, so displayed garrisons never exceed the people
+ * on the world. (Unlike `clampGarrison`, this records no losses.)
+ */
+export function clampedGarrisonTroops(star: Star): number {
+  if (!star) return 0;
+  const population = Math.max(0, finiteOrZero(star.population));
+  return Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+}
+
 /** Keep the troops subset inside population; excess (missing) soldiers are recorded as lost. */
 function clampGarrison(sim: Simulation, star: Star): void {
   const population = Math.max(0, finiteOrZero(star.population));
