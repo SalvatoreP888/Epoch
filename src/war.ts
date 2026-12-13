@@ -15,17 +15,21 @@
  */
 import type {
   Cargo,
+  Faction,
   Resource,
   Ship,
   Simulation,
   Star,
   ActionResult,
 } from "./sim";
-import { relationFor } from "./diplomacy";
+import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
+import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
 
 // The launch itself lives in sim.ts beside launchVessel; re-exported here so
 // war callers (planner, tests) need only this module for troop movement.
-export { dispatchTroops } from "./sim";
+// The two-year war planner/review lives in sim.ts beside autonomy, for the
+// same reason, and is re-exported here as the single war-facing entry point.
+export { dispatchTroops, reviewWar } from "./sim";
 
 /**
  * Yearly upkeep per 1.0 population-units of stationed troops, in kt.
@@ -87,6 +91,98 @@ export const TROOP_TRANSPORT_METAL_PER_TROOP = 500;
 export const TROOP_TRANSPORT_BASE_FUEL = 40;
 /** Hull fuel (kt) loaded per voyage year. */
 export const TROOP_TRANSPORT_FUEL_PER_YEAR = 5;
+
+// --- Task 4: mobilization, supply convoys, endless-war evolution ---
+
+/** War planner cadence: reviewWar runs this often inside the tick loop, independent of the 12-year autonomy review. */
+export const WAR_REVIEW_INTERVAL_YEARS = 2;
+/** Equipment metal (kt) spent from the port per 1.0 troop-units raised by the planner (in addition to yearly upkeep). */
+export const TROOP_EQUIPMENT_METAL_PER_UNIT = 200;
+/** Civilians (population units) always left behind when raising troops: a settlement is never fully emptied into its garrison. */
+export const TROOP_CIVILIAN_RESERVE = 0.01;
+/**
+ * Years of upkeep the port stockpile must cover — for the existing garrison
+ * and for any troops being raised — before the planner raises more. Kept
+ * long on purpose: a stockpile-funded garrison far above a world's farm and
+ * refinery output starves and churns equipment metal, so the planner only
+ * fields forces the reserves can plausibly sustain.
+ */
+export const MOBILIZATION_SUPPLY_HORIZON_YEARS = 50;
+/** Garrison cap as a population fraction in peace (~1%). */
+export const MOBILIZATION_PEACE_FRACTION = 0.01;
+/** Garrison cap fraction at war for a faction with zero militarization. */
+export const MOBILIZATION_WAR_BASE_FRACTION = 0.02;
+/** Hard garrison cap fraction at war, reached at militarization 1. */
+export const MOBILIZATION_MAX_FRACTION = 0.08;
+/** Neighbourhood size used to decide whether a system is on a frontier. */
+export const FRONTIER_NEIGHBOUR_COUNT = 5;
+/** Port metal (kt) kept in reserve above a warship hull's cost before the planner builds another hull. */
+export const WARSHIP_BUILD_METAL_RESERVE = 300;
+/** Port fuel (kt) kept in reserve above a warship hull's cost before the planner builds another hull. */
+export const WARSHIP_BUILD_FUEL_RESERVE = 150;
+/** Stationed-hull ceiling the planner builds toward at one threatened port. */
+export const STATIONED_WARSHIP_CAP = 3;
+/** Warship escorts dispatched from the staging port ahead of one invasion wave group. */
+export const ESCORT_WARSHIPS_PER_INVASION = 2;
+/** Troop transports launched per invasion target per war review. */
+export const MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW = 3;
+/** Fraction of a staging port's current garrison that stays home as its defence reserve. */
+export const HOME_DEFENCE_RESERVE_FRACTION = 0.5;
+/** Absolute floor (population units) for the troops left defending a staging port. */
+export const MIN_HOME_DEFENCE_RESERVE = 0.01;
+/**
+ * Population floor for an invasion staging port: the planner never embarks a
+ * settlement below the population it needs to crew a colony vessel (0.2
+ * settlers + the 0.01 settlement reserve), so tiny colonies are not
+ * cannibalized wave by wave into permanent viability collapse.
+ */
+export const MIN_STAGING_POPULATION = 0.21;
+/** Port food (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
+export const SUPPLY_ORIGIN_FOOD_RESERVE = 100;
+/** Port fuel (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
+export const SUPPLY_ORIGIN_FUEL_RESERVE = 60;
+/** Port metal (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
+export const SUPPLY_ORIGIN_METAL_RESERVE = 150;
+/** A front port below this food stock (kt) is considered needy and queued for a supply convoy. */
+export const FRONT_PORT_FOOD_TARGET = 200;
+/** A front port below this fuel stock (kt) is considered needy and queued for a supply convoy. */
+export const FRONT_PORT_FUEL_TARGET = 100;
+/** A front port below this metal stock (kt) is considered needy and queued for a supply convoy. */
+export const FRONT_PORT_METAL_TARGET = 200;
+/** Own-front supply convoys sent per faction per war review. */
+export const SUPPLY_CONVOYS_PER_REVIEW = 2;
+/** Years of invasion upkeep a beachhead's supplies must cover before the planner resupplies it. */
+export const BEACHHEAD_SUPPLY_HORIZON_YEARS = 4;
+/** Grievance added to the victim's relation when one of its worlds is captured. */
+export const GRIEVANCE_PER_CAPTURE = 30;
+/** Grievance shed per war review during a quiet truce/accord (never during war or rivalry). */
+export const GRIEVANCE_DECAY_PER_REVIEW = 1;
+/** Length of an exhaustion armistice. There is no timer/battle-count truce; wars otherwise persist. */
+export const EXHAUSTION_TRUCE_YEARS = 12;
+/** Consecutive war reviews with a side unable to field forces required before an exhaustion armistice. */
+export const EXHAUSTION_REVIEWS_REQUIRED = 3;
+/** Troop strength (population units) below which a faction counts as having near-zero fieldable force, absent ships or a rebuild path. */
+export const FIELDABLE_MIN_TROOPS = 0.01;
+/** Reignition score (grievance + weighted pressure + weighted militarization) that restarts a truce/accord/rivalry into war. */
+export const REIGNITION_SCORE_THRESHOLD = 110;
+/** Score points per point of border pressure when reignition is judged. */
+export const REIGNITION_PRESSURE_WEIGHT = 4;
+/** Score points per unit of militarization (0..1) of the would-be aggressor when reignition is judged. */
+export const REIGNITION_MILITARIZATION_WEIGHT = 20;
+/** Militarization gained by both belligerents per resolved orbital battle. */
+export const MILITARIZATION_PER_ORBITAL_BATTLE = 0.02;
+/** Militarization gained by both belligerents per year of active ground battle. */
+export const MILITARIZATION_PER_GROUND_BATTLE_YEAR = 0.05;
+/** Militarization gained by both sides involved in a capture. */
+export const MILITARIZATION_PER_CAPTURE = 0.08;
+/** Militarization shed per war review in genuine peace, down to the disposition floor. */
+export const MILITARIZATION_DECAY_PER_REVIEW = 0.02;
+/** Border pressure gained per war review by adjacent empires in accord, rivalry or truce: living on a shared frontier grinds, even without a formal incident. */
+export const BORDER_PRESSURE_PER_REVIEW = 1;
+/** Grievance at or above which the rivalry-to-war pressure threshold eases by one point. */
+export const RIVALRY_GRIEVANCE_EASE_THRESHOLD = 25;
+/** Militarization at or above which the rivalry-to-war pressure threshold eases by one point. */
+export const RIVALRY_MILITARIZATION_EASE_THRESHOLD = 0.6;
 
 /**
  * Cargo a troop transport must load at its origin port: food for the whole
@@ -176,6 +272,238 @@ export function raiseTroops(
   return {
     ok: true,
     message: `Raised ${raised} troops in ${star.name} (${star.troops} stationed of ${population} population).`,
+  };
+}
+
+/** Sanitized militarization of a faction: finite values clamp to [0,1]; missing values fall back to the disposition floor. */
+export function factionMilitarization(sim: Simulation, factionId: number): number {
+  const faction = sim.factions[factionId];
+  if (!faction) return 0;
+  const value = faction.militarization;
+  return Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : dispositionMilitarizationFloor(faction.disposition);
+}
+
+/** Ratchet a faction's militarization by `amount` (clamped to [0,1]); the grimdark ratchet has no reverse gear in wartime. */
+export function addMilitarization(sim: Simulation, factionId: number, amount: number): void {
+  const faction = sim.factions[factionId];
+  if (!faction || !Number.isFinite(amount)) return;
+  faction.militarization = Math.min(
+    1,
+    Math.max(0, factionMilitarization(sim, factionId) + amount),
+  );
+}
+
+/**
+ * Nearest other systems to `star` by distance, nearest first (ties broken by
+ * system id for determinism). Destroyed systems are excluded. This is the
+ * one border/frontier helper shared by the war planner and the visuals.
+ */
+export function nearestNeighbourSystems(sim: Simulation, star: Star, count: number): Star[] {
+  if (!star || !Number.isFinite(count)) return [];
+  const wanted = Math.floor(count);
+  if (wanted <= 0) return [];
+  return sim.stars
+    .filter((other) => other.id !== star.id && !other.destroyed)
+    .map((other) => ({
+      other,
+      distance: Math.hypot(other.x - star.x, other.y - star.y) * LIGHT_YEARS_PER_UNIT,
+    }))
+    .sort((a, b) => a.distance - b.distance || a.other.id.localeCompare(b.other.id))
+    .slice(0, wanted)
+    .map(({ other }) => other);
+}
+
+/** True when a claimed foreign system sits in `star`'s nearest neighbourhood: this world is on a frontier. */
+export function isFrontierStar(sim: Simulation, star: Star): boolean {
+  if (!star || star.owner < 0 || star.destroyed) return false;
+  return nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT).some(
+    (other) => other.owner >= 0 && other.owner !== star.owner,
+  );
+}
+
+/**
+ * Garrison cap for `star` as a population fraction. Peace is lean
+ * (`MOBILIZATION_PEACE_FRACTION`). A frontier world facing a belligerent
+ * neighbour — or under invasion by one — mobilizes at war fraction
+ * `WAR_BASE + militarization * (MAX - WAR_BASE)`, hard-capped at `MAX`.
+ * Rear worlds of a belligerent empire mobilize a quarter of the way there.
+ */
+export function garrisonCapFraction(sim: Simulation, faction: Faction, star: Star): number {
+  if (!faction || !star || star.owner < 0) return MOBILIZATION_PEACE_FRACTION;
+  const militarization = factionMilitarization(sim, faction.id);
+  const warFraction = Math.min(
+    MOBILIZATION_MAX_FRACTION,
+    MOBILIZATION_WAR_BASE_FRACTION
+      + militarization * (MOBILIZATION_MAX_FRACTION - MOBILIZATION_WAR_BASE_FRACTION),
+  );
+  const atWarWith = (otherId: number) =>
+    otherId >= 0
+    && otherId !== faction.id
+    && relationFor(sim, faction.id, otherId)?.status === "war";
+  if (star.invasion && atWarWith(star.invasion.factionId)) return warFraction;
+  if (
+    nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT).some((other) =>
+      atWarWith(other.owner),
+    )
+  )
+    return warFraction;
+  const factionAtWar = sim.relations.some(
+    (relation) => relation.status === "war" && relation.factions.includes(faction.id),
+  );
+  return factionAtWar
+    ? MOBILIZATION_PEACE_FRACTION
+      + (warFraction - MOBILIZATION_PEACE_FRACTION) * 0.25
+    : MOBILIZATION_PEACE_FRACTION;
+}
+
+/** Garrison cap for `star` in population units. */
+export function garrisonCap(sim: Simulation, star: Star): number {
+  const faction = star ? sim.factions[star.owner] : undefined;
+  if (!faction) return 0;
+  return Math.max(0, finiteOrZero(star.population)) * garrisonCapFraction(sim, faction, star);
+}
+
+/**
+ * How many further troops `star`'s port could equip right now: bounded by
+ * equipment metal plus `MOBILIZATION_SUPPLY_HORIZON_YEARS` of food, fuel and
+ * metal upkeep, all drawn from current port stocks. Civilians are not counted here.
+ */
+export function suppliedTroopLimit(sim: Simulation, star: Star): number {
+  void sim;
+  if (!star || star.destroyed || star.owner < 0) return 0;
+  const port = star.facilities.find((f) => f.kind === "port");
+  if (!port) return 0;
+  const horizon = MOBILIZATION_SUPPLY_HORIZON_YEARS;
+  // The existing garrison's horizon upkeep is spoken for first; only the
+  // uncommitted remainder of each stockpile can equip and feed new troops.
+  const population = Math.max(0, finiteOrZero(star.population));
+  const existing = Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+  const availableFood = Math.max(
+    0,
+    finiteOrZero(port.inventory.food) - existing * TROOP_FOOD_PER_YEAR * horizon,
+  );
+  const availableFuel = Math.max(
+    0,
+    finiteOrZero(port.inventory.fuel) - existing * TROOP_FUEL_PER_YEAR * horizon,
+  );
+  const availableMetal = Math.max(
+    0,
+    finiteOrZero(port.inventory.metal) - existing * TROOP_METAL_PER_YEAR * horizon,
+  );
+  const limits = [
+    availableFood / (TROOP_FOOD_PER_YEAR * horizon),
+    availableFuel / (TROOP_FUEL_PER_YEAR * horizon),
+    availableMetal / (TROOP_EQUIPMENT_METAL_PER_UNIT + TROOP_METAL_PER_YEAR * horizon),
+  ];
+  return Math.min(...limits);
+}
+
+/**
+ * Raise up to `amount` troops the honest way (the planner's entry point):
+ * equipment metal is spent from the port through the ledger first, the
+ * raise is bounded by civilians above `TROOP_CIVILIAN_RESERVE` and by what
+ * the port's food/fuel/metal reserves can support over the mobilization
+ * horizon. Nobody is raised on credit, and total population never changes.
+ */
+export function equipTroops(sim: Simulation, star: Star, amount: number): ActionResult {
+  if (!star || star.destroyed)
+    return { ok: false, message: "This system cannot raise troops." };
+  if (star.owner < 0)
+    return { ok: false, message: "An unclaimed system has no one to raise." };
+  if (!Number.isFinite(amount) || amount <= 0)
+    return { ok: false, message: "Choose a positive number of troops to raise." };
+  const port = star.facilities.find((f) => f.kind === "port");
+  if (!port)
+    return { ok: false, message: `${star.name} has no orbital terminal to equip troops.` };
+  const population = Math.max(0, finiteOrZero(star.population));
+  const current = Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+  const civilianAvailable = Math.max(0, population - current - TROOP_CIVILIAN_RESERVE);
+  const raised = Math.min(amount, civilianAvailable, suppliedTroopLimit(sim, star));
+  if (raised <= 1e-12)
+    return {
+      ok: false,
+      message: `${star.name} cannot equip new troops: it needs civilians above its reserve and port food, fuel and metal for equipment and upkeep.`,
+    };
+  const equipmentMetal = raised * TROOP_EQUIPMENT_METAL_PER_UNIT;
+  consumeFrom(sim, port.inventory, "metal", equipmentMetal);
+  const result = raiseTroops(sim, star, raised);
+  if (!result.ok) {
+    // Roll the equipment spend back through the ledger so a refused raise spends nothing.
+    port.inventory.metal += equipmentMetal;
+    sim.ledger.consumed.metal -= equipmentMetal;
+    return result;
+  }
+  return {
+    ok: true,
+    message: `Equipped and raised ${raised} troops in ${star.name} (${star.troops} stationed of ${population} population); ${equipmentMetal} kt of equipment metal was spent.`,
+  };
+}
+
+export interface FieldableForce {
+  ports: number;
+  troops: number;
+  warships: number;
+  invasionTroops: number;
+  canField: boolean;
+}
+
+/**
+ * What a faction can actually put in the field (or rebuild this review):
+ * operating ports, stationed + invading + embarked troops, stationed +
+ * in-flight hulls, and — failing all of those — a port whose stocks could
+ * still equip troops or build a hull. `canField` is false only when the
+ * force is near zero on every axis; wars end by exhaustion only after
+ * repeated reviews in that state, never by timer.
+ */
+export function fieldableForce(sim: Simulation, factionId: number): FieldableForce {
+  let ports = 0;
+  let stationedTroops = 0;
+  let stationed = 0;
+  let canRebuild = false;
+  for (const star of sim.stars) {
+    if (star.destroyed) continue;
+    if (star.invasion?.factionId === factionId)
+      stationedTroops += Math.max(0, finiteOrZero(star.invasion.troops));
+    if (star.owner !== factionId) continue;
+    const population = Math.max(0, finiteOrZero(star.population));
+    stationedTroops += Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+    stationed += stationedHulls(star);
+    const port = star.facilities.find((f) => f.kind === "port");
+    if (!port) continue;
+    ports++;
+    if (
+      suppliedTroopLimit(sim, star) > 1e-12
+      || (Math.max(0, finiteOrZero(port.inventory.metal)) >= WARSHIP_METAL_COST
+        && Math.max(0, finiteOrZero(port.inventory.fuel)) >= WARSHIP_FUEL_COST)
+    )
+      canRebuild = true;
+  }
+  let invasionTroops = 0;
+  let aboardTroops = 0;
+  let flightHulls = 0;
+  for (const star of sim.stars)
+    if (!star.destroyed && star.invasion?.factionId === factionId)
+      invasionTroops += Math.max(0, finiteOrZero(star.invasion.troops));
+  for (const ship of sim.ships) {
+    if (ship.owner !== factionId) continue;
+    if (ship.kind === "troopTransport")
+      aboardTroops += Math.max(0, finiteOrZero(ship.troops));
+    if (ship.kind === "warship") flightHulls++;
+  }
+  const troopsTotal = stationedTroops + aboardTroops;
+  const warshipsTotal = stationed + flightHulls;
+  const nearZero = troopsTotal < FIELDABLE_MIN_TROOPS
+    && warshipsTotal === 0
+    && invasionTroops <= 0
+    && !canRebuild;
+  return {
+    ports,
+    troops: troopsTotal,
+    warships: warshipsTotal,
+    invasionTroops,
+    canField: ports > 0 && !nearZero,
   };
 }
 
@@ -433,6 +761,9 @@ export function resolveOrbitalBattle(
   const relation = relationFor(sim, attackerFactionId, target.owner);
   if (relation) relation.battles++;
   sim.conflicts++;
+  // Fighting militarizes both belligerents, win or lose.
+  addMilitarization(sim, attackerFactionId, MILITARIZATION_PER_ORBITAL_BATTLE);
+  addMilitarization(sim, target.owner, MILITARIZATION_PER_ORBITAL_BATTLE);
 
   return { attackerHullsLost, defenderHullsLost, orbitalDamage };
 }
@@ -544,6 +875,11 @@ export function resolveGroundBattle(
   );
   sim.troopsLost += defenderLoss + invaderLoss;
   sim.civilianWarDeaths += collateral;
+  if (defenderLoss + invaderLoss > 0) {
+    // Sustained ground combat militarizes both armies in proportion to time in battle.
+    addMilitarization(sim, star.owner, MILITARIZATION_PER_GROUND_BATTLE_YEAR * dt);
+    addMilitarization(sim, invasion.factionId, MILITARIZATION_PER_GROUND_BATTLE_YEAR * dt);
+  }
 
   if (invaders <= 0) {
     // The invasion was destroyed or starved out; its leftover supplies stay on-world.
@@ -558,7 +894,15 @@ export function resolveGroundBattle(
     // and never transfer intact (their build materials were consumed at
     // build time, so no ledger entry is due for the cleared count).
     const supplies = invasion.supplies;
-    star.owner = invasion.factionId;
+    const formerOwner = star.owner;
+    const capturer = invasion.factionId;
+    // A lost world is the deepest grievance there is; it outlives any truce.
+    const relation = relationFor(sim, formerOwner, capturer);
+    if (relation)
+      relation.grievance = Math.max(0, finiteOrZero(relation.grievance)) + GRIEVANCE_PER_CAPTURE;
+    addMilitarization(sim, capturer, MILITARIZATION_PER_CAPTURE);
+    addMilitarization(sim, formerOwner, MILITARIZATION_PER_CAPTURE);
+    star.owner = capturer;
     star.warships = 0;
     const capacity = Math.max(0, finiteOrZero(star.population));
     const stationed = Math.min(invaders, capacity);

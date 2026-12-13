@@ -155,6 +155,10 @@ export default function Civilizations({
               </dd>
             </div>
             <div>
+              <dt>Militarization</dt>
+              <dd>{Math.round((faction.militarization ?? 0) * 100)}%</dd>
+            </div>
+            <div>
               <dt>Population</dt>
               <dd>{formatPopulation(population)}</dd>
               {humans > 1e-6 && population - humans > 1e-6 && (
@@ -213,6 +217,9 @@ export default function Civilizations({
                         {relation.exchanges} completed{" "}
                         {relation.exchanges === 1 ? "exchange" : "exchanges"}
                       </span>
+                      {(relation.grievance ?? 0) > 0 && (
+                        <span>Grievance {Math.round(relation.grievance)}</span>
+                      )}
                     </p>
                     <div className="obs-relation-locations">
                       {[...locations].map((id) => {

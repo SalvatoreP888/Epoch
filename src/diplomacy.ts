@@ -44,6 +44,10 @@ export interface FactionRelation {
   status: RelationStatus;
   sinceYear: number;
   pressure: number;
+  /** Outstanding grievance (captured worlds, lost battles); survives truces and decays only in quiet peace. */
+  grievance: number;
+  /** Consecutive war reviews where at least one side could not field forces; drives exhaustion armistices. */
+  stalemateReviews: number;
   exchanges: number;
   battles: number;
   ports?: [string, string];
@@ -67,12 +71,33 @@ export const tradeLegNames: Record<TradeVoyage["leg"], string> = {
   refused: "Returning with original cargo",
 };
 
+/**
+ * Baseline militarization floor for a disposition, in [0,1]. Militarization
+ * ratchets up with fighting and decays slowly in peace, but never below
+ * this floor — a Militarist Directorate stays armed even at peace.
+ */
+export function dispositionMilitarizationFloor(disposition: string): number {
+  switch (disposition) {
+    case "Militarist":
+      return 0.5;
+    case "Expansionist":
+      return 0.3;
+    case "Scientific":
+    case "Cooperative":
+      return 0.15;
+    default:
+      return 0.15;
+  }
+}
+
 export function newRelation(first: number, second: number, year: number): FactionRelation {
   return {
     factions: [first, second],
     status: "neutral",
     sinceYear: year,
     pressure: 0,
+    grievance: 0,
+    stalemateReviews: 0,
     exchanges: 0,
     battles: 0,
   };

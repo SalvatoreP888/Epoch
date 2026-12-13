@@ -2,6 +2,7 @@
 import {
   canExport,
   diplomaticRangeYears,
+  dispositionMilitarizationFloor,
   freighterSupplies,
   initialRelations,
   newRelation,
@@ -37,15 +38,54 @@ import {
 } from "./worlds";
 import type { World, InterstellarRoute, TransportMode } from "./worlds";
 import {
+  BEACHHEAD_SUPPLY_HORIZON_YEARS,
+  BORDER_PRESSURE_PER_REVIEW,
+  buildWarship,
   consumeMilitarySupplies,
   consumeTransportSupplies,
+  equipTroops,
+  ESCORT_WARSHIPS_PER_INVASION,
+  EXHAUSTION_REVIEWS_REQUIRED,
+  EXHAUSTION_TRUCE_YEARS,
+  factionMilitarization,
+  fieldableForce,
+  FRONTIER_NEIGHBOUR_COUNT,
+  FRONT_PORT_FOOD_TARGET,
+  FRONT_PORT_FUEL_TARGET,
+  FRONT_PORT_METAL_TARGET,
+  garrisonCapFraction,
+  GRIEVANCE_DECAY_PER_REVIEW,
+  HOME_DEFENCE_RESERVE_FRACTION,
+  isFrontierStar,
+  MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW,
+  MILITARIZATION_DECAY_PER_REVIEW,
+  MIN_HOME_DEFENCE_RESERVE,
+  MIN_STAGING_POPULATION,
+  nearestNeighbourSystems,
   ORBITAL_BLOCKADE_THRESHOLD,
+  REIGNITION_MILITARIZATION_WEIGHT,
+  REIGNITION_PRESSURE_WEIGHT,
+  REIGNITION_SCORE_THRESHOLD,
+  RIVALRY_GRIEVANCE_EASE_THRESHOLD,
+  RIVALRY_MILITARIZATION_EASE_THRESHOLD,
   repairOrbitalDefense,
   resolveGroundBattle,
   resolveOrbitalBattle,
+  STATIONED_WARSHIP_CAP,
   stationedHulls,
+  SUPPLY_CONVOYS_PER_REVIEW,
+  SUPPLY_ORIGIN_FOOD_RESERVE,
+  SUPPLY_ORIGIN_FUEL_RESERVE,
+  SUPPLY_ORIGIN_METAL_RESERVE,
+  TROOP_FUEL_PER_YEAR,
+  TROOP_FOOD_PER_YEAR,
   troopTransportCargo,
   TROOP_TRANSPORT_CAPACITY,
+  WAR_REVIEW_INTERVAL_YEARS,
+  WARSHIP_BUILD_FUEL_RESERVE,
+  WARSHIP_BUILD_METAL_RESERVE,
+  WARSHIP_FUEL_COST,
+  WARSHIP_METAL_COST,
 } from "./war";
 export {
   getWorlds,
@@ -170,6 +210,8 @@ export interface Faction {
   description: string;
   home: string;
   disposition: string;
+  /** Militarization in [0,1]: ratchets up with fighting, decays slowly in peace to the disposition floor. */
+  militarization: number;
   lineage: "human" | "alien";
   drive?: number;
   founding?: { parentId?: number; event: SimEvent };
@@ -239,6 +281,8 @@ export interface Simulation {
   nextId: number;
   remainder: number;
   nextAutonomy: number;
+  /** Year of the next two-year war review (mobilization, invasions, supply, war termination/reignition). */
+  nextWarReview: number;
 }
 export interface ActionResult {
   ok: boolean;
@@ -819,6 +863,7 @@ export function createSimulation(seed = 7): Simulation {
           "Humanity’s first interstellar civilization, founded in the Solar System.",
         home: "sol",
         disposition: "Expansionist",
+        militarization: dispositionMilitarizationFloor("Expansionist"),
         lineage: "human",
       },
     ],
@@ -838,6 +883,7 @@ export function createSimulation(seed = 7): Simulation {
     nextId: 1,
     remainder: 0,
     nextAutonomy: 2212,
+    nextWarReview: 2202,
   };
   const names = [
     "Sol",
@@ -1078,7 +1124,10 @@ function changeRelation(
   relation.status = status;
   relation.sinceYear = sim.year;
   if (status === "war") relation.battles = 0;
+  if (status === "war" || status === "truce") relation.stalemateReviews = 0;
   if (status === "truce" || status === "neutral") {
+    // Pressure clears with the guns; grievance deliberately does not — it is
+    // the memory that can reignite the war after an exhaustion armistice.
     relation.pressure = 0;
     delete relation.lastIncident;
   }
@@ -1187,7 +1236,14 @@ function dispatch(
       ok: false,
       message: "Colony vessels require an unclaimed destination.",
     };
-  if (kind === "freighter" && destination.owner !== origin.owner)
+  // A freighter may also run supplies to this faction's own landed beachhead
+  // on an enemy world; every other enemy destination stays closed to freight.
+  const beachheadSupply =
+    kind === "freighter"
+    && destination.owner >= 0
+    && destination.owner !== origin.owner
+    && destination.invasion?.factionId === origin.owner;
+  if (kind === "freighter" && destination.owner !== origin.owner && !beachheadSupply)
     return {
       ok: false,
       message:
@@ -1199,7 +1255,7 @@ function dispatch(
   )
     return { ok: false, message: "Warships must target another civilization." };
   const relation =
-    kind === "warship"
+    kind === "warship" || beachheadSupply
       ? relationFor(sim, origin.owner, destination.owner)
       : undefined;
   if (
@@ -1209,6 +1265,15 @@ function dispatch(
     return {
       ok: false,
       message: "This military crossing requires an active war.",
+    };
+  if (
+    beachheadSupply &&
+    intent === "autonomous" &&
+    relation?.status !== "war"
+  )
+    return {
+      ok: false,
+      message: "Supplying a beachhead autonomously requires an active war.",
     };
   const port = operatingPort(origin);
   if (!port)
@@ -1236,7 +1301,7 @@ function dispatch(
     cargo: requirements,
     population: passengers,
   });
-  if (relation) {
+  if (kind === "warship" && relation) {
     rememberPorts(relation, origin, destination);
     if (relation.status !== "war")
       changeRelation(
@@ -1252,6 +1317,20 @@ function dispatch(
       intent === "deliberate"
         ? { kind: "deliberate", targetFactionId }
         : { kind: "autonomous", targetFactionId, warSince: relation.sinceYear };
+  }
+  if (beachheadSupply && relation) {
+    // A deliberate supply run to a beachhead is a hostile act like any other
+    // military crossing; an autonomous one was already gated on active war.
+    rememberPorts(relation, origin, destination);
+    if (intent === "deliberate" && relation.status !== "war")
+      changeRelation(
+        sim,
+        relation,
+        "war",
+        `${sim.factions[origin.owner].name} opened hostilities with ${sim.factions[destination.owner].name} by dispatching ${ship.name} with supplies for its beachhead at ${destination.name}.`,
+        destination.id,
+        ship.id,
+      );
   }
   log(
     sim,
@@ -2109,6 +2188,58 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     );
     return "return";
   }
+  if (
+    ship.kind === "freighter" &&
+    target.owner !== ship.owner &&
+    target.invasion?.factionId === ship.owner
+  ) {
+    // Beachhead resupply: the cargo joins the invasion's landed supplies,
+    // never the defender's port — unless the orbit is still blockaded when
+    // the freighter arrives (warships arriving this same tick resolved
+    // first), in which case it turns for home with cargo and crew preserved.
+    const defensePoints = Number.isFinite(target.defense)
+      ? Math.max(0, target.defense)
+      : 0;
+    if (
+      stationedHulls(target) > 0 ||
+      defensePoints > ORBITAL_BLOCKADE_THRESHOLD
+    ) {
+      const home = friendlyTerminal(sim, ship, target, ship.origin);
+      if (!home) {
+        log(
+          sim,
+          "conflict",
+          `${ship.name} could not deliver supplies to the beachhead at ${target.name} and was lost without a friendly terminal.`,
+          target.id,
+        );
+        return loseCargo(sim, ship);
+      }
+      redirectVessel(sim, ship, target, home);
+      log(
+        sim,
+        "logistics",
+        `${ship.name} could not deliver supplies to the beachhead at ${target.name} and is returning to ${home.name} with its cargo aboard.`,
+        target.id,
+      );
+      return "return";
+    }
+    const invasion = target.invasion;
+    for (const resource of RESOURCES)
+      invasion.supplies[resource] += Math.max(
+        0,
+        Number.isFinite(ship.cargo[resource]) ? ship.cargo[resource] : 0,
+      );
+    receivePassengers(target, ship);
+    target.stocks = getInventory(target);
+    syncWorlds(target);
+    log(
+      sim,
+      "logistics",
+      `${ship.name} delivered supplies to the ${sim.factions[ship.owner].name} beachhead at ${target.name}.`,
+      target.id,
+    );
+    return "arrived";
+  }
   if (ship.kind === "colony" && target.owner < 0) {
     target.owner = ship.owner;
     target.facilities = facilities(target.id, false);
@@ -2327,17 +2458,12 @@ function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
       ].sort(byTravelTime);
 
     if (relation.status === "war") {
-      if (age >= 60 || (age >= 24 && relation.battles >= 3))
-        changeRelation(
-          sim,
-          relation,
-          "truce",
-          `${pair} agreed to a 36-year truce after ${relation.battles} resolved ${relation.battles === 1 ? "battle" : "battles"}.`,
-          incident?.starId ?? relation.ports?.[0],
-        );
+      // No timer/battle-count truce: wars end only by repeated-review
+      // exhaustion (or a side losing its last port, handled above), judged
+      // every two years by reviewWar — never by the calendar here.
       continue;
     }
-    if (relation.status === "truce" && age < 36) continue;
+    if (relation.status === "truce" && age < EXHAUSTION_TRUCE_YEARS) continue;
 
     if (
       relation.status === "neutral" ||
@@ -2358,10 +2484,19 @@ function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
     }
 
     if (relation.status === "rivalry") {
-      if (age < 12 || relation.pressure < 6) continue;
+      if (age < 12) continue;
+      // Grievance and militarization ease the pressure needed to declare war:
+      // a wronged, armed empire needs less provocation than a content one.
+      const requiredPressure = (ownerId: number) => {
+        const base = sim.factions[ownerId].disposition === "Militarist" ? 6 : 8;
+        const ease =
+          ((relation.grievance ?? 0) >= RIVALRY_GRIEVANCE_EASE_THRESHOLD ? 1 : 0)
+          + ((sim.factions[ownerId].militarization ?? 0) >= RIVALRY_MILITARIZATION_EASE_THRESHOLD ? 1 : 0);
+        return Math.max(4, base - ease);
+      };
       const route = routes().find(
         ({ origin }) =>
-          relation.pressure >= (sim.factions[origin.star.owner].disposition === "Militarist" ? 6 : 8) &&
+          relation.pressure >= requiredPressure(origin.star.owner) &&
           readyWarship(sim, origin),
       );
       if (!route) continue;
@@ -2450,6 +2585,7 @@ function foundCivilization(sim: Simulation, star: Star, parent?: Faction, interv
       : `An alien civilization whose first orbital port opened in ${star.name}.`,
     home: star.id,
     disposition: charter.disposition,
+    militarization: dispositionMilitarizationFloor(charter.disposition),
     lineage: parent?.lineage ?? "alien",
     drive: parent ? shipSpeed(sim, parent.id) : 120,
     founding: parent ? { parentId: parent.id, event } : { event },
@@ -2485,6 +2621,382 @@ function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
     }
   }
   return false;
+}
+
+/**
+ * Troops a staging port may embark while keeping its home-defence reserve
+ * (half its current garrison, floored) and never dropping the settlement
+ * below colony-viable population (crew for this review's waves included).
+ */
+function invasionBudget(star: Star): number {
+  const population = Number.isFinite(star.population) ? Math.max(0, star.population) : 0;
+  const troops = Math.min(
+    population,
+    Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
+  );
+  const reserve = Math.max(MIN_HOME_DEFENCE_RESERVE, troops * HOME_DEFENCE_RESERVE_FRACTION);
+  const byPop = Math.max(
+    0,
+    population - MIN_STAGING_POPULATION - crossingCrew * MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW,
+  );
+  return Math.max(0, Math.min(troops - reserve, byPop));
+}
+
+/**
+ * Send one invasion group from a single staging port: warship escorts first
+ * (stationed hulls, or build-and-launch when the port holds a surplus above
+ * the reserve floors), then troop-transport waves. Same origin for every
+ * hull means the same computed voyage, so escorts and transports launched
+ * together arrive in the same tick — and arrivals resolve warships first.
+ */
+function dispatchInvasionFrom(sim: Simulation, originSite: PortSite, target: Star) {
+  const origin = originSite.star;
+  let budget = invasionBudget(origin);
+  if (budget <= 1e-12) return;
+  const defensePoints = Number.isFinite(target.defense) ? Math.max(0, target.defense) : 0;
+  const capable = stationedHulls(target) > 0 || defensePoints > ORBITAL_BLOCKADE_THRESHOLD;
+  if (capable) {
+    for (let i = 0; i < ESCORT_WARSHIPS_PER_INVASION; i++) {
+      if (stationedHulls(origin) > 0) {
+        if (!dispatch(sim, origin.id, target.id, "warship", "autonomous").ok) break;
+        continue;
+      }
+      const terminal = originSite.terminal;
+      if (
+        terminal.inventory.metal + 1e-9 < WARSHIP_METAL_COST + WARSHIP_BUILD_METAL_RESERVE ||
+        terminal.inventory.fuel + 1e-9 < WARSHIP_FUEL_COST + WARSHIP_BUILD_FUEL_RESERVE
+      )
+        break;
+      if (!dispatch(sim, origin.id, target.id, "warship", "autonomous").ok) break;
+    }
+  }
+  for (let wave = 0; wave < MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW; wave++) {
+    const population = Number.isFinite(origin.population) ? Math.max(0, origin.population) : 0;
+    const stationed = Math.min(
+      population,
+      Number.isFinite(origin.troops) ? Math.max(0, origin.troops) : 0,
+    );
+    const amount = Math.min(TROOP_TRANSPORT_CAPACITY, budget, stationed);
+    if (amount <= 1e-12) break;
+    if (!launchTroopTransport(sim, origin.id, target.id, amount, "autonomous").ok) break;
+    budget -= amount;
+  }
+}
+
+function planInvasion(sim: Simulation, factionId: number, enemyId: number, ports: Map<number, PortSite[]>) {
+  const ownSites = ports.get(factionId) ?? [];
+  const enemySites = ports.get(enemyId) ?? [];
+  if (!ownSites.length || !enemySites.length) return;
+
+  // Reinforce existing beachheads first; only start a new landing when none exists.
+  const invasions = sim.stars.filter(
+    (star) => !star.destroyed && star.owner === enemyId && star.invasion?.factionId === factionId,
+  );
+  if (invasions.length) {
+    for (const target of invasions) {
+      const staging = ownSites
+        .filter(
+          (site) =>
+            travelYears(sim, site.star, target) <= diplomaticRangeYears
+            && invasionBudget(site.star) > 1e-12,
+        )
+        .sort(
+          (a, b) =>
+            distanceLY(a.star, target) - distanceLY(b.star, target)
+            || a.star.id.localeCompare(b.star.id),
+        )[0];
+      if (staging) dispatchInvasionFrom(sim, staging, target);
+    }
+    return;
+  }
+
+  // Otherwise the nearest enemy border system reachable from a staging port
+  // that can actually embark troops above its home-defence reserve.
+  let best: { origin: PortSite; destination: PortSite; years: number } | undefined;
+  for (const origin of ownSites) {
+    if (invasionBudget(origin.star) <= 1e-12) continue;
+    for (const destination of enemySites) {
+      const years = travelYears(sim, origin.star, destination.star);
+      if (years > diplomaticRangeYears) continue;
+      if (
+        !best
+        || years < best.years - 1e-9
+        || (Math.abs(years - best.years) <= 1e-9
+          && (origin.star.id.localeCompare(best.origin.star.id) < 0
+            || (origin.star.id === best.origin.star.id
+              && destination.star.id.localeCompare(best.destination.star.id) < 0)))
+      )
+        best = { origin, destination, years };
+    }
+  }
+  if (best) dispatchInvasionFrom(sim, best.origin, best.destination.star);
+}
+
+/** A port can spare a freighter's load while keeping the supply reserve floors. */
+function canSpareFreighter(terminal: Facility): boolean {
+  return (
+    terminal.inventory.food + 1e-9 >= freighterSupplies.food + SUPPLY_ORIGIN_FOOD_RESERVE
+    && terminal.inventory.fuel + 1e-9 >= freighterSupplies.fuel + SUPPLY_ORIGIN_FUEL_RESERVE
+    && terminal.inventory.metal + 1e-9 >= freighterSupplies.metal + SUPPLY_ORIGIN_METAL_RESERVE
+  );
+}
+
+function nearestForeignPortDistance(sim: Simulation, star: Star): number {
+  let nearest = Infinity;
+  for (const other of sim.stars) {
+    if (other.owner < 0 || other.owner === star.owner || other.destroyed) continue;
+    if (!operatingPort(other)) continue;
+    nearest = Math.min(nearest, distanceLY(star, other));
+  }
+  return nearest;
+}
+
+function planSupplyConvoys(sim: Simulation, ports: Map<number, PortSite[]>) {
+  for (const faction of sim.factions) {
+    const sites = ports.get(faction.id) ?? [];
+    if (!sites.length) continue;
+
+    // Beachheads first: one resupply freighter per starving invasion, from
+    // the nearest surplus port. Only in an active war — a truce beachhead is
+    // not autonomously resupplied into a new war.
+    const invasions = sim.stars.filter(
+      (star) =>
+        !star.destroyed
+        && star.owner >= 0
+        && star.owner !== faction.id
+        && star.invasion?.factionId === faction.id,
+    );
+    for (const target of invasions) {
+      const invasion = target.invasion!;
+      if (relationFor(sim, faction.id, target.owner)?.status !== "war") continue;
+      const needFood = invasion.troops * TROOP_FOOD_PER_YEAR * BEACHHEAD_SUPPLY_HORIZON_YEARS;
+      const needFuel = invasion.troops * TROOP_FUEL_PER_YEAR * BEACHHEAD_SUPPLY_HORIZON_YEARS;
+      if (invasion.supplies.food >= needFood && invasion.supplies.fuel >= needFuel) continue;
+      // One convoy already under way to this beachhead is enough per crossing.
+      if (sim.ships.some((s) => s.kind === "freighter" && s.owner === faction.id && s.destination === target.id)) continue;
+      const candidates = sites
+        .filter(
+          (site) =>
+            site.star.id !== target.id
+            && canSpareFreighter(site.terminal)
+            && travelYears(sim, site.star, target) <= diplomaticRangeYears,
+        )
+        .sort(
+          (a, b) =>
+            distanceLY(a.star, target) - distanceLY(b.star, target)
+            || a.star.id.localeCompare(b.star.id),
+        );
+      for (const candidate of candidates)
+        if (dispatchShip(sim, candidate.star.id, target.id, "freighter").ok) break;
+    }
+
+    // Own front ports: ordinary freighters from surplus ports, rear-most
+    // (farthest from any foreign port) preferred, nearest tender first.
+    const needyFront = sites
+      .filter((site) => isFrontierStar(sim, site.star))
+      .filter(
+        (site) =>
+          site.terminal.inventory.food < FRONT_PORT_FOOD_TARGET
+          || site.terminal.inventory.fuel < FRONT_PORT_FUEL_TARGET
+          || site.terminal.inventory.metal < FRONT_PORT_METAL_TARGET,
+      )
+      .sort(
+        (a, b) =>
+          a.terminal.inventory.food + a.terminal.inventory.fuel + a.terminal.inventory.metal
+            - (b.terminal.inventory.food + b.terminal.inventory.fuel + b.terminal.inventory.metal)
+          || a.star.id.localeCompare(b.star.id),
+      );
+    let sent = 0;
+    for (const destination of needyFront) {
+      if (sent >= SUPPLY_CONVOYS_PER_REVIEW) break;
+      // A front port with a supply freighter already inbound is not queued again.
+      if (sim.ships.some((s) => s.kind === "freighter" && s.owner === faction.id && s.destination === destination.star.id)) continue;
+      const candidates = sites
+        .filter(
+          (site) =>
+            site.star.id !== destination.star.id
+            && canSpareFreighter(site.terminal)
+            && travelYears(sim, site.star, destination.star) <= diplomaticRangeYears,
+        )
+        .sort(
+          (a, b) =>
+            nearestForeignPortDistance(sim, b.star) - nearestForeignPortDistance(sim, a.star)
+            || distanceLY(a.star, destination.star) - distanceLY(b.star, destination.star)
+            || a.star.id.localeCompare(b.star.id),
+        );
+      for (const candidate of candidates)
+        if (dispatchShip(sim, candidate.star.id, destination.star.id, "freighter").ok) {
+          sent++;
+          break;
+        }
+    }
+  }
+}
+
+/**
+ * The two-year war review, run inside the tick's fixed-step loop (see tick)
+ * independently of the 12-year autonomy review. Fully deterministic: it
+ * never draws from the seeded stream, so chunked and whole ticks agree.
+ *
+ * Phases: mobilize garrisons and build stationed hulls; judge war
+ * termination (exhaustion only — no timer) and reignition
+ * (grievance + pressure + militarization + fieldable force); decay
+ * militarization in genuine peace; then launch invasions and supply
+ * convoys under the statuses judged above.
+ */
+export function reviewWar(sim: Simulation) {
+  const ports = portsByFaction(sim);
+  const relationsByFaction = (factionId: number) =>
+    sim.relations.filter((relation) => relation.factions.includes(factionId));
+
+  // Mobilization and fleet building.
+  for (const faction of sim.factions) {
+    const sites = ports.get(faction.id) ?? [];
+    // Hulls are built at war — and at rivalry, as the deterrent that also keeps
+    // the port war-ready (a stationed hull needs no build supplies to launch).
+    const factionThreatened = relationsByFaction(faction.id).some(
+      (r) => r.status === "war" || r.status === "rivalry",
+    );
+    for (const site of sites) {
+      const star = site.star;
+      const cap = Math.max(0, star.population) * garrisonCapFraction(sim, faction, star);
+      const current = Math.min(
+        Math.max(0, star.population),
+        Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
+      );
+      const wanted = cap - current;
+      if (wanted > 1e-12) equipTroops(sim, star, wanted);
+      if (
+        factionThreatened
+        && isFrontierStar(sim, star)
+        && stationedHulls(star) < STATIONED_WARSHIP_CAP
+        && site.terminal.inventory.metal + 1e-9 >= WARSHIP_METAL_COST + WARSHIP_BUILD_METAL_RESERVE
+        && site.terminal.inventory.fuel + 1e-9 >= WARSHIP_FUEL_COST + WARSHIP_BUILD_FUEL_RESERVE
+      )
+        buildWarship(sim, star);
+    }
+  }
+
+  // Adjacent empires (a foreign port among a system's nearest neighbours)
+  // grind against each other even without a formal incident.
+  const frontierPairs = new Set<string>();
+  for (const sites of ports.values())
+    for (const site of sites)
+      for (const neighbour of nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT))
+        if (neighbour.owner >= 0 && neighbour.owner !== site.star.owner)
+          frontierPairs.add(
+            `${Math.min(site.star.owner, neighbour.owner)}-${Math.max(site.star.owner, neighbour.owner)}`,
+          );
+
+  // War termination and reignition.
+  for (const relation of sim.relations) {
+    const [firstId, secondId] = relation.factions;
+    const first = sim.factions[firstId];
+    const second = sim.factions[secondId];
+    if (!first || !second) continue;
+    const pair = `${first.name} and ${second.name}`;
+    if (relation.status === "war") {
+      const firstForce = fieldableForce(sim, firstId);
+      const secondForce = fieldableForce(sim, secondId);
+      relation.stalemateReviews = firstForce.canField && secondForce.canField
+        ? 0
+        : (Number.isFinite(relation.stalemateReviews) ? Math.max(0, relation.stalemateReviews) : 0) + 1;
+      if (relation.stalemateReviews >= EXHAUSTION_REVIEWS_REQUIRED)
+        changeRelation(
+          sim,
+          relation,
+          "truce",
+          `${pair} agreed to a ${EXHAUSTION_TRUCE_YEARS}-year armistice after ${relation.battles} resolved ${relation.battles === 1 ? "battle" : "battles"} left at least one side unable to field forces. The grievances that started the war remain.`,
+          relation.lastIncident?.starId ?? relation.ports?.[0],
+        );
+      continue;
+    }
+
+    if (
+      (relation.status === "accord" || relation.status === "rivalry" || relation.status === "truce")
+      && frontierPairs.has(`${firstId}-${secondId}`)
+    )
+      relation.pressure = Math.max(0, Number.isFinite(relation.pressure) ? relation.pressure : 0)
+        + BORDER_PRESSURE_PER_REVIEW;
+
+    // Grievance decays slowly only in a quiet truce/accord with no fresh incident.
+    const freshIncident = relation.lastIncident
+      && sim.year - relation.lastIncident.year < WAR_REVIEW_INTERVAL_YEARS;
+    if (
+      (relation.status === "truce" || relation.status === "accord")
+      && relation.grievance > 0
+      && !freshIncident
+    )
+      relation.grievance = Math.max(0, relation.grievance - GRIEVANCE_DECAY_PER_REVIEW);
+
+    if (
+      relation.status !== "truce"
+      && relation.status !== "accord"
+      && relation.status !== "rivalry"
+    )
+      continue;
+    if (relation.status === "truce" && sim.year - relation.sinceYear < EXHAUSTION_TRUCE_YEARS)
+      continue;
+    let aggressor: Faction | undefined;
+    let defender: Faction | undefined;
+    let bestScore = REIGNITION_SCORE_THRESHOLD;
+    for (const candidateId of [firstId, secondId]) {
+      const candidate = sim.factions[candidateId];
+      const other = sim.factions[candidateId === firstId ? secondId : firstId];
+      if (!candidate || !other) continue;
+      if (!fieldableForce(sim, candidateId).canField) continue;
+      const ownSites = ports.get(candidateId) ?? [];
+      const enemySites = ports.get(other.id) ?? [];
+      const reachable = ownSites.some((own) =>
+        enemySites.some(
+          (enemy) => travelYears(sim, own.star, enemy.star) <= diplomaticRangeYears,
+        ),
+      );
+      if (!reachable) continue;
+      const score =
+        Math.max(0, Number.isFinite(relation.grievance) ? relation.grievance : 0)
+        + Math.max(0, relation.pressure) * REIGNITION_PRESSURE_WEIGHT
+        + factionMilitarization(sim, candidateId) * REIGNITION_MILITARIZATION_WEIGHT;
+      if (score >= bestScore) {
+        bestScore = score;
+        aggressor = candidate;
+        defender = other;
+      }
+    }
+    if (aggressor && defender) {
+      const renewed = relation.status === "truce" || relation.grievance > 0;
+      changeRelation(
+        sim,
+        relation,
+        "war",
+        `${aggressor.name} ${renewed ? "renewed war" : "declared war"} against ${defender.name}: ${
+          renewed
+            ? `${Math.round(relation.grievance)} grievances and unresolved border pressure outweighed the armistice.`
+            : `years of unresolved border pressure turned rivalry into war.`
+        }`,
+        relation.lastIncident?.starId ?? relation.ports?.[0],
+      );
+    }
+  }
+
+  // Militarization decays toward the disposition floor only in genuine peace.
+  for (const faction of sim.factions) {
+    if (relationsByFaction(faction.id).some((r) => r.status === "war")) continue;
+    const floor = dispositionMilitarizationFloor(faction.disposition);
+    const current = factionMilitarization(sim, faction.id);
+    if (current > floor)
+      faction.militarization = Math.max(floor, current - MILITARIZATION_DECAY_PER_REVIEW);
+  }
+
+  // Invasions and supply, under the statuses judged above.
+  for (const faction of sim.factions) {
+    const enemyIds = relationsByFaction(faction.id)
+      .filter((relation) => relation.status === "war")
+      .map((relation) => (relation.factions[0] === faction.id ? relation.factions[1] : relation.factions[0]))
+      .sort((a, b) => a - b);
+    for (const enemyId of enemyIds) planInvasion(sim, faction.id, enemyId, ports);
+  }
+  planSupplyConvoys(sim, ports);
 }
 
 function autonomy(sim: Simulation) {
@@ -2628,6 +3140,10 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
     if (autoPropulsion && !sim.research.active) {
       const next = nextPropulsionTech(sim);
       if (next) queueResearch(sim, next.id);
+    }
+    if (sim.year + 1e-8 >= sim.nextWarReview) {
+      reviewWar(sim);
+      sim.nextWarReview += WAR_REVIEW_INTERVAL_YEARS;
     }
     if (sim.year + 1e-8 >= sim.nextAutonomy) {
       autonomy(sim);
@@ -2816,7 +3332,13 @@ export function migrateSimulation(value: unknown): Simulation | null {
     addOuterBeacons(sim);
   }
   if (sim.stars.length < PRIMARY_SYSTEM_COUNT) return null;
-  for (const faction of sim.factions) faction.lineage ??= "human";
+  for (const faction of sim.factions) {
+    faction.lineage ??= "human";
+    // Militarization: older saves start at their disposition floor — no invented history.
+    faction.militarization = Number.isFinite(faction.militarization)
+      ? Math.min(1, Math.max(0, faction.militarization))
+      : dispositionMilitarizationFloor(faction.disposition);
+  }
   for (const star of sim.stars) {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
       return null;
@@ -2930,6 +3452,19 @@ export function migrateSimulation(value: unknown): Simulation | null {
   sim.civilianWarDeaths = Number.isFinite(sim.civilianWarDeaths)
     ? Math.max(0, sim.civilianWarDeaths)
     : 0;
+  if (Array.isArray(sim.relations)) {
+    for (const relation of sim.relations) {
+      relation.grievance = Number.isFinite(relation.grievance)
+        ? Math.max(0, relation.grievance)
+        : 0;
+      relation.stalemateReviews = Number.isFinite(relation.stalemateReviews)
+        ? Math.max(0, relation.stalemateReviews)
+        : 0;
+    }
+  }
+  sim.nextWarReview = Number.isFinite(sim.nextWarReview)
+    ? sim.nextWarReview
+    : sim.year + WAR_REVIEW_INTERVAL_YEARS;
   sim.version = SIMULATION_VERSION;
   sim.techs = technologies();
   return sim;

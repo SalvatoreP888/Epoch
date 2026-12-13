@@ -16,10 +16,27 @@ import {
   type Simulation,
   type Star,
 } from "./sim";
-import { relationFor } from "./diplomacy";
+import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
 import {
   buildWarship,
   consumeMilitarySupplies,
+  equipTroops,
+  EXHAUSTION_TRUCE_YEARS,
+  fieldableForce,
+  garrisonCapFraction,
+  GRIEVANCE_PER_CAPTURE,
+  MILITARIZATION_PER_CAPTURE,
+  MILITARIZATION_PER_GROUND_BATTLE_YEAR,
+  MILITARIZATION_PER_ORBITAL_BATTLE,
+  MOBILIZATION_MAX_FRACTION,
+  MOBILIZATION_PEACE_FRACTION,
+  MOBILIZATION_SUPPLY_HORIZON_YEARS,
+  MOBILIZATION_WAR_BASE_FRACTION,
+  nearestNeighbourSystems,
+  reviewWar,
+  TROOP_EQUIPMENT_METAL_PER_UNIT,
+  WARSHIP_BUILD_FUEL_RESERVE,
+  WARSHIP_BUILD_METAL_RESERVE,
   consumeTransportSupplies,
   dispatchTroops,
   ORBITAL_BLOCKADE_THRESHOLD,
@@ -1272,4 +1289,467 @@ test("ground capture destroys the former owner's stationed hulls", () => {
   near(sol.troops, 0.1 - invaderLoss);
   assert.ok(sol.troops > 0, "survivors garrison the captured world");
   assertMaterials(sim);
+});
+
+// --- Task 4: mobilization, supply convoys, endless-war evolution ---
+
+test("nearestNeighbourSystems orders by distance and excludes self/destroyed", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const nearStar = sim.stars[1];
+  const farStar = sim.stars[2];
+  const deadStar = sim.stars[3];
+  Object.assign(sol, { x: 0, y: 0 });
+  Object.assign(nearStar, { x: 0.02, y: 0 });
+  Object.assign(farStar, { x: 0.1, y: 0 });
+  Object.assign(deadStar, { x: 0.01, y: 0 });
+  deadStar.destroyed = true;
+
+  const neighbours = nearestNeighbourSystems(sim, sol, 2);
+  assert.equal(neighbours.length, 2);
+  assert.equal(neighbours[0].id, nearStar.id);
+  assert.equal(neighbours[1].id, farStar.id);
+  assert.ok(!neighbours.includes(sol));
+  assert.equal(nearestNeighbourSystems(sim, sol, 0).length, 0);
+});
+
+test("equipTroops spends equipment metal, respects the civilian reserve and supply horizons", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 10;
+  sol.troops = 0;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const port = portOf(sol);
+  const metalBefore = port.inventory.metal;
+  const consumedBefore = sim.ledger.consumed.metal;
+
+  assert.ok(equipTroops(sim, sol, 0.2).ok);
+  near(sol.troops, 0.2);
+  near(sol.population, 10, 0);
+  near(port.inventory.metal, metalBefore - 0.2 * TROOP_EQUIPMENT_METAL_PER_UNIT);
+  near(sim.ledger.consumed.metal - consumedBefore, 0.2 * TROOP_EQUIPMENT_METAL_PER_UNIT);
+
+  // The civilian reserve is never raised below: 0.05 people keeps 0.01 behind.
+  const small = createSimulation();
+  const smallSol = small.stars[0];
+  smallSol.population = 0.05;
+  smallSol.troops = 0;
+  stockPort(small, smallSol, { food: 100000, fuel: 100000, metal: 100000 });
+  assert.ok(equipTroops(small, smallSol, 10).ok);
+  near(smallSol.troops, 0.04, 1e-9);
+  near(smallSol.population, 0.05, 0);
+
+  // Equipment metal (plus upkeep metal over the horizon) bounds the raise.
+  const metalBound = createSimulation();
+  const metalSol = metalBound.stars[0];
+  metalSol.population = 10;
+  metalSol.troops = 0;
+  const metalPort = portOf(metalSol);
+  for (const r of RESOURCES) {
+    metalBound.ledger.consumed[r] += metalPort.inventory[r];
+    metalPort.inventory[r] = 0;
+  }
+  const perUnitMetal = TROOP_EQUIPMENT_METAL_PER_UNIT + TROOP_METAL_PER_YEAR * MOBILIZATION_SUPPLY_HORIZON_YEARS;
+  metalPort.inventory.metal = perUnitMetal * 0.1;
+  metalPort.inventory.food = 100000;
+  metalPort.inventory.fuel = 100000;
+  metalBound.ledger.initial.metal += perUnitMetal * 0.1;
+  metalBound.ledger.initial.food += 100000;
+  metalBound.ledger.initial.fuel += 100000;
+  assert.ok(equipTroops(metalBound, metalSol, 0.5).ok);
+  near(metalSol.troops, 0.1, 1e-9);
+
+  // Food reserves bound the raise the same way.
+  const foodBound = createSimulation();
+  const foodSol = foodBound.stars[0];
+  foodSol.population = 10;
+  foodSol.troops = 0;
+  const foodPort = portOf(foodSol);
+  for (const r of RESOURCES) {
+    foodBound.ledger.consumed[r] += foodPort.inventory[r];
+    foodPort.inventory[r] = 0;
+  }
+  foodPort.inventory.food = TROOP_FOOD_PER_YEAR * MOBILIZATION_SUPPLY_HORIZON_YEARS * 0.1;
+  foodPort.inventory.fuel = 100000;
+  foodPort.inventory.metal = 100000;
+  foodBound.ledger.initial.food += foodPort.inventory.food;
+  foodBound.ledger.initial.fuel += 100000;
+  foodBound.ledger.initial.metal += 100000;
+  assert.ok(equipTroops(foodBound, foodSol, 0.5).ok);
+  near(foodSol.troops, 0.1, 1e-9);
+
+  // With no equipment metal nobody is raised and nothing is spent.
+  const dry = createSimulation();
+  const drySol = dry.stars[0];
+  drySol.population = 10;
+  drySol.troops = 0;
+  const dryPort = portOf(drySol);
+  for (const r of RESOURCES) {
+    dry.ledger.consumed[r] += dryPort.inventory[r];
+    dryPort.inventory[r] = 0;
+  }
+  assert.equal(equipTroops(dry, drySol, 0.1).ok, false);
+  near(drySol.troops, 0, 0);
+  assertMaterials(dry);
+  assertMaterials(sim);
+});
+
+test("reviewWar mobilizes to the peace cap and higher war caps on the frontier", () => {
+  const peace = createSimulation();
+  peace.nextAutonomy = Infinity;
+  const sol = peace.stars[0];
+  sol.population = 100;
+  sol.troops = 0;
+  stockPort(peace, sol, { food: 1000000, fuel: 1000000, metal: 1000000 });
+  assert.equal(garrisonCapFraction(peace, peace.factions[0], sol), MOBILIZATION_PEACE_FRACTION);
+  reviewWar(peace);
+  near(sol.troops, 100 * MOBILIZATION_PEACE_FRACTION, 1e-9);
+  assertMaterials(peace);
+
+  const war = createSimulation();
+  war.nextAutonomy = Infinity;
+  const warSol = war.stars[0];
+  const rival = war.stars[1];
+  moveNearSol(war, rival);
+  assert.ok(intervene(war, rival.id, "seed").ok);
+  rival.defense = 0;
+  rival.warships = 0;
+  const relation = relationFor(war, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = war.year;
+  warSol.population = 100;
+  warSol.troops = 0;
+  stockPort(war, warSol, { food: 1000000, fuel: 1000000, metal: 1000000 });
+  const expectedFraction = MOBILIZATION_WAR_BASE_FRACTION
+    + war.factions[0].militarization * (MOBILIZATION_MAX_FRACTION - MOBILIZATION_WAR_BASE_FRACTION);
+  assert.ok(expectedFraction > MOBILIZATION_PEACE_FRACTION);
+  assert.ok(expectedFraction <= MOBILIZATION_MAX_FRACTION);
+  near(garrisonCapFraction(war, war.factions[0], warSol), expectedFraction, 1e-12);
+  reviewWar(war);
+  // The same review also embarks invasion waves from Sol; stationed plus embarked equals the equipped cap.
+  const embarked = war.ships
+    .filter((s) => s.owner === 0 && s.kind === "troopTransport")
+    .reduce((n, s) => n + (s.troops ?? 0), 0);
+  near(warSol.troops + embarked, 100 * expectedFraction, 1e-9);
+  assert.ok(warSol.troops <= 100 * MOBILIZATION_MAX_FRACTION + 1e-9, "hard mobilization cap");
+  // A frontier port with a metal/fuel surplus above the reserve floors builds a hull;
+  // the same review may dispatch it as an invasion escort, so count hulls in flight too.
+  const solHulls = warSol.warships + war.ships.filter((s) => s.owner === 0 && s.kind === "warship" && s.origin === warSol.id).length;
+  assert.ok(solHulls >= 1, "frontier port built a warship hull from its surplus");
+  assertMaterials(war);
+});
+
+test("the invasion planner never embarks a settlement below colony-viable population", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  // A tiny colony garrison: embarking waves would drain it under 0.21 people.
+  sol.population = 0.2;
+  sol.troops = 0.05;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  rival.defense = 0;
+  reviewWar(sim);
+  assert.equal(
+    sim.ships.filter((s) => s.kind === "troopTransport" && s.origin === sol.id).length,
+    0,
+    "no invasion waves leave a sub-viable staging port",
+  );
+  near(sol.population, 0.2, 0);
+});
+
+test("reviewWar runs from tick every two years independently of autonomy", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  assert.equal(sim.nextWarReview, sim.year + 2);
+  const sol = sim.stars[0];
+  sol.population = 100;
+  sol.troops = 0;
+  stockPort(sim, sol, { food: 1000000, fuel: 1000000, metal: 1000000 });
+  tick(sim, 2);
+  near(sim.year, 2202, 1e-9);
+  assert.ok(sol.troops > 0, "the two-year war review mobilized inside tick");
+  assert.ok(sim.nextWarReview > sim.year);
+  assertMaterials(sim);
+});
+
+test("freighters may supply a friendly beachhead but no other enemy world", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+
+  // No beachhead yet: an enemy freighter is refused at dispatch.
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const shipsBefore = sim.ships.length;
+  assert.equal(dispatchShip(sim, sol.id, rival.id, "freighter").ok, false);
+  assert.equal(sim.ships.length, shipsBefore);
+
+  emptyStar(sim, rival);
+  rival.population = 10;
+  rival.troops = 0.05;
+  rival.defense = 0;
+  rival.warships = 0;
+  stockPort(sim, rival, { food: 10000, fuel: 10000, metal: 10000 });
+  rival.invasion = {
+    factionId: 0,
+    troops: 0.05,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  const suppliesBefore = { ...rival.invasion.supplies };
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "freighter").ok, "beachhead supply dispatch");
+  const ship = sim.ships.at(-1)!;
+  const cargo = { ...ship.cargo };
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+
+  assert.equal(sim.ships.includes(ship), false, "freighter delivered to the beachhead");
+  assert.equal(rival.invasion?.factionId, 0);
+  // One 0.1y ground-battle upkeep step is drawn, then the freighter cargo lands in invasion supplies.
+  near(rival.invasion!.supplies.food, suppliesBefore.food - 0.05 * TROOP_FOOD_PER_YEAR * 0.1 + cargo.food, 1e-6);
+  near(rival.invasion!.supplies.fuel, suppliesBefore.fuel - 0.05 * TROOP_FUEL_PER_YEAR * 0.1 + cargo.fuel, 1e-6);
+  near(rival.invasion!.supplies.metal, suppliesBefore.metal - 0.05 * TROOP_METAL_PER_YEAR * 0.1 + cargo.metal, 1e-6);
+  assertMaterials(sim);
+});
+
+test("a blockaded beachhead freighter diverts home with its cargo preserved", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  emptyStar(sim, rival);
+  rival.population = 10;
+  rival.troops = 0.05;
+  rival.defense = 50;
+  rival.warships = 1;
+  stockPort(sim, rival, { food: 10000, fuel: 10000, metal: 10000 });
+  rival.invasion = {
+    factionId: 0,
+    troops: 0.05,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "freighter").ok);
+  const ship = sim.ships.at(-1)!;
+  const cargo = { ...ship.cargo };
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+
+  assert.ok(sim.ships.includes(ship), "blockaded freighter turns for home");
+  assert.equal(ship.destination, sol.id);
+  assert.deepEqual(ship.cargo, cargo);
+  assertMaterials(sim);
+});
+
+test("reviewWar sends supply freighters to front ports and friendly beachheads", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const front = sim.stars[2];
+  const enemy = sim.stars[1];
+  assert.ok(intervene(sim, enemy.id, "seed").ok);
+  assert.ok(intervene(sim, front.id, "seed").ok);
+  // Reassign the second seeded port to the Terrans: a front port between Sol and the enemy.
+  front.owner = 0;
+  assert.ok(front.facilities.find((f) => f.kind === "port"), "fixture front port exists");
+  Object.assign(sol, { x: 0, y: 0 });
+  Object.assign(front, { x: 0.02, y: 0 });
+  Object.assign(enemy, { x: 0.04, y: 0 });
+  front.population = 5;
+  front.troops = 0;
+  const frontPort = portOf(front);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += frontPort.inventory[r];
+    frontPort.inventory[r] = 0;
+  }
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  sim.factions[0].militarization = 0.3;
+  const relation = relationFor(sim, 0, enemy.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+
+  reviewWar(sim);
+  assert.ok(
+    sim.ships.some((s) => s.kind === "freighter" && s.owner === 0 && s.destination === front.id),
+    "surplus rear port sends a freighter to the needy front port",
+  );
+  assertMaterials(sim);
+});
+
+test("capture adds grievance to the victim and militarization rises in battle", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = sim.factions.length - 1;
+  const relation = relationFor(sim, 0, invaderId)!;
+  relation.status = "war";
+  const victimMilBefore = sim.factions[0].militarization;
+  const invaderMilBefore = sim.factions[invaderId].militarization;
+
+  sol.population = 10;
+  sol.troops = 0.01;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 100000, fuel: 100000, food: 100000, science: 0 },
+  };
+  sim.ledger.initial.metal += 100000;
+  sim.ledger.initial.fuel += 100000;
+  sim.ledger.initial.food += 100000;
+
+  resolveGroundBattle(sim, sol, 1);
+
+  assert.equal(sol.owner, invaderId);
+  near(relation.grievance, GRIEVANCE_PER_CAPTURE, 1e-9);
+  assert.ok(
+    sim.factions[invaderId].militarization >= invaderMilBefore + MILITARIZATION_PER_CAPTURE + MILITARIZATION_PER_GROUND_BATTLE_YEAR - 1e-12,
+    "capturer militarizes from the ground battle and the capture",
+  );
+  assert.ok(
+    sim.factions[0].militarization >= victimMilBefore + MILITARIZATION_PER_GROUND_BATTLE_YEAR - 1e-12,
+    "defender militarizes from taking battle losses",
+  );
+
+  // Orbital battles ratchet both belligerents too (one call, one increment each).
+  const orbital = createSimulation();
+  const target = orbital.stars[1];
+  assert.ok(intervene(orbital, target.id, "seed").ok);
+  const attackerBefore = orbital.factions[0].militarization;
+  const defenderBefore = orbital.factions[target.owner].militarization;
+  resolveOrbitalBattle(orbital, target, 0, 1);
+  near(orbital.factions[0].militarization, Math.min(1, attackerBefore + MILITARIZATION_PER_ORBITAL_BATTLE), 1e-12);
+  near(orbital.factions[target.owner].militarization, Math.min(1, defenderBefore + MILITARIZATION_PER_ORBITAL_BATTLE), 1e-12);
+});
+
+function drainFaction(sim: Simulation, factionId: number) {
+  for (const star of sim.stars) {
+    if (star.owner !== factionId) continue;
+    star.troops = 0;
+    star.warships = 0;
+    star.population = 0.01;
+    emptyStar(sim, star);
+  }
+  for (const ship of sim.ships.filter((s) => s.owner === factionId)) {
+    for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+    sim.troopsLost += Math.max(0, (ship.troops ?? 0));
+  }
+  sim.ships = sim.ships.filter((s) => s.owner !== factionId);
+}
+
+test("war has no timer truce: exhaustion alone ends it and grievance can reignite it", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const enemyId = rival.owner;
+  const relation = relationFor(sim, 0, enemyId)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year - 100;
+  relation.battles = 10;
+  relation.grievance = 60;
+  sol.population = 100;
+  sol.troops = 1;
+  rival.population = 150;
+  rival.troops = 1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  stockPort(sim, rival, { food: 100000, fuel: 100000, metal: 100000 });
+
+  // A 100-year-old war with 10 battles does not end on a timer while both sides can fight.
+  reviewWar(sim);
+  assert.equal(relation.status, "war");
+  sim.nextAutonomy = sim.year;
+  tick(sim, 0.1);
+  assert.equal(relation.status, "war", "diplomacy review imposes no timed truce");
+  assert.ok(fieldableForce(sim, 0).canField);
+  assert.ok(fieldableForce(sim, enemyId).canField);
+
+  // Drain one side completely: repeated reviews with no fieldable force force an armistice.
+  drainFaction(sim, enemyId);
+  for (let i = 0; i < 3; i++) reviewWar(sim);
+  assert.equal(relation.status, "truce");
+  assert.equal(relation.pressure, 0, "truce clears pressure, as before");
+  near(relation.grievance, 60, 1e-9, "grievance is retained through the truce");
+
+  // Rebuild the drained side, let the truce age out, and grievance reignites the war.
+  rival.population = 150;
+  rival.troops = 1;
+  stockPort(sim, rival, { food: 100000, fuel: 100000, metal: 100000 });
+  sol.troops = 1;
+  sim.factions[0].militarization = 0.8;
+  relation.pressure = 8;
+  relation.sinceYear = sim.year - EXHAUSTION_TRUCE_YEARS;
+  reviewWar(sim);
+  assert.equal(relation.status, "war", "grievance + pressure + militarization + force reignites war");
+  assertMaterials(sim);
+});
+
+test("grievance decays only in truce or accord, one step per war review", () => {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "accord";
+  relation.sinceYear = sim.year - 20;
+  relation.grievance = 10;
+  reviewWar(sim);
+  near(relation.grievance, 9);
+});
+
+test("militarization defaults follow disposition and migrate into older saves", () => {
+  const sim = createSimulation(7);
+  assert.equal(sim.factions[0].militarization, dispositionMilitarizationFloor("Expansionist"));
+  assert.equal(sim.nextWarReview, sim.year + 2);
+  assert.ok(intervene(sim, sim.stars[1].id, "seed").ok);
+  const seeded = sim.factions[1];
+  assert.equal(seeded.militarization, dispositionMilitarizationFloor(seeded.disposition));
+
+  const legacy = JSON.parse(saveSimulation(sim));
+  for (const faction of legacy.factions) delete faction.militarization;
+  for (const relation of legacy.relations) {
+    delete relation.grievance;
+    delete relation.stalemateReviews;
+  }
+  delete legacy.nextWarReview;
+  const loaded = loadSimulation(JSON.stringify(legacy))!;
+  assert.ok(loaded);
+  assert.equal(loaded.factions[0].militarization, dispositionMilitarizationFloor("Expansionist"));
+  assert.equal(loaded.factions[1].militarization, dispositionMilitarizationFloor(loaded.factions[1].disposition));
+  for (const relation of loaded.relations) {
+    assert.equal(relation.grievance, 0);
+    assert.equal(relation.stalemateReviews, 0);
+  }
+  assert.equal(loaded.nextWarReview, loaded.year + 2);
+  // Reserve floors used by the fleet planner are named and positive.
+  assert.ok(WARSHIP_BUILD_METAL_RESERVE > 0);
+  assert.ok(WARSHIP_BUILD_FUEL_RESERVE > 0);
 });

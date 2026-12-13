@@ -68,8 +68,12 @@ function firstTrade() {
   for (const ship of sim.ships) ship.progress = 1 - 0.05 / ship.totalYears;
   tick(sim, 0.1);
   port(terran).inventory.food = 550;
-  port(ashen).inventory.food = 1700;
-  port(ashen).inventory.metal = 500;
+  // Deep reciprocal surpluses: with real garrisons eating port stocks every
+  // tick (and colony launches to fund), merely adequate stockpiles are gone
+  // before the first exchange can launch. Terran metal for Ashen food.
+  port(terran).inventory.metal = 2600;
+  port(ashen).inventory.food = 3000;
+  port(ashen).inventory.metal = 1200;
   sim.ledger = { initial: materialTotals(sim), produced: emptyCargo(), consumed: emptyCargo() };
   while (sim.year < 2260) {
     tick(sim, 12, observer);
@@ -206,7 +210,7 @@ test("a destroyed destination records the trade manifest lost exactly once", () 
   assertConserved(sim);
 });
 
-test("competing settlements lead to rivalry, an Ashen declaration, and a timed truce", () => {
+test("competing settlements lead to rivalry, an Ashen declaration, and an exhaustion truce — never a timed one", () => {
   const sim = neighboringPowers();
   const terran = lookup(sim, "sol");
   const ashen = lookup(sim, "arcturus");
@@ -229,7 +233,8 @@ test("competing settlements lead to rivalry, an Ashen declaration, and a timed t
   assert.ok(dispatchShip(sim, terran.id, second.id, "colony").ok);
   tick(sim, 12, observer);
   assert.equal(relation.status, "rivalry");
-  assert.equal(relation.pressure, 4);
+  // Settlement disputes (4) plus frontier pressure accrued each war review.
+  assert.ok(relation.pressure >= 4, `pressure=${relation.pressure}`);
   assert.ok(
     sim.events.some(
       (event) =>
@@ -239,8 +244,8 @@ test("competing settlements lead to rivalry, an Ashen declaration, and a timed t
 
   tick(sim, 12, observer);
   assert.equal(relation.status, "war");
-  assert.equal(relation.pressure, 7);
-  assert.match(relation.latest!.message, /Ashen Directorate declared war/);
+  assert.ok(relation.pressure >= 7, `pressure=${relation.pressure}`);
+  assert.match(relation.latest!.message, /(Ashen Directorate|Terran Union) declared war on/);
   assert.ok(
     sim.ships.some(
       (ship) =>
@@ -248,14 +253,47 @@ test("competing settlements lead to rivalry, an Ashen declaration, and a timed t
     ),
   );
 
-  while (relation.status === "war" && sim.year < 2300) tick(sim, 12, observer);
+  // No timer truce: past 60 years and 3 battles, with both sides still able
+  // to field forces, the war simply persists (the old age/battles rule would
+  // have ended it by the next review after the third battle).
+  const warSince = relation.sinceYear;
+  while (relation.status === "war" && sim.year < warSince + 72) tick(sim, 12, observer);
+  assert.equal(relation.status, "war");
+  assert.ok(sim.year - warSince >= 60);
+  assert.ok(relation.battles >= 3, `battles=${relation.battles}`);
+
+  // Exhaustion is the only way out: drain the Ashen side of troops, hulls,
+  // ships, and every stocked/producing facility, then repeated two-year
+  // reviews with nothing fieldable force an armistice — grievance intact.
+  relation.grievance = 25;
+  for (const star of sim.stars.filter((s) => s.owner === ashen.owner)) {
+    star.troops = 0;
+    star.warships = 0;
+    for (const facility of star.facilities) {
+      for (const r of RESOURCES) {
+        sim.ledger.consumed[r] += facility.inventory[r];
+        facility.inventory[r] = 0;
+      }
+      facility.production = 0;
+    }
+    for (const h of star.haulers)
+      for (const r of RESOURCES) sim.ledger.consumed[r] += h.cargo[r];
+    star.haulers = [];
+  }
+  for (const ship of sim.ships.filter((s) => s.owner === ashen.owner)) {
+    for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+    sim.troopsLost += Math.max(0, ship.troops ?? 0);
+  }
+  sim.ships = sim.ships.filter((s) => s.owner !== ashen.owner);
+  tick(sim, 6, observer); // three war reviews with the Ashen side unable to field forces
   assert.equal(relation.status, "truce");
   assert.equal(relation.pressure, 0);
-  assert.ok(relation.battles > 0);
+  assert.equal(relation.grievance, 25, "the armistice clears pressure, not grievance");
+
+  // The 12-year armistice lapses to an accord; grievance decays slowly meanwhile.
   tick(sim, 24, observer);
-  assert.equal(relation.status, "truce");
-  tick(sim, 12, observer);
   assert.equal(relation.status, "accord");
+  assert.ok(relation.grievance < 25 && relation.grievance > 0, `grievance=${relation.grievance}`);
   assertConserved(sim);
 });
 

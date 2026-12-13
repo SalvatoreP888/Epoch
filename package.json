@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000",
     "build": "tsc -b && vite build",
-    "test": "node --import tsx --test src/sim.test.ts src/planetary.test.ts src/diplomacy.test.ts src/history.test.ts src/war.test.ts"
+    "test": "node --import tsx --test src/sim.test.ts src/planetary.test.ts src/diplomacy.test.ts src/history.test.ts src/war.test.ts src/war-longrun.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

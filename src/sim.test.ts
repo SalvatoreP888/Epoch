@@ -70,11 +70,14 @@ function assertMaterials(sim: Simulation) {
   const result = dispatchShip(sim, "sol", dest.id);
   assert.ok(result.ok);
   assert.equal(port.inventory.metal, beforePort - 100);
-  assert.deepEqual(
-    materialTotals(sim),
-    before,
-    "Loading a ship must only transfer existing resources",
-  );
+  // Cargo moves from the facility sum to the ship sum, reordering floating-point
+  // addition; conservation holds to rounding error, not bit-for-bit.
+  const afterTotals = materialTotals(sim);
+  for (const r of RESOURCES)
+    assert.ok(
+      Math.abs(afterTotals[r] - before[r]) < 1e-9,
+      `Loading a ship must only transfer existing resources (${r})`,
+    );
   assertMaterials(sim);
   const ship = sim.ships.at(-1)!;
   assert.ok(Math.abs(ship.totalYears - 21.2) < 1e-7, "Nearby trips use the starting drive");
