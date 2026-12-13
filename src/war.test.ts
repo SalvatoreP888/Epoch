@@ -4,6 +4,7 @@ import {
   createSimulation,
   dispatchShip,
   emptyCargo,
+  getStats,
   intervene,
   loadSimulation,
   materialTotals,
@@ -22,6 +23,8 @@ import {
   consumeMilitarySupplies,
   equipTroops,
   EXHAUSTION_TRUCE_YEARS,
+  factionMilitaryTotals,
+  frontlinePairs,
   FIELDABLE_MIN_TROOPS,
   fieldableForce,
   garrisonCapFraction,
@@ -1816,4 +1819,173 @@ test("militarization defaults follow disposition and migrate into older saves", 
   // Reserve floors used by the fleet planner are named and positive.
   assert.ok(WARSHIP_BUILD_METAL_RESERVE > 0);
   assert.ok(WARSHIP_BUILD_FUEL_RESERVE > 0);
+});
+
+// --- Task 5: frontline pairs, war totals, chronicled counts ---
+
+test("frontlinePairs returns deduped war pairs between neighbouring opposing systems", () => {
+  const sim = createSimulation();
+  const a = sim.stars[1];
+  const b = sim.stars[2];
+  assert.ok(intervene(sim, a.id, "seed").ok);
+  assert.ok(intervene(sim, b.id, "seed").ok);
+  // Park A and B alone at the origin; every other system sits far away, so
+  // each is unambiguously in the other's nearest neighbourhood.
+  sim.stars.forEach((s, i) => {
+    if (s !== a && s !== b) {
+      s.x = 100 + i * 10;
+      s.y = 100;
+    }
+  });
+  a.x = 0;
+  a.y = 0;
+  b.x = 0.001;
+  b.y = 0;
+  const relation = relationFor(sim, a.owner, b.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+
+  const pairs = frontlinePairs(sim);
+  assert.equal(pairs.length, 1, "one deduped front between the neighbours");
+  assert.deepEqual(new Set(pairs[0].map((s) => s.id)), new Set([a.id, b.id]));
+  assert.ok(pairs[0][0].owner !== pairs[0][1].owner);
+
+  relation.status = "truce";
+  assert.equal(frontlinePairs(sim).length, 0, "no front without war");
+
+  relation.status = "war";
+  b.destroyed = true;
+  assert.equal(frontlinePairs(sim).length, 0, "destroyed systems have no front");
+  b.destroyed = false;
+
+  b.owner = a.owner;
+  assert.equal(frontlinePairs(sim).length, 0, "same-owner neighbours are not a front");
+  b.owner = -1;
+  assert.equal(frontlinePairs(sim).length, 0, "unclaimed systems have no front");
+});
+
+test("factionMilitaryTotals counts garrison, invasion, embarked troops and hulls in one pass", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const { sol, rival } = launchEnemyTransport(sim, 0.1); // 0.1 troops now aboard ship
+  sol.troops = 0.06;
+  sol.warships = 3;
+  rival.invasion = { factionId: 0, troops: 0.04, supplies: emptyCargo() };
+
+  const before = factionMilitaryTotals(sim, 0);
+  near(before.garrisonTroops, 0.06);
+  near(before.invasionTroops, 0.04);
+  near(before.embarkedTroops, 0.1);
+  near(before.totalTroops, 0.2);
+  assert.equal(before.stationedWarships, 3);
+  assert.equal(before.warshipsInFlight, 0);
+  assert.equal(before.totalWarships, 3);
+
+  // Dispatching a warship consumes a stationed hull and puts it in flight.
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const after = factionMilitaryTotals(sim, 0);
+  assert.equal(after.stationedWarships, 2);
+  assert.equal(after.warshipsInFlight, 1);
+  assert.equal(after.totalWarships, 3);
+
+  // The rival's own ledger is clean: no garrison, no invasion of its own, no ships.
+  const rivalTotals = factionMilitaryTotals(sim, rival.owner);
+  near(rivalTotals.totalTroops, 0);
+  assert.equal(rivalTotals.totalWarships, 0);
+
+  // Unknown factions read as zero rather than throwing.
+  near(factionMilitaryTotals(sim, 99).totalTroops, 0);
+  assert.equal(factionMilitaryTotals(sim, 99).totalWarships, 0);
+});
+
+test("getStats reports troops under arms, warships and cumulative war losses", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const { sol, rival } = launchEnemyTransport(sim, 0.07); // 0.07 embarked aboard its ship
+  sol.troops = 0.1;
+  sol.warships = 2;
+  rival.invasion = { factionId: 0, troops: 0.05, supplies: emptyCargo() };
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok); // stationed 2 -> 1, one in flight
+
+  // A destroyed system's paper troops and hulls count for nobody.
+  const dead = sim.stars[3];
+  dead.destroyed = true;
+  dead.troops = 9;
+  dead.warships = 9;
+  dead.invasion = { factionId: 0, troops: 9, supplies: emptyCargo() };
+
+  sim.troopsLost = 1.5;
+  sim.civilianWarDeaths = 0.25;
+
+  const stats = getStats(sim);
+  // troops = garrisons + invasion troops + troops aboard ships.
+  near(stats.troops, 0.1 + 0.05 + 0.07);
+  // warships = stationed hulls + warship ships in transit/returning.
+  assert.equal(stats.warships, 2);
+  near(stats.troopsLost, 1.5);
+  near(stats.civilianWarDeaths, 0.25);
+});
+
+test("orbital battle logs carry the hull and defence-point losses", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.defense = 50;
+  rival.warships = 0;
+  stockPort(sim, sol, { metal: 100000, fuel: 100000 });
+
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const ship = sim.ships.at(-1)!;
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+
+  const message = sim.events
+    .map((e) => e.message)
+    .find((m) => m.includes("suppressed the defences"));
+  assert.ok(message, "the suppression must be chronicled");
+  // The defenders repair for the 0.1y of the crossing tick before the battle,
+  // so the destroyed points are the 50 + 0.5 repaired, rounded in the log.
+  assert.match(message, /0 defender hulls and 5\d orbital-defence points destroyed/);
+});
+
+test("capturing a world logs the capture with its surviving garrison", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = rival.owner;
+
+  sol.population = 10;
+  sol.troops = 0.02;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 100000, fuel: 100000, food: 100000, science: 0 },
+  };
+  sim.ledger.initial.metal += 100000;
+  sim.ledger.initial.fuel += 100000;
+  sim.ledger.initial.food += 100000;
+
+  let ticks = 0;
+  while (sol.owner !== invaderId && ticks < 2000) {
+    tick(sim, 0.1);
+    ticks++;
+  }
+  assert.equal(sol.owner, invaderId, "the weakened garrison must collapse");
+  assert.ok(ticks > 1, "capture takes sustained fighting, not one tick");
+
+  const message = sim.events
+    .map((e) => e.message)
+    .find((m) => m.includes(`captured ${sol.name}`));
+  assert.ok(message, "the capture must be chronicled");
+  assert.match(message, /now garrison the world/);
+  assertMaterials(sim);
 });

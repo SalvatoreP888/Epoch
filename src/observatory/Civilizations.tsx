@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { relationNames } from "../diplomacy";
 import { formatPopulation } from "../persistence";
+import { factionMilitaryTotals } from "../war";
 import type { Faction, Simulation } from "../sim";
 
 const crests = [Globe2, ChevronsUp, Aperture, Leaf];
@@ -93,6 +94,7 @@ export default function Civilizations({
   const parent = founding?.parentId === undefined ? undefined : sim.factions[founding.parentId];
   const originId = home?.settlement?.originId;
   const source = originId && sim.stars.find((star) => star.id === originId);
+  const military = factionMilitaryTotals(sim, faction.id);
   const population = systems.reduce((total, star) => total + star.population, 0);
   const humans = systems.reduce((total, star) => total + star.population * star.humanShare, 0);
   const relations = sim.relations
@@ -159,6 +161,27 @@ export default function Civilizations({
               <dd>{Math.round((faction.militarization ?? 0) * 100)}%</dd>
             </div>
             <div>
+              <dt>Troops</dt>
+              <dd>{formatPopulation(military.totalTroops)}</dd>
+              {military.totalTroops > 0 && (
+                <small>
+                  {formatPopulation(military.garrisonTroops)} garrison ·{" "}
+                  {formatPopulation(military.invasionTroops)} invading ·{" "}
+                  {formatPopulation(military.embarkedTroops)} embarked
+                </small>
+              )}
+            </div>
+            <div>
+              <dt>Warships</dt>
+              <dd>{military.totalWarships}</dd>
+              {military.totalWarships > 0 && (
+                <small>
+                  {military.stationedWarships} stationed ·{" "}
+                  {military.warshipsInFlight} in transit
+                </small>
+              )}
+            </div>
+            <div>
               <dt>Population</dt>
               <dd>{formatPopulation(population)}</dd>
               {humans > 1e-6 && population - humans > 1e-6 && (
@@ -217,6 +240,12 @@ export default function Civilizations({
                         {relation.exchanges} completed{" "}
                         {relation.exchanges === 1 ? "exchange" : "exchanges"}
                       </span>
+                      {relation.battles > 0 && (
+                        <span>
+                          {relation.battles}{" "}
+                          {relation.battles === 1 ? "battle" : "battles"}
+                        </span>
+                      )}
                       {(relation.grievance ?? 0) > 0 && (
                         <span>Grievance {Math.round(relation.grievance)}</span>
                       )}

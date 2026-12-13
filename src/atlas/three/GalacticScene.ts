@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { Simulation, Star } from "../../sim";
-import { relationNames } from "../../diplomacy";
+import { relationFor, relationNames } from "../../diplomacy";
+import { frontlinePairs } from "../../war";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import {
   buildStellarField,
@@ -8,7 +9,7 @@ import {
   type StellarField,
 } from "../StellarPopulations";
 import { surveySourcesInView } from "../SurveyCatalog";
-import { relationLinks } from "../relationLinks";
+import { relationLinks, WAR_COLOR } from "../relationLinks";
 import {
   Dots,
   Routes,
@@ -45,6 +46,13 @@ function lightCloud(stars: Float32Array) {
   points.commit();
   points.object.renderOrder = -4;
   return points;
+}
+
+/** Stable per-system animation phase so neighbouring fronts/invasions do not pulse in lockstep. */
+function phaseFor(text: string) {
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  return (hash % 628) / 100;
 }
 
 function hull(points: THREE.Vector3[]) {
@@ -95,6 +103,7 @@ export class GalacticScene {
   private readonly positions = new Map<string, THREE.Vector3>();
   private readonly colors = new Map<string, THREE.Color>();
   private readonly xyz = new THREE.Vector3();
+  private readonly scratch = new THREE.Vector3();
   private readonly previousEvents = new Map<number, number>();
 
   constructor(sim: Simulation) {
@@ -268,6 +277,94 @@ export class GalacticScene {
     }
   }
 
+  /**
+   * Frontlines between neighbouring opposing systems at war. Shown on the
+   * political layer (dimmer, thinner — territory hulls stay subordinate)
+   * and on the diplomacy layer (brighter, thicker, labelled like a war
+   * relation link). Line width is faked with perpendicular offset routes
+   * (scaled by span, following the territory-padding precedent); the
+   * segmented dash pattern and a motion-clock pulse keep them readable.
+   * Pairs whose midpoint is off-screen are skipped. `frame.motion` freezes
+   * when paused/reduced-motion, leaving a static front — intended.
+   */
+  private addFrontlines(frame: ChartFrame, contacts: Contact[]) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    const diplomacy = frame.layer === "diplomacy";
+    const ink = this.ink(WAR_COLOR);
+    const pad = (frame.span / LIGHT_YEARS_PER_UNIT) * 0.006;
+    const offsets = diplomacy ? [-1.5, -0.75, 0, 0.75, 1.5] : [-1, 0, 1];
+    const segments = diplomacy ? 6 : 4;
+    const baseLight = diplomacy ? 0.95 : 0.42;
+    const start = new THREE.Vector3();
+    const end = new THREE.Vector3();
+    for (const [a, b] of frontlinePairs(frame.sim)) {
+      const from = this.positions.get(a.id);
+      const to = this.positions.get(b.id);
+      if (!from || !to) continue;
+      const mid = this.scratch.lerpVectors(from, to, 0.5);
+      if (!this.onScreen(mid, frame)) continue;
+      const dx = to.x - from.x;
+      const dz = to.z - from.z;
+      const length = Math.hypot(dx, dz) || 1;
+      const px = (-dz / length) * pad;
+      const pz = (dx / length) * pad;
+      const phase = phaseFor(a.id + b.id);
+      const pulse = diplomacy
+        ? 0.78 + 0.22 * Math.sin(frame.motion * 2.4 + phase)
+        : 0.9 + 0.1 * Math.sin(frame.motion * 1.6 + phase);
+      for (const offset of offsets) {
+        const ox = px * offset;
+        const oz = pz * offset;
+        for (let step = 0; step < segments; step++) {
+          const t0 = step / segments;
+          const t1 = (step + 1) / segments;
+          start.set(
+            from.x + dx * t0 + ox,
+            from.y + (to.y - from.y) * t0,
+            from.z + dz * t0 + oz,
+          );
+          end.set(
+            from.x + dx * t1 + ox,
+            from.y + (to.y - from.y) * t1,
+            from.z + dz * t1 + oz,
+          );
+          const dash = step % 2 === 0 ? 1 : 0.45;
+          this.routes.add(start, end, ink, baseLight * pulse * dash);
+        }
+      }
+      if (!diplomacy) continue;
+      const battles = relationFor(frame.sim, a.owner, b.owner)?.battles ?? 0;
+      const label = `Front · ${a.name} – ${b.name} · ${battles} battles`;
+      contacts.push({
+        position: mid.clone(),
+        target: {
+          kind: "star",
+          id: `front-${a.id}-${b.id}`,
+          label,
+          r: 0,
+        },
+        label,
+        labelColor: WAR_COLOR,
+        priority: 8,
+      });
+    }
+  }
+
+  /** Flickering war-colour markers over systems with a landed invasion, sized by the invading force. */
+  private addInvasions(frame: ChartFrame) {
+    const ink = this.ink(WAR_COLOR);
+    for (const star of frame.sim.stars) {
+      const invasion = star.invasion;
+      if (!invasion || star.destroyed) continue;
+      const position = this.positions.get(star.id);
+      if (!position || !this.onScreen(position, frame)) continue;
+      const flicker = 0.72 + 0.28 * Math.sin(frame.motion * 3.2 + phaseFor(star.id));
+      const size = clamp(14 + Math.sqrt(Math.max(0, invasion.troops)) * 42, 14, 40);
+      this.markers.add(position, ink, size, flicker, 1);
+      this.markers.add(position, ink, size * 0.62, flicker * 0.55, 0);
+    }
+  }
+
   update(frame: ChartFrame): Contact[] {
     const { sim, span, band, width, height, center } = frame;
     const wide = band === "galaxy";
@@ -334,6 +431,8 @@ export class GalacticScene {
     }
     this.addTerritories(frame, sim.stars);
     this.addRelationLinks(frame, contacts);
+    this.addFrontlines(frame, contacts);
+    this.addInvasions(frame);
 
     if (band === "neighborhood") {
       const radius =
@@ -421,19 +520,24 @@ export class GalacticScene {
       const age = frame.motion - start;
       if (age > 3.4) continue;
       const nova = event.phenomenon === "nova";
+      const engagement = event.phenomenon === "engagement";
       const color = this.ink(
-        nova
-          ? "#f4a470"
-          : event.phenomenon === "engagement"
-            ? "#e5908c"
-            : "#98d8c4",
+        nova ? "#f4a470" : engagement ? WAR_COLOR : "#98d8c4",
       );
-      this.markers.add(
-        position,
-        color,
-        (nova ? 28 : 14) + age * (nova ? 31 : 14),
-        (1 - age / 3.4) * 0.7,
-      );
+      const fade = 1 - age / 3.4;
+      if (engagement) {
+        // Core glow plus an expanding ring, sized to read at galaxy scale
+        // within the existing event window.
+        this.markers.add(position, color, 15 + age * 18, fade * 0.9, 0);
+        this.markers.add(position, color, 30 + age * 36, fade * 0.95, 1);
+      } else {
+        this.markers.add(
+          position,
+          color,
+          (nova ? 28 : 14) + age * (nova ? 31 : 14),
+          fade * 0.7,
+        );
+      }
     }
     if (this.previousEvents.size > 120)
       for (const [id, start] of this.previousEvents)

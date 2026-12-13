@@ -320,6 +320,35 @@ export function nearestNeighbourSystems(sim: Simulation, star: Star, count: numb
     .map(({ other }) => other);
 }
 
+/** Neighbourhood size scanned for frontlines (each end must list the other, or be listed by it, within this many nearest systems). */
+export const FRONTLINE_NEIGHBOUR_COUNT = 6;
+
+/**
+ * Frontline segments for the atlas: unordered pairs of distinct-owner,
+ * undestroyed, owned systems whose factions are at war and which sit in
+ * each other's nearest neighbourhood. A pair qualifies when either end
+ * lists the other among its `FRONTLINE_NEIGHBOUR_COUNT` nearest systems
+ * (neighbours are usually mutual; the either-direction rule keeps fronts
+ * readable at the ragged edges of a border). Pairs are deduped and
+ * returned in a stable id order.
+ */
+export function frontlinePairs(sim: Simulation): Array<[Star, Star]> {
+  const pairs = new Map<string, [Star, Star]>();
+  for (const star of sim.stars) {
+    if (star.destroyed || star.owner < 0) continue;
+    for (const other of nearestNeighbourSystems(sim, star, FRONTLINE_NEIGHBOUR_COUNT)) {
+      if (other.owner < 0 || other.owner === star.owner) continue;
+      if (relationFor(sim, star.owner, other.owner)?.status !== "war") continue;
+      const [first, second] =
+        star.id.localeCompare(other.id) <= 0 ? [star, other] : [other, star];
+      pairs.set(`${first.id}\u0000${second.id}`, [first, second]);
+    }
+  }
+  return [...pairs.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, pair]) => pair);
+}
+
 /** True when a claimed foreign system sits in `star`'s nearest neighbourhood: this world is on a frontier. */
 export function isFrontierStar(sim: Simulation, star: Star): boolean {
   if (!star || star.owner < 0 || star.destroyed) return false;
@@ -521,6 +550,60 @@ export function fieldableForce(sim: Simulation, factionId: number): FieldableFor
     warships: warshipsTotal,
     invasionTroops,
     canField: ports > 0 && !nearZero,
+  };
+}
+
+export interface FactionMilitaryTotals {
+  /** Troops stationed on the faction's own undestroyed worlds (population subset). */
+  garrisonTroops: number;
+  /** Troops of this faction landed as invasions anywhere. */
+  invasionTroops: number;
+  /** Troops embarked aboard this faction's ships right now. */
+  embarkedTroops: number;
+  /** garrisonTroops + invasionTroops + embarkedTroops, in population units. */
+  totalTroops: number;
+  /** Warship hulls stationed in orbit at the faction's worlds. */
+  stationedWarships: number;
+  /** Warship ships in transit or returning home. */
+  warshipsInFlight: number;
+  /** stationedWarships + warshipsInFlight. */
+  totalWarships: number;
+}
+
+/**
+ * One-pass exact military ledger for a faction, for panels and stats:
+ * garrison troops are clamped to their world's population (the same
+ * sanitization as `fieldableForce`), destroyed systems count for nobody,
+ * and unknown faction ids read as all zeros.
+ */
+export function factionMilitaryTotals(sim: Simulation, factionId: number): FactionMilitaryTotals {
+  let garrisonTroops = 0;
+  let invasionTroops = 0;
+  let embarkedTroops = 0;
+  let stationedWarships = 0;
+  let warshipsInFlight = 0;
+  for (const star of sim.stars) {
+    if (star.destroyed) continue;
+    if (star.invasion?.factionId === factionId)
+      invasionTroops += Math.max(0, finiteOrZero(star.invasion.troops));
+    if (star.owner !== factionId) continue;
+    const population = Math.max(0, finiteOrZero(star.population));
+    garrisonTroops += Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+    stationedWarships += stationedHulls(star);
+  }
+  for (const ship of sim.ships) {
+    if (ship.owner !== factionId) continue;
+    embarkedTroops += Math.max(0, finiteOrZero(ship.troops));
+    if (ship.kind === "warship") warshipsInFlight++;
+  }
+  return {
+    garrisonTroops,
+    invasionTroops,
+    embarkedTroops,
+    totalTroops: garrisonTroops + invasionTroops + embarkedTroops,
+    stationedWarships,
+    warshipsInFlight,
+    totalWarships: stationedWarships + warshipsInFlight,
   };
 }
 

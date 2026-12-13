@@ -1269,6 +1269,22 @@ export default function App() {
                   <span>Galactic population</span>
                   <b>{formatPopulation(stats.population)}</b>
                 </div>
+                <div>
+                  <span>Troops under arms</span>
+                  <b>{formatPopulation(stats.troops)}</b>
+                </div>
+                <div>
+                  <span>Warships</span>
+                  <b>{stats.warships}</b>
+                </div>
+                <div>
+                  <span>Troops lost</span>
+                  <b>{formatPopulation(stats.troopsLost)}</b>
+                </div>
+                <div>
+                  <span>Civilian war deaths</span>
+                  <b>{formatPopulation(stats.civilianWarDeaths)}</b>
+                </div>
                 <button className="outline-button" onClick={save}>
                   <Save size={15} />
                   Save this moment

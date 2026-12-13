@@ -297,6 +297,17 @@ export interface Stats {
   year: number;
   conflicts: number;
   researched: number;
+  /**
+   * Troops under arms in population units: garrisons on undestroyed worlds
+   * plus landed invasion troops plus troops embarked aboard ships.
+   */
+  troops: number;
+  /** Warship hulls: stationed in orbit plus warship ships in transit or returning. */
+  warships: number;
+  /** Cumulative soldier losses in population units, from the simulation counter. */
+  troopsLost: number;
+  /** Cumulative civilian war deaths in population units, from the simulation counter. */
+  civilianWarDeaths: number;
 }
 export const emptyCargo = (): Cargo => ({
   ore: 0,
@@ -2150,11 +2161,12 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     // fights, then redirects home; transports arriving later (including
     // later in this same tick) meet whatever defence remains.
     const battle = resolveOrbitalBattle(sim, target, ship.owner, 1);
+    const orbitalLosses = `${battle.defenderHullsLost} defender hulls and ${Math.round(battle.orbitalDamage)} orbital-defence points destroyed`;
     if (battle.attackerHullsLost > 0) {
       log(
         sim,
         "conflict",
-        `${ship.name} was destroyed in the battle of ${target.name}. The defenders held.`,
+        `${ship.name} was destroyed in the battle of ${target.name} (${orbitalLosses}). The defenders held.`,
         target.id,
         "engagement",
       );
@@ -2165,7 +2177,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       log(
         sim,
         "conflict",
-        `${ship.name} survived the battle of ${target.name} but was lost without a friendly terminal.`,
+        `${ship.name} survived the battle of ${target.name} (${orbitalLosses}) but was lost without a friendly terminal.`,
         target.id,
         "engagement",
       );
@@ -2181,8 +2193,8 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       sim,
       "conflict",
       suppressed
-        ? `${ship.name} suppressed the defences of ${target.name} in orbit and is returning to ${home.name}. The defenders still hold the world.`
-        : `${ship.name} fought at ${target.name} and is returning to ${home.name}. The defenders still hold the world.`,
+        ? `${ship.name} suppressed the defences of ${target.name} in orbit (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world.`
+        : `${ship.name} fought at ${target.name} (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world.`,
       target.id,
       "engagement",
     );
@@ -3094,7 +3106,25 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
     for (const star of inhabited) simulateWorld(sim, star, dt, labTarget);
-    for (const star of inhabited) resolveGroundBattle(sim, star, dt);
+    for (const star of inhabited) {
+      const ownerBefore = star.owner;
+      const troopsLostBefore = sim.troopsLost;
+      const civilianDeathsBefore = sim.civilianWarDeaths;
+      resolveGroundBattle(sim, star, dt);
+      if (star.owner !== ownerBefore && ownerBefore >= 0) {
+        // Ownership only changes hands on a garrison collapse inside
+        // resolveGroundBattle; chronicling it here keeps the numbers of
+        // the final assault (this tick's losses) next to the capture.
+        const countLabel = (value: number) => Number(Math.max(0, value).toFixed(2));
+        log(
+          sim,
+          "conflict",
+          `${sim.factions[star.owner].name} captured ${star.name} from ${sim.factions[ownerBefore].name}. The surviving invaders (${countLabel(star.troops)} troops) now garrison the world; the final assault cost ${countLabel(sim.troopsLost - troopsLostBefore)} troops and ${countLabel(sim.civilianWarDeaths - civilianDeathsBefore)} civilians.`,
+          star.id,
+          "engagement",
+        );
+      }
+    }
     const completed: Ship[] = [];
     for (const ship of sim.ships) {
       if (ship.kind === "troopTransport")
@@ -3266,6 +3296,25 @@ export function intervene(
 }
 export function getStats(sim: Simulation): Stats {
   const total = materialTotals(sim);
+  // War totals in one pass, skipping destroyed systems entirely: troops are
+  // garrisons (clamped to each world's population) + invasion troops +
+  // troops aboard ships; warships are stationed hulls + warship ships
+  // (outbound or returning, both are simply ships still in transit).
+  let troops = 0;
+  let warships = 0;
+  for (const star of sim.stars) {
+    if (star.destroyed) continue;
+    const population = Number.isFinite(star.population) ? Math.max(0, star.population) : 0;
+    const garrison = Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0;
+    troops += Math.min(population, garrison);
+    if (star.invasion && Number.isFinite(star.invasion.troops))
+      troops += Math.max(0, star.invasion.troops);
+    warships += stationedHulls(star);
+  }
+  for (const ship of sim.ships) {
+    if (ship.troops && Number.isFinite(ship.troops)) troops += Math.max(0, ship.troops);
+    if (ship.kind === "warship") warships++;
+  }
   return {
     population:
       sim.stars.reduce((n, s) => n + s.population, 0) +
@@ -3280,6 +3329,12 @@ export function getStats(sim: Simulation): Stats {
     year: sim.year,
     conflicts: sim.conflicts,
     researched: sim.research.completed.length,
+    troops,
+    warships,
+    troopsLost: Number.isFinite(sim.troopsLost) ? Math.max(0, sim.troopsLost) : 0,
+    civilianWarDeaths: Number.isFinite(sim.civilianWarDeaths)
+      ? Math.max(0, sim.civilianWarDeaths)
+      : 0,
   };
 }
 export function saveSimulation(sim: Simulation): string {

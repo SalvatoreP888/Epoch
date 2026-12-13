@@ -4,6 +4,7 @@ import { eta, playbackEta } from "./time";
 import { VesselMark } from "../atlas/FlightProfile";
 import { formatPopulation, formatTonnes } from "../persistence";
 import { tradeLegNames } from "../diplomacy";
+import { stationedHulls } from "../war";
 import { resourceLabels } from "../sim";
 import type { Ship, ShipKind, Simulation } from "../sim";
 
@@ -43,6 +44,10 @@ export default function Fleets({
 }) {
   const page = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const stationedWarships = sim.stars.reduce(
+    (total, star) => total + (star.destroyed ? 0 : stationedHulls(star)),
+    0,
+  );
   const names = new Map(sim.stars.map((star) => [star.id, star.name]));
   const search = filters.query.trim().toLowerCase();
   const filtering = filters.kind !== "all" || search.length > 0;
@@ -89,7 +94,12 @@ export default function Fleets({
           <h1 ref={heading} tabIndex={-1}>
             Fleets
           </h1>
-          <p>{sim.ships.length} vessels in interstellar transit</p>
+          <p>
+            {sim.ships.length} vessels in interstellar transit
+            {stationedWarships > 0 && (
+              <> · {stationedWarships} warship hulls stationed in orbit</>
+            )}
+          </p>
         </div>
         {onDispatch && (
           <button className="obs-action" onClick={onDispatch}>

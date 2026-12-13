@@ -19,6 +19,7 @@ import {
 import type { Cargo, Facility, Hauler, Ship, Simulation, Star } from "../sim";
 import {
   distanceLY,
+  emptyCargo,
   travelYears,
   getInventory,
   RESOURCES,
@@ -33,6 +34,7 @@ import FlightProfile, { VesselMark } from "./FlightProfile";
 import StellarPortrait from "./StellarPortrait";
 import { eta, playbackEta } from "../observatory/time";
 import { tradeLegNames } from "../diplomacy";
+import { stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
 
 interface Props {
   sim: Simulation;
@@ -124,6 +126,24 @@ function dataRow(name: string, value: string) {
       <b>{value}</b>
     </div>
   );
+}
+/**
+ * Months of food/fuel/metal upkeep `stocks` cover for `troops` at the
+ * TROOP_*_PER_YEAR rates, bound by the scarcest resource. Under a month of
+ * the binding stock the force starves on the next ticks, hence the label.
+ */
+function monthsOfUpkeep(troops: number, stocks: Cargo) {
+  if (troops <= 0) return Infinity;
+  return Math.min(
+    ...(["food", "fuel", "metal"] as const).map(
+      (r) => stocks[r] / ((troops * TROOP_SUPPLY_PER_YEAR[r]) / 12),
+    ),
+  );
+}
+function supplyLabel(troops: number, stocks: Cargo) {
+  const months = monthsOfUpkeep(troops, stocks);
+  const span = months >= 999 ? "999+ months" : `${months.toFixed(1)} months`;
+  return `${span} of upkeep (${months >= 1 ? "supplied" : "starving"})`;
 }
 
 export default function AtlasInspector({
@@ -441,6 +461,9 @@ export default function AtlasInspector({
                         )
                       : formatPopulation(sh.population),
                   )}
+                {sh &&
+                  (sh.troops ?? 0) > 0 &&
+                  dataRow("Troops aboard", formatPopulation(sh.troops!))}
                 {sh && !shipViewActive && (
                   <button
                     id="inspect-selected-ship"
@@ -626,6 +649,45 @@ export default function AtlasInspector({
                           </span>
                         </p>
                       </section>
+                    )}
+                    {star.owner >= 0 && (
+                      <>
+                        <Section>Defence</Section>
+                        {dataRow(
+                          "Garrison troops",
+                          formatPopulation(star.troops),
+                        )}
+                        {dataRow(
+                          "Stationed warships",
+                          `${stationedHulls(star)}`,
+                        )}
+                        {dataRow(
+                          "Orbital defence",
+                          `${Math.round(star.defense)} points`,
+                        )}
+                        {star.troops > 0 &&
+                          dataRow(
+                            "Garrison supplies",
+                            supplyLabel(
+                              star.troops,
+                              star.facilities.find((f) => f.kind === "port")
+                                ?.inventory ?? emptyCargo(),
+                            ),
+                          )}
+                        {star.invasion &&
+                          dataRow(
+                            "Invasion",
+                            `${sim.factions[star.invasion.factionId]?.name ?? "Unknown"} · ${formatPopulation(star.invasion.troops)} troops`,
+                          )}
+                        {star.invasion &&
+                          dataRow(
+                            "Invasion supplies",
+                            supplyLabel(
+                              star.invasion.troops,
+                              star.invasion.supplies,
+                            ),
+                          )}
+                      </>
                     )}
                     <Section count={worlds.length}>Planetary bodies</Section>
                     <div className="planet-directory">
