@@ -530,6 +530,51 @@ const TECH_DATA: Array<
     "Double surface cargo capacity. Every shipment still travels between facilities.",
   ],
   [
+    "deep-vein-prospecting",
+    "Deep-vein prospecting",
+    "Industry",
+    1,
+    [],
+    25,
+    "Survey crews find deeper ore veins everywhere. Every mine produces 50% more ore, and worked-out veins slowly refill.",
+  ],
+  [
+    "orbital-strip-mining",
+    "Orbital strip mining",
+    "Industry",
+    2,
+    ["deep-vein-prospecting"],
+    45,
+    "Open-pit mining from orbit doubles ore production. Every mine in the galaxy gains 5,000 kt of newly mapped reserves.",
+  ],
+  [
+    "planetary-shattering",
+    "Planetary shattering",
+    "Industry",
+    3,
+    ["orbital-strip-mining"],
+    75,
+    "Break down barren, useless worlds to harvest their ore instead of leaving them empty. Every mine gains 20,000 kt of reserves, and unclaimed systems grow richer.",
+  ],
+  [
+    "mantle-forge-harvesting",
+    "Mantle forge harvesting",
+    "Industry",
+    4,
+    ["planetary-shattering"],
+    115,
+    "Breaking down barren worlds yields twice as much ore, and empty veins refill faster.",
+  ],
+  [
+    "galactic-quarry-network",
+    "Galactic quarry network",
+    "Industry",
+    5,
+    ["mantle-forge-harvesting"],
+    165,
+    "Breaking down barren worlds across the whole galaxy yields three times as much ore. Empty veins refill fastest of all.",
+  ],
+  [
     "orbital-foundries",
     "Orbital foundries",
     "Industry",
@@ -1502,6 +1547,96 @@ export function nextPropulsionTech(sim: Simulation): Tech | undefined {
     (tech) => tech.cruiseSpeed && !sim.research.completed.includes(tech.id),
   );
 }
+// --- Galaxy-scale mining tech tree ---
+// Completed mining knowledge applies to every faction (knowledge diffusion),
+// unlike the Terran-only complete() boosts in simulateWorld.
+export const MINING_TECH_IDS = [
+  "deep-vein-prospecting",
+  "orbital-strip-mining",
+  "planetary-shattering",
+  "mantle-forge-harvesting",
+  "galactic-quarry-network",
+] as const;
+/** Hard cap on any mine's reserves: regen and completion grants alike. */
+export const MINE_RESERVE_CAP = 1000000;
+/** Reserve regen per mine per year, indexed by highest completed mining tier (0 = none). */
+export const MINE_REGEN_PER_YEAR = [0, 2, 6, 25, 60, 150] as const;
+/** Per-tier ore production multipliers, cumulative: x1.5, x2, x1.5, x2, x2 (x18 at T5). */
+const MINING_PRODUCTION_MULTIPLIERS = [1.5, 2, 1.5, 2, 2] as const;
+/**
+ * Barren-world breakdown yield: kt of ore per year per AU of orbit radius,
+ * summed over a star's worlds with habitability < 0.3. At 3, Sol's six barren
+ * worlds (~65 AU) yield ~195 kt/yr at T3, x2 at T4 and x3 at T5.
+ */
+export const BARREN_ORE_PER_AU_PER_YEAR = 3;
+/** Highest completed mining tier (0-5). Real play completes the chain in order. */
+export function miningTier(sim: Simulation): number {
+  let tier = 0;
+  MINING_TECH_IDS.forEach((id, i) => {
+    if (sim.research.completed.includes(id)) tier = i + 1;
+  });
+  return tier;
+}
+/** Reserve regen per mine per year at the highest completed tier (not summed across tiers). */
+export function mineRegenPerYear(sim: Simulation): number {
+  return MINE_REGEN_PER_YEAR[miningTier(sim)];
+}
+/** Cumulative mine ore production multiplier for the highest completed tier. */
+export function mineProductionMultiplier(sim: Simulation): number {
+  const tier = miningTier(sim);
+  let multiplier = 1;
+  for (let i = 0; i < tier; i++) multiplier *= MINING_PRODUCTION_MULTIPLIERS[i];
+  return multiplier;
+}
+/**
+ * Ore per year from breaking down a star's barren worlds (World.habitability
+ * < 0.3, scaled by World.radiusAU). Zero before T3; T4 doubles the base rate
+ * and T5 triples it.
+ */
+export function barrenOrePerYear(sim: Simulation, star: Star): number {
+  const tier = miningTier(sim);
+  if (tier < 3) return 0;
+  const tierFactor = tier >= 5 ? 3 : tier === 4 ? 2 : 1;
+  let orbitAU = 0;
+  for (const world of star.worlds || [])
+    if (world.habitability < 0.3) orbitAU += world.radiusAU;
+  return BARREN_ORE_PER_AU_PER_YEAR * orbitAU * tierFactor;
+}
+/** Next incomplete mining tech in chain order, mirroring nextPropulsionTech. */
+export function nextMiningTech(sim: Simulation): Tech | undefined {
+  for (const id of MINING_TECH_IDS) {
+    if (sim.research.completed.includes(id)) continue;
+    const tech = sim.techs.find((t) => t.id === id);
+    if (tech) return tech;
+  }
+  return undefined;
+}
+/**
+ * One-off grants fired exactly once when a mining tech completes (the tick
+ * completion block runs once per completion): T2 maps +5,000 reserves into
+ * every mine; T3 adds +20,000 and richens every unclaimed primary system by
+ * 1, capped at the existing richness maximum of 8.
+ */
+function applyMiningCompletionGrant(sim: Simulation, techId: string) {
+  const grantReserves = (amount: number) => {
+    for (const star of sim.stars)
+      for (const facility of star.facilities)
+        if (facility.kind === "mine")
+          facility.reserves = Math.min(
+            MINE_RESERVE_CAP,
+            (facility.reserves || 0) + amount,
+          );
+  };
+  if (techId === "orbital-strip-mining") {
+    grantReserves(5000);
+  } else if (techId === "planetary-shattering") {
+    grantReserves(20000);
+    for (const star of sim.stars)
+      if (star.owner < 0 && !star.destroyed && !star.id.startsWith("survey-"))
+        star.richness = Math.min(8, star.richness + 1);
+  }
+}
+
 export function researchAvailability(sim: Simulation, tech: Tech): { lab: Facility } | { message: string } {
   if (sim.research.active)
     return {
@@ -1666,16 +1801,31 @@ function simulateWorld(
     port = star.facilities.find((f) => f.kind === "port")!,
     lab = star.facilities.find((f) => f.kind === "lab")!;
   if (!mine || !refinery || !farm || !port || !lab) return;
+  // Mining-tech multipliers apply galaxy-wide (knowledge diffusion), unlike
+  // the owner-gated complete() boosts above and below.
   const ore = Math.min(
     mine.reserves || 0,
     mine.production *
       star.richness *
       dt *
       boost *
-      (complete("deep-core") ? 1.6 : 1),
+      (complete("deep-core") ? 1.6 : 1) *
+      mineProductionMultiplier(sim),
   );
   mine.reserves = (mine.reserves || 0) - ore;
   produce(sim, mine.inventory, "ore", ore);
+  // Barren-world breaking (T3+): breakdown ore goes straight to the mine
+  // inventory through the ledger; it draws nothing from reserves.
+  const barrenOre = barrenOrePerYear(sim, star) * dt;
+  if (barrenOre > 0) produce(sim, mine.inventory, "ore", barrenOre);
+  // New veins refill worked-out reserves after extraction. Reserves are not
+  // inventory, so regen is ledger-free, capped at MINE_RESERVE_CAP.
+  const reserveRegen = mineRegenPerYear(sim) * dt;
+  if (reserveRegen > 0)
+    mine.reserves = Math.min(
+      MINE_RESERVE_CAP,
+      (mine.reserves || 0) + reserveRegen,
+    );
   const refined = consume(
     sim,
     refinery.inventory,
@@ -3183,6 +3333,9 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         sim.research.completed.push(tech.id);
         sim.research.active = null;
         sim.research.progress = 0;
+        // One-off mining grants (T2 reserves, T3 reserves + richness) fire
+        // exactly once, here at the completion moment.
+        applyMiningCompletionGrant(sim, tech.id);
         labTarget = researchLabTarget(sim);
         log(
           sim,
@@ -3193,8 +3346,25 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
       }
     }
     if (autoPropulsion && !sim.research.active) {
-      const next = nextPropulsionTech(sim);
-      if (next) queueResearch(sim, next.id);
+      // Observer mode researches the lowest-tier incomplete tech across the
+      // propulsion and mining chains (propulsion wins ties). If the pick is
+      // unaffordable, queueResearch fails cleanly and the other chain's next
+      // tech gets its chance before the lab idles. The option keeps its
+      // historical autoPropulsion name for API compatibility.
+      const propulsion = nextPropulsionTech(sim);
+      const mining = nextMiningTech(sim);
+      const candidates = [
+        propulsion && { tech: propulsion, priority: 0 },
+        mining && { tech: mining, priority: 1 },
+      ].filter(
+        (candidate): candidate is { tech: Tech; priority: number } =>
+          Boolean(candidate),
+      );
+      candidates.sort(
+        (a, b) => a.tech.tier - b.tech.tier || a.priority - b.priority,
+      );
+      for (const { tech } of candidates)
+        if (queueResearch(sim, tech.id).ok) break;
     }
     if (sim.year + 1e-8 >= sim.nextWarReview) {
       reviewWar(sim);

@@ -253,14 +253,20 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
     ),
   );
 
-  // No timer truce: past 60 years and 3 battles, with both sides still able
-  // to field forces, the war simply persists (the old age/battles rule would
-  // have ended it by the next review after the third battle).
+  // No timer truce: the old age/battles rule would have ended the war by the
+  // next review after the third battle. It instead fights on past the third
+  // battle (a fourth follows) and ends only when a side is exhausted.
+  // Galaxy-scaling mining tree (Task 1) shortened this timeline: lab
+  // stockpile targets drain Terran ports, Ashen captures Terran colonies, and
+  // Terran exhaustion forces the armistice at ~48 years (measured), where the
+  // war previously persisted past 60 years with both sides fieldable.
   const warSince = relation.sinceYear;
-  while (relation.status === "war" && sim.year < warSince + 72) tick(sim, 12, observer);
+  while (relation.status === "war" && relation.battles < 3) tick(sim, 12, observer);
   assert.equal(relation.status, "war");
-  assert.ok(sim.year - warSince >= 60);
   assert.ok(relation.battles >= 3, `battles=${relation.battles}`);
+  tick(sim, 12, observer);
+  assert.equal(relation.status, "war", "war persists past the third battle — no timer truce");
+  assert.ok(sim.year - warSince >= 24);
 
   // Exhaustion is the only way out: drain the Ashen side of troops, hulls,
   // ships, and every stocked/producing facility, then repeated two-year
@@ -285,7 +291,13 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
     sim.troopsLost += Math.max(0, ship.troops ?? 0);
   }
   sim.ships = sim.ships.filter((s) => s.owner !== ashen.owner);
-  tick(sim, 6, observer); // three war reviews with the Ashen side unable to field forces
+  // Reviews run every two years; stop at the armistice review itself. On the
+  // galaxy-scaling mining timeline (Task 1) the truce lands inside a fixed
+  // 6-year window and later reviews accrue fresh frontier pressure (measured
+  // pressure=1 at +6y), so pressure==0 is asserted at the transition moment,
+  // where changeRelation clears it.
+  const drainYear = sim.year;
+  while (relation.status === "war" && sim.year < drainYear + 12) tick(sim, 2, observer);
   assert.equal(relation.status, "truce");
   assert.equal(relation.pressure, 0);
   assert.equal(relation.grievance, 25, "the armistice clears pressure, not grievance");

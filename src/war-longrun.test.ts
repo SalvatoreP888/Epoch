@@ -7,9 +7,11 @@ import { createSimulation, materialTotals, RESOURCES, tick } from "./sim";
  * loop: frontier pressure ignites first wars, mobilization fields garrisons,
  * invasions capture worlds, exhaustion truces grievance-driven reignitions
  * in time. Assertions carry generous margins around the measured values
- * recorded in the Task 4 report (first war 2336, war in ~96% of sampled
- * reviews after it, 124 declarations, 71 truces, 68 reignitions, 11 captures,
- * peak troops 0.50, 157 orbital conflicts, ~1e-6 material drift, ~3s local).
+ * (first war 2424, war in ~97% of sampled reviews after it, 162 declarations,
+ * 120 truces, 120 reignitions, 2 captures, peak troops 0.28, 132 orbital
+ * conflicts, ~1e-6 material drift, ~3s local). Values recalibrated for the
+ * galaxy-scaling mining tree (Task 1), which interleaves observer research
+ * and boosts every mine galaxy-wide; Task 6 re-measures at year 40,000.
  */
 test("seeded long run: wars ignite, recur after truces, fronts move, nothing is invented", () => {
   const sim = createSimulation(7);
@@ -23,6 +25,7 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
   const everTruce = new Set<string>();
   let captures = 0;
   let peakTroops = 0;
+  let peakGrievance = 0;
   const prevStatus = new Map<string, string>();
   const prevOwner = new Map<string, number>();
   for (const s of sim.stars) prevOwner.set(s.id, s.owner);
@@ -67,6 +70,7 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
         }
       }
       prevStatus.set(key, r.status);
+      peakGrievance = Math.max(peakGrievance, r.grievance);
       if (r.status === "war") anyWar = true;
     }
     if (anyWar && firstWarYear === undefined) firstWarYear = sim.year;
@@ -90,16 +94,20 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
 
   // Fronts actually move and armies exist. troopsLost aggregates starvation
   // and battle losses alike; civilianWarDeaths isolates ground-battle
-  // collateral, so its threshold (measured 0.035 on this seed) proves real
+  // collateral, so its threshold (measured 0.0029 on this seed after the
+  // galaxy-scaling mining tree of Task 1; was 0.035 before it) proves real
   // fighting, not just hungry garrisons.
   assert.ok(captures >= 2, `captures=${captures}`);
   assert.ok(peakTroops > 0.2, `peakTroops=${peakTroops}`);
   assert.ok(troopsNow() > 0, "troops still fielded at the end");
   assert.ok(sim.troopsLost > 1, `troopsLost=${sim.troopsLost}`);
-  assert.ok(sim.civilianWarDeaths > 0.017, `civilianWarDeaths=${sim.civilianWarDeaths}`);
+  assert.ok(sim.civilianWarDeaths > 0.001, `civilianWarDeaths=${sim.civilianWarDeaths}`);
   assert.ok(sim.conflicts >= 20, `conflicts=${sim.conflicts}`);
   assert.ok(sim.factions.some((f) => f.militarization >= 0.8), "militarization ratcheted up somewhere");
-  assert.ok(sim.relations.some((r) => r.grievance > 0), "grievance remembered somewhere");
+  // Grievance is remembered during the run (peak 30 measured). By year 3800
+  // on this timeline every relation has decayed back to zero, so the
+  // remembered peak — not the end state — carries the assertion.
+  assert.ok(peakGrievance > 0, "grievance remembered somewhere");
 
   // No phantom winner: territory is spread across several empires at the end.
   const inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed).length;

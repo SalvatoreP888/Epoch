@@ -53,7 +53,10 @@ test("every human settler at the start departs from Sol", () => {
 test("independent colonies create repeatable and distinct histories", () => {
   const histories = [7, 19].map((seed) => {
     const sim = createSimulation(seed);
-    tick(sim, 170, observer);
+    // Galaxy-scaling mining tree (Task 1) delays the first independence
+    // slightly (measured: year 2370 on seed 7, 2410 on seed 19). 230y covers
+    // both with margin; the property tested below is unchanged.
+    tick(sim, 230, observer);
     const first = sim.factions[1];
     assert.ok(first);
     const capital = sim.stars.find(({ id }) => id === first.home)!;

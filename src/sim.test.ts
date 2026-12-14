@@ -161,7 +161,11 @@ function assertMaterials(sim: Simulation) {
   assertMaterials(sim);
   intervene(sim, neutral.id, "supernova");
   assertMaterials(sim);
-  tick(sim, 150, { autoPropulsion: true });
+  // Galaxy-scaling mining tree (Task 1): observer research interleaves mining
+  // techs and lab stockpiles claim more port metal, so settlement runs a
+  // little later (23 systems at the old 150y mark, 26 by 300y). Same property:
+  // civilizations keep settling new systems over the long run.
+  tick(sim, 300, { autoPropulsion: true });
   assertMaterials(sim);
   assert.ok(
     sim.factions.some((faction) => faction.founding?.parentId === 0),
@@ -196,15 +200,22 @@ function assertMaterials(sim: Simulation) {
   const expected = ["ion-drives", "nuclear-pulse", "fusion-torch", "antimatter", "warp-drive"];
   for (const seed of [0, 7, 142]) {
     const sim = createSimulation(seed);
-    tick(sim, 255, auto);
-    assert.deepEqual(sim.research.completed, expected);
+    // Galaxy-scaling mining tree (Task 1): observer research now interleaves
+    // the mining chain by tier (propulsion wins ties), reaching warp at ~300y
+    // instead of 255y. The propulsion completion order is unchanged.
+    tick(sim, 300, auto);
+    assert.deepEqual(
+      sim.research.completed.filter((id) => expected.includes(id)),
+      expected,
+    );
+    assert.ok(sim.research.completed.includes("deep-vein-prospecting"));
     assert.equal(shipSpeed(sim), 1500);
     assert.ok(sim.factions[1].drive && shipSpeed(sim, 1) < shipSpeed(sim));
     assert.equal(travelYears(sim, sim.stars[0], sim.stars[4]), 2);
     assertMaterials(sim);
     if (seed === 7) {
       const chunked = createSimulation(seed);
-      for (let i = 0; i < 1020; i++) tick(chunked, 0.25, auto);
+      for (let i = 0; i < 1200; i++) tick(chunked, 0.25, auto);
       assert.deepEqual(chunked, sim);
     }
   }
@@ -214,7 +225,9 @@ function assertMaterials(sim: Simulation) {
   assert.deepEqual(manual.research.completed, ["ion-drives"]);
   assert.equal(manual.research.active, null);
   tick(manual, 0.1, auto);
-  assert.equal(manual.research.active, "nuclear-pulse");
+  // Mining tier 1 (deep-vein prospecting) now beats propulsion tier 2 in
+  // observer auto-research (Task 1 lowest-tier rule).
+  assert.equal(manual.research.active, "deep-vein-prospecting");
   assertMaterials(manual);
 }
 

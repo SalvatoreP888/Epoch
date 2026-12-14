@@ -4,6 +4,8 @@ import React from "react";
 import { renderToString } from "react-dom/server";
 import WarRoomCard from "./observatory/WarRoom";
 import {
+  BARREN_ORE_PER_AU_PER_YEAR,
+  barrenOrePerYear,
   createSimulation,
   dispatchShip,
   emptyCargo,
@@ -11,6 +13,10 @@ import {
   intervene,
   loadSimulation,
   materialTotals,
+  mineProductionMultiplier,
+  mineRegenPerYear,
+  miningTier,
+  nextMiningTech,
   surveySystem,
   readyWarship,
   saveSimulation,
@@ -18,6 +24,7 @@ import {
   travelYears,
   RESOURCES,
   SIMULATION_VERSION,
+  type Resource,
   type Simulation,
   type Star,
 } from "./sim";
@@ -2384,4 +2391,216 @@ test("clampedGarrisonTroops matches the stats clamp: troops never display beyond
   sol.population = 2;
   sol.troops = 0.5;
   assert.equal(clampedGarrisonTroops(sol), 0.5);
+});
+
+// --- Galaxy-scaling mining tech tree (Task 1) ---
+
+function mineOf(star: Star) {
+  const mine = star.facilities.find((f) => f.kind === "mine");
+  assert.ok(mine, `${star.name} has a mine`);
+  return mine;
+}
+
+function labOf(star: Star) {
+  const lab = star.facilities.find((f) => f.kind === "lab");
+  assert.ok(lab, `${star.name} has a lab`);
+  return lab;
+}
+
+/** Stock a lab honestly: added cargo also enters the ledger's initial stock. */
+function stockLab(sim: Simulation, star: Star, amounts: Partial<Record<Resource, number>>) {
+  const lab = labOf(star);
+  for (const r of RESOURCES) {
+    const amount = amounts[r] ?? 0;
+    lab.inventory[r] += amount;
+    sim.ledger.initial[r] += amount;
+  }
+}
+
+const MINING_CHAIN: Array<[string, number, string[]]> = [
+  ["deep-vein-prospecting", 1, []],
+  ["orbital-strip-mining", 2, ["deep-vein-prospecting"]],
+  ["planetary-shattering", 3, ["orbital-strip-mining"]],
+  ["mantle-forge-harvesting", 4, ["planetary-shattering"]],
+  ["galactic-quarry-network", 5, ["mantle-forge-harvesting"]],
+];
+
+test("mining techs exist as an Industry chain with sequential prerequisites", () => {
+  const sim = createSimulation();
+  for (const [id, tier, prerequisites] of MINING_CHAIN) {
+    const tech = sim.techs.find((t) => t.id === id);
+    assert.ok(tech, `${id} is in the tech catalog`);
+    assert.equal(tech.category, "Industry");
+    assert.equal(tech.tier, tier);
+    assert.deepEqual(tech.prerequisites, prerequisites);
+  }
+  // T3 and beyond must describe breaking down barren worlds in plain words.
+  for (const id of ["planetary-shattering", "mantle-forge-harvesting", "galactic-quarry-network"]) {
+    const tech = sim.techs.find((t) => t.id === id)!;
+    assert.match(tech.description, /barren/i, `${id} mentions barren worlds`);
+    assert.match(tech.description, /break/i, `${id} mentions breaking worlds down`);
+  }
+  // No mining knowledge yet: every mining effect is zero.
+  assert.equal(miningTier(sim), 0);
+  assert.equal(mineRegenPerYear(sim), 0);
+  assert.equal(mineProductionMultiplier(sim), 1);
+  assert.equal(barrenOrePerYear(sim, sim.stars[0]), 0);
+  assert.equal(nextMiningTech(sim)?.id, "deep-vein-prospecting");
+});
+
+test("mining helpers follow the highest completed tier", () => {
+  const sim = createSimulation();
+  const expectedRegen = [2, 6, 25, 60, 150];
+  MINING_CHAIN.forEach(([id], i) => {
+    sim.research.completed.push(id);
+    assert.equal(miningTier(sim), i + 1);
+    assert.equal(mineRegenPerYear(sim), expectedRegen[i], `regen at tier ${i + 1}`);
+    assert.equal(nextMiningTech(sim)?.id, MINING_CHAIN[i + 1]?.[0]);
+  });
+  // 1.5 * 2 * 1.5 * 2 * 2 = 18 at T5.
+  assert.equal(mineProductionMultiplier(sim), 18);
+});
+
+test("a depleted mine regains reserves only after deep-vein prospecting, capped at 1,000,000", () => {
+  const sim = createSimulation();
+  const mine = mineOf(sim.stars[0]);
+  mine.production = 0;
+  mine.reserves = 0;
+  tick(sim, 2);
+  assert.equal(mine.reserves, 0, "no regen before T1");
+  sim.research.completed.push("deep-vein-prospecting");
+  tick(sim, 5);
+  near(mine.reserves!, 10, 1e-6, "T1 regen is 2 kt/yr");
+  mine.reserves = 999999.95;
+  tick(sim, 0.1);
+  assert.equal(mine.reserves, 1000000, "regen cannot exceed the reserve cap");
+  assertMaterials(sim);
+});
+
+test("deep-vein prospecting boosts ore from an alien-owned mine (knowledge diffusion)", () => {
+  const sim = createSimulation();
+  // Silence Sol's mine so the ledger's ore delta is the rival's alone.
+  const solMine = mineOf(sim.stars[0]);
+  solMine.production = 0;
+  solMine.reserves = 0;
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const mine = mineOf(rival);
+  mine.production = 24;
+  mine.reserves = 1000000;
+  rival.richness = 1;
+  const before = sim.ledger.produced.ore;
+  tick(sim, 1);
+  near(sim.ledger.produced.ore - before, 24, 1e-6, "base ore per year");
+  sim.research.completed.push("deep-vein-prospecting");
+  const mid = sim.ledger.produced.ore;
+  tick(sim, 1);
+  near(sim.ledger.produced.ore - mid, 36, 1e-6, "T1 multiplies alien mine ore by 1.5");
+  assertMaterials(sim);
+});
+
+test("planetary shattering turns barren worlds into ore, and earlier tiers do not", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const mine = mineOf(sol);
+  mine.production = 0;
+  mine.reserves = 0;
+  const barrenAU = sol.worlds
+    .filter((w) => w.habitability < 0.3)
+    .reduce((sum, w) => sum + w.radiusAU, 0);
+  assert.ok(barrenAU > 0, "Sol has barren worlds to break down");
+  assert.equal(barrenOrePerYear(sim, sol), 0);
+  let before = sim.ledger.produced.ore;
+  tick(sim, 1);
+  near(sim.ledger.produced.ore - before, 0, 1e-9, "no barren ore before T3");
+  sim.research.completed.push(
+    "deep-vein-prospecting",
+    "orbital-strip-mining",
+    "planetary-shattering",
+  );
+  const baseRate = BARREN_ORE_PER_AU_PER_YEAR * barrenAU;
+  near(barrenOrePerYear(sim, sol), baseRate, 1e-9);
+  before = sim.ledger.produced.ore;
+  tick(sim, 1);
+  near(sim.ledger.produced.ore - before, baseRate, 1e-6, "T3 barren ore reaches the mine ledger");
+  sim.research.completed.push("mantle-forge-harvesting");
+  near(barrenOrePerYear(sim, sol), baseRate * 2, 1e-9, "T4 doubles the barren rate");
+  sim.research.completed.push("galactic-quarry-network");
+  near(barrenOrePerYear(sim, sol), baseRate * 3, 1e-9, "T5 triples the barren rate");
+  assertMaterials(sim);
+});
+
+test("orbital strip mining grants mapped reserves exactly once on completion", () => {
+  const sim = createSimulation();
+  const mine = mineOf(sim.stars[0]);
+  mine.production = 0;
+  mine.reserves = 100;
+  sim.research.completed.push("deep-vein-prospecting");
+  sim.research.active = "orbital-strip-mining";
+  sim.research.progress = 0.999999;
+  tick(sim, 0.1);
+  assert.ok(sim.research.completed.includes("orbital-strip-mining"));
+  // The completion step first applies T1 regen (0.2), then the one-off +5,000 grant.
+  near(mine.reserves!, 5100.2, 1e-6);
+  const afterGrant = mine.reserves!;
+  tick(sim, 1);
+  near(mine.reserves! - afterGrant, 6, 1e-6, "only T2 regen follows; the grant does not refire");
+  assertMaterials(sim);
+});
+
+test("planetary shattering grants reserves and enriches unclaimed primary systems once", () => {
+  const sim = createSimulation();
+  const mine = mineOf(sim.stars[0]);
+  mine.production = 0;
+  mine.reserves = 100;
+  const unclaimed = sim.stars.filter(
+    (s) => s.owner < 0 && !s.destroyed && !s.id.startsWith("survey-"),
+  );
+  assert.ok(unclaimed.length >= 2);
+  unclaimed[0].richness = 1;
+  unclaimed[1].richness = 7.9;
+  sim.research.completed.push("deep-vein-prospecting", "orbital-strip-mining");
+  sim.research.active = "planetary-shattering";
+  sim.research.progress = 0.999999;
+  tick(sim, 0.1);
+  assert.ok(sim.research.completed.includes("planetary-shattering"));
+  // The completion step first applies T2 regen (0.6), then the one-off +20,000 grant.
+  near(mine.reserves!, 20100.6, 1e-6);
+  assert.equal(unclaimed[0].richness, 2);
+  assert.equal(unclaimed[1].richness, 8, "richness respects the existing cap of 8");
+  const afterGrant = mine.reserves!;
+  tick(sim, 1);
+  near(mine.reserves! - afterGrant, 25, 1e-6, "only T3 regen follows; the grant does not refire");
+  assert.equal(unclaimed[0].richness, 2);
+  assertMaterials(sim);
+});
+
+test("observer auto-research queues a mining tech when its tier beats the next propulsion tier", () => {
+  const sim = createSimulation();
+  // Ion drives done: next propulsion is tier 2, next mining is tier 1.
+  sim.research.completed.push("ion-drives");
+  stockLab(sim, sim.stars[0], { metal: 100000, fuel: 100000, food: 100000, science: 100000 });
+  tick(sim, 0.1, { autoPropulsion: true });
+  assert.equal(sim.research.active, "deep-vein-prospecting");
+  assertMaterials(sim);
+});
+
+test("observer auto-research keeps propulsion on a tier tie", () => {
+  const sim = createSimulation();
+  stockLab(sim, sim.stars[0], { metal: 100000, fuel: 100000, food: 100000, science: 100000 });
+  tick(sim, 0.1, { autoPropulsion: true });
+  assert.equal(sim.research.active, "ion-drives", "both chains at tier 1: propulsion wins the tie");
+});
+
+test("observer auto-research falls back to propulsion when the mining pick is unaffordable", () => {
+  const sim = createSimulation();
+  sim.research.completed.push("ion-drives");
+  const lab = labOf(sim.stars[0]);
+  // Deep-vein prospecting (picked first: tier 1 < 2) needs 90 science;
+  // nuclear pulse needs 85. Stock exactly enough for propulsion only.
+  stockLab(sim, sim.stars[0], { metal: 10000, fuel: 10000 });
+  lab.inventory.science = 87;
+  sim.ledger.initial.science += 87 - 120;
+  tick(sim, 0.1, { autoPropulsion: true });
+  assert.equal(sim.research.active, "nuclear-pulse");
 });
