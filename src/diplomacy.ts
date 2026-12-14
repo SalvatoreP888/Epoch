@@ -50,6 +50,10 @@ export interface FactionRelation {
   stalemateReviews: number;
   exchanges: number;
   battles: number;
+  /** Consecutive war reviews with no new orbital battle and no capture; at 50 a stalemate armistice ends the war. */
+  quietReviews: number;
+  /** relation.battles snapshot taken at the previous war review (or last capture/truce); absent only on pre-Task-2 saves before migration. */
+  battlesAtReview?: number;
   ports?: [string, string];
   lastIncident?: { year: number; starId: string };
   lastExchangeYear?: number;
@@ -108,6 +112,8 @@ export function newRelation(first: number, second: number, year: number): Factio
     stalemateReviews: 0,
     exchanges: 0,
     battles: 0,
+    quietReviews: 0,
+    battlesAtReview: 0,
   };
 }
 

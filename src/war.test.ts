@@ -8,8 +8,10 @@ import {
   barrenOrePerYear,
   MANTLE_KT_PER_AU,
   createSimulation,
+  civilianFoodNeedPerYear,
   dispatchShip,
   emptyCargo,
+  farmFoodRatePerYear,
   FOOD_SATURATION_FRACTION,
   getStats,
   intervene,
@@ -21,7 +23,9 @@ import {
   nextMiningTech,
   surveySystem,
   readyWarship,
+  refineryRatesPerYear,
   saveSimulation,
+  sustainableTroopLimit,
   tick,
   travelYears,
   RESOURCES,
@@ -66,6 +70,9 @@ import {
   isFrontierStarWithNeighbours,
   GRIEVANCE_PER_CAPTURE,
   BORDER_PRESSURE_PER_REVIEW,
+  HOME_DEFENCE_CAP_RESERVE_FRACTION,
+  MAX_INVASION_ORIGINS,
+  STALEMATE_QUIET_REVIEWS_REQUIRED,
   MILITARIZATION_DECAY_PER_REVIEW,
   MILITARIZATION_PER_CAPTURE,
   MILITARIZATION_PER_GROUND_BATTLE_YEAR,
@@ -1888,16 +1895,23 @@ test("leaner troop upkeep scales the food-bound supply limit ~4x vs Task 8 math 
   assertMaterials(sim);
 });
 
-test("mobilization caps scale to 2% peace and 12% frontier war at militarization 1", () => {
-  assert.equal(MOBILIZATION_PEACE_FRACTION, 0.02);
-  assert.equal(MOBILIZATION_WAR_BASE_FRACTION, 0.03);
-  assert.equal(MOBILIZATION_MAX_FRACTION, 0.12);
-  // Derived floor: a staging port must retain a viable colony (2.0 settlers + 0.01 reserve).
-  assert.equal(MIN_STAGING_POPULATION, 2.01);
+test("mobilization caps scale to 4% peace and 20% frontier war at militarization 1", () => {
+  // Galaxy-depth Task 2 recalibration: peace 2% -> 4%, war 3%+mil*9% (cap
+  // 12%) -> 5%+mil*15% (cap 20%); the formula MIN(MAX, BASE + mil*(MAX-BASE))
+  // then yields 5% at mil 0 and 20% at mil 1 automatically.
+  assert.equal(MOBILIZATION_PEACE_FRACTION, 0.04);
+  assert.equal(MOBILIZATION_WAR_BASE_FRACTION, 0.05);
+  assert.equal(MOBILIZATION_MAX_FRACTION, 0.2);
+  // Galaxy-depth Task 2 recalibration: staging floor 2.01 -> 0.21 so small
+  // late-game colonies can still embark invasion waves (plus crossing crew).
+  assert.equal(MIN_STAGING_POPULATION, 0.21);
+  assert.equal(HOME_DEFENCE_CAP_RESERVE_FRACTION, 0.25);
+  assert.equal(MAX_INVASION_ORIGINS, 3);
+  assert.equal(STALEMATE_QUIET_REVIEWS_REQUIRED, 50);
 
   const peace = createSimulation();
   peace.nextAutonomy = Infinity;
-  assert.equal(garrisonCapFraction(peace, peace.factions[0], peace.stars[0]), 0.02);
+  assert.equal(garrisonCapFraction(peace, peace.factions[0], peace.stars[0]), 0.04);
 
   const makeWar = (militarization: number, frontier: boolean) => {
     const sim = createSimulation();
@@ -1918,13 +1932,300 @@ test("mobilization caps scale to 2% peace and 12% frontier war at militarization
   };
 
   const maxed = makeWar(1, true);
-  near(garrisonCapFraction(maxed.sim, maxed.sim.factions[0], maxed.sol), 0.12, 1e-9);
+  near(garrisonCapFraction(maxed.sim, maxed.sim.factions[0], maxed.sol), 0.2, 1e-9);
   const base = makeWar(0, true);
-  near(garrisonCapFraction(base.sim, base.sim.factions[0], base.sol), 0.03, 1e-9);
+  near(garrisonCapFraction(base.sim, base.sim.factions[0], base.sol), 0.05, 1e-9);
   // Rear world of a belligerent: a quarter of the way from peace to the war
   // cap (unchanged interpolation semantics, new endpoints).
   const rear = makeWar(1, false);
-  near(garrisonCapFraction(rear.sim, rear.sim.factions[0], rear.sol), 0.02 + (0.12 - 0.02) * 0.25, 1e-9);
+  near(garrisonCapFraction(rear.sim, rear.sim.factions[0], rear.sol), 0.04 + (0.2 - 0.04) * 0.25, 1e-9);
+});
+
+// --- Galaxy-depth Task 2: sustainable armies, multi-origin invasions, war turnover ---
+
+test("sustainableTroopLimit is the exact min of food-surplus, fuel and metal inflow bounds", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  sol.population = 5000; // farm workforce factor exactly 1 + sqrt(5000/5000) = 2
+  sol.facilities.find((f) => f.kind === "farm")!.production = 10;
+  sol.facilities.find((f) => f.kind === "refinery")!.production = 20;
+  // Sol habitability 0.96 and no completed techs: farm rate 10 * 0.96 * 2 = 19.2/yr.
+  near(farmFoodRatePerYear(sim, sol), 19.2, 1e-9);
+  near(civilianFoodNeedPerYear(sim, sol), 2.45, 1e-9); // 1.2 + 5000 * 0.00025
+  const rates = refineryRatesPerYear(sim, sol);
+  near(rates.ore, 20, 1e-9);
+  near(rates.metal, 9, 1e-9); // 20 * 0.45
+  near(rates.fuel, 3.8, 1e-9); // 20 * 0.19
+  // Bounds: food (19.2 - 2.45) / 5 = 3.35, fuel 3.8 / 5 = 0.76, metal 9 / 20 = 0.45.
+  near(sustainableTroopLimit(sim, sol), 0.45, 1e-9);
+  // Terran-only tech gates mirror simulateWorld's complete() boosts.
+  sim.research.completed.push("stellar-forges", "helium-breeding");
+  near(refineryRatesPerYear(sim, sol).metal, 27, 1e-9); // 20 * 0.45 * 3
+  near(refineryRatesPerYear(sim, sol).fuel, 7.6, 1e-9); // 20 * 0.19 * 2
+  near(sustainableTroopLimit(sim, sol), 1.35, 1e-9); // metal 27 / 20 binds now
+  sim.research.completed.push("closed-cycle");
+  near(civilianFoodNeedPerYear(sim, sol), 2.45 * 0.7, 1e-9);
+  // No farm / refinery, destroyed, or unowned stars sustain nobody.
+  const bare = createSimulation();
+  const bareSol = bare.stars[0];
+  bareSol.facilities = bareSol.facilities.filter((f) => f.kind !== "farm");
+  assert.equal(sustainableTroopLimit(bare, bareSol), 0, "no farm -> 0");
+  const dead = createSimulation();
+  dead.stars[0].destroyed = true;
+  assert.equal(sustainableTroopLimit(dead, dead.stars[0]), 0, "destroyed -> 0");
+  const unowned = createSimulation();
+  unowned.stars[0].owner = -1;
+  assert.equal(sustainableTroopLimit(unowned, unowned.stars[0]), 0, "unowned -> 0");
+});
+
+test("planner burst decays toward sustainable, not starvation collapse, over 200y", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  sol.population = 1000;
+  sol.troops = 0;
+  for (const kind of ["mine", "farm", "refinery"] as const)
+    sol.facilities.find((f) => f.kind === kind)!.production = 100;
+  stockPort(sim, sol, { food: 20000, fuel: 20000, metal: 20000 });
+  const sustainable = sustainableTroopLimit(sim, sol);
+  // Metal inflow 100 * 0.45 = 45/yr binds: 45 / 20 = 2.25 (fuel 19/5, food surplus large).
+  near(sustainable, 2.25, 1e-9);
+
+  reviewWar(sim);
+  const burst = sol.troops;
+  assert.ok(burst > sustainable, `stockpile burst ${burst} exceeds sustainable ${sustainable}`);
+  assert.ok(burst < 1000 * MOBILIZATION_PEACE_FRACTION, "burst stays under the peace cap");
+
+  // Production (metal 45/yr) is far below burst upkeep (20/yr per troop), so
+  // the garrison must decay toward the inflow-sustainable level; the planner
+  // re-reviews every 2y inside tick and must not let it collapse to ~0.
+  tick(sim, 200);
+  assert.ok(
+    sol.troops > 0.5 * sustainable,
+    `troops ${sol.troops} collapsed below half of sustainable ${sustainable}`,
+  );
+  assert.ok(sol.troops < burst, "garrison decayed from the burst toward sustainable");
+  assertMaterials(sim);
+});
+
+function makeMultiOriginWar(beachhead: boolean) {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const enemy = sim.stars[1];
+  const mid = sim.stars[2];
+  const nearPort = sim.stars[3];
+  assert.ok(intervene(sim, enemy.id, "seed").ok);
+  assert.ok(intervene(sim, mid.id, "seed").ok);
+  assert.ok(intervene(sim, nearPort.id, "seed").ok);
+  // Supply-convoy-test pattern: the seeded mid/near ports become Terran ports.
+  mid.owner = 0;
+  nearPort.owner = 0;
+  Object.assign(sol, { x: -0.01, y: 0 });
+  Object.assign(mid, { x: 0.01, y: 0 });
+  Object.assign(nearPort, { x: 0.03, y: 0 });
+  Object.assign(enemy, { x: 0.04, y: 0 });
+  // The nearest port is tiny (pop 1: war cap 0.095 troops, budget under one
+  // full 0.1 transport after its home-defence reserve); the others are larger.
+  sol.population = 10;
+  mid.population = 10;
+  nearPort.population = 1;
+  sol.troops = 0;
+  mid.troops = 0;
+  nearPort.troops = 0;
+  for (const s of [sol, mid, nearPort]) stockPort(sim, s, { food: 100000, fuel: 100000, metal: 100000 });
+  enemy.troops = 0;
+  enemy.warships = 0;
+  enemy.defense = 100;
+  const relation = relationFor(sim, 0, enemy.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  if (beachhead) {
+    enemy.invasion = {
+      factionId: 0,
+      troops: 0.05,
+      supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+    };
+    sim.ledger.initial.metal += 1000;
+    sim.ledger.initial.fuel += 1000;
+    sim.ledger.initial.food += 1000;
+  }
+  return { sim, sol, mid, nearPort, enemy, relation };
+}
+
+function assertMultiOriginDispatch(fixture: ReturnType<typeof makeMultiOriginWar>) {
+  const { sim, nearPort, enemy } = fixture;
+  reviewWar(sim);
+  const transports = sim.ships.filter(
+    (s) => s.kind === "troopTransport" && s.owner === 0 && s.destination === enemy.id,
+  );
+  const origins = new Set(transports.map((s) => s.origin));
+  assert.ok(origins.size >= 2, `transports launched from >=2 origins, got ${[...origins]}`);
+  assert.ok(origins.has(nearPort.id), "nearest origin launches");
+  const troopsFrom = (originId: string) =>
+    transports.filter((s) => s.origin === originId).reduce((n, s) => n + (s.troops ?? 0), 0);
+  const nearTroops = troopsFrom(nearPort.id);
+  assert.ok(nearTroops < TROOP_TRANSPORT_CAPACITY, `nearest port alone is insufficient (${nearTroops})`);
+  const totalTroops = transports.reduce((n, s) => n + (s.troops ?? 0), 0);
+  assert.ok(totalTroops > nearTroops + 0.3, `other origins add real lift (${totalTroops} total)`);
+  const escorts = sim.ships.filter(
+    (s) => s.kind === "warship" && s.owner === 0 && s.destination === enemy.id,
+  );
+  assert.ok(escorts.length >= 1, "defended target receives escorts");
+  assert.deepEqual(
+    new Set(escorts.map((s) => s.origin)),
+    new Set([nearPort.id]),
+    "escorts come only from the nearest origin",
+  );
+  assertMaterials(sim);
+}
+
+test("multi-origin invasion launches transports from several ports, escorts only from the nearest", () => {
+  assertMultiOriginDispatch(makeMultiOriginWar(false));
+});
+
+test("beachhead reinforcement is also multi-origin, escorts only from the nearest port", () => {
+  assertMultiOriginDispatch(makeMultiOriginWar(true));
+});
+
+function makeQuietWar() {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year - 100;
+  relation.battles = 7;
+  relation.battlesAtReview = 7;
+  relation.quietReviews = 0;
+  relation.grievance = 60;
+  sol.population = 100;
+  sol.troops = 1;
+  rival.population = 150;
+  rival.troops = 1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  stockPort(sim, rival, { food: 100000, fuel: 100000, metal: 100000 });
+  return { sim, sol, rival, relation };
+}
+
+test("stalemate armistice fires after 50 quiet reviews (100y) with grievance retained and reignition possible", () => {
+  const { sim, sol, rival, relation } = makeQuietWar();
+  assert.equal(relation.quietReviews, 0);
+  for (let i = 0; i < STALEMATE_QUIET_REVIEWS_REQUIRED - 1; i++) reviewWar(sim);
+  assert.equal(relation.status, "war", "still at war one review short of the quiet threshold");
+  assert.equal(relation.quietReviews, STALEMATE_QUIET_REVIEWS_REQUIRED - 1);
+  reviewWar(sim);
+  assert.equal(relation.status, "truce", "quiet stalemate ends the war");
+  assert.equal(relation.quietReviews, 0, "truce resets the quiet counter");
+  near(relation.grievance, 60, 1e-9, "grievance retained through the stalemate armistice");
+  assert.equal(relation.pressure, 0, "truce clears pressure");
+
+  // Reignition still works once the armistice has aged past its term.
+  sol.troops = 1;
+  rival.troops = 1;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  stockPort(sim, rival, { food: 100000, fuel: 100000, metal: 100000 });
+  sim.factions[0].militarization = 0.8;
+  relation.pressure = 8;
+  relation.sinceYear = sim.year - EXHAUSTION_TRUCE_YEARS;
+  reviewWar(sim);
+  assert.equal(relation.status, "war", "grievance reignites war after the stalemate armistice");
+  assertMaterials(sim);
+});
+
+test("an orbital battle resets the stalemate quiet counter", () => {
+  const { sim, rival, relation } = makeQuietWar();
+  relation.battles = 3;
+  relation.battlesAtReview = 3;
+  for (let i = 0; i < 10; i++) reviewWar(sim);
+  assert.equal(relation.quietReviews, 10);
+  resolveOrbitalBattle(sim, rival, 0, 1);
+  assert.equal(relation.battles, 4, "orbital battle counted");
+  reviewWar(sim);
+  assert.equal(relation.quietReviews, 0, "new battle resets quiet reviews");
+  assert.equal(relation.battlesAtReview, 4);
+  assert.equal(relation.status, "war");
+  for (let i = 0; i < STALEMATE_QUIET_REVIEWS_REQUIRED - 1; i++) reviewWar(sim);
+  assert.equal(relation.status, "war", "reset delays the armistice by a full quiet period");
+  reviewWar(sim);
+  assert.equal(relation.status, "truce");
+});
+
+test("a capture resets the stalemate quiet counter; ground battle alone does not", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = sim.factions.length - 1;
+  const relation = relationFor(sim, 0, invaderId)!;
+  relation.status = "war";
+  relation.battles = 5;
+  relation.battlesAtReview = 5;
+  relation.quietReviews = 20;
+  sol.population = 10;
+  sol.troops = 0.01;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 100000, fuel: 100000, food: 100000, science: 0 },
+  };
+  sim.ledger.initial.metal += 100000;
+  sim.ledger.initial.fuel += 100000;
+  sim.ledger.initial.food += 100000;
+
+  // A short, non-collapsing ground battle does not touch the quiet counter:
+  // only orbital battles (the battles counter) and captures reset it.
+  resolveGroundBattle(sim, sol, 0.1);
+  assert.equal(sol.owner, 0, "no capture yet");
+  assert.equal(relation.quietReviews, 20, "ground battle alone leaves quietReviews alone");
+
+  resolveGroundBattle(sim, sol, 1);
+  assert.equal(sol.owner, invaderId, "garrison collapsed and the world was captured");
+  assert.equal(relation.quietReviews, 0, "capture resets quiet reviews");
+  assert.equal(relation.battlesAtReview, relation.battles, "capture re-snapshots the battle count");
+  assertMaterials(sim);
+});
+
+test("stalemate fields migrate with safe defaults and sanitized battle counts", () => {
+  const sim = createSimulation();
+  assert.ok(intervene(sim, sim.stars[1].id, "seed").ok);
+  const relation = relationFor(sim, 0, sim.stars[1].owner)!;
+  assert.equal(relation.quietReviews, 0, "new relations start at zero quiet reviews");
+  assert.equal(relation.battlesAtReview, 0, "new relations start with a zero battle snapshot");
+
+  const legacy = JSON.parse(saveSimulation(sim));
+  for (const rel of legacy.relations) {
+    delete rel.quietReviews;
+    delete rel.battlesAtReview;
+  }
+  // Negative battles sanitize to 0 and the snapshot clamps into [0, battles].
+  legacy.relations.find((r: { factions: number[] }) => r.factions.join("-") === "0-1").battles = -4;
+  const loaded = loadSimulation(JSON.stringify(legacy))!;
+  assert.ok(loaded);
+  const migrated = relationFor(loaded, 0, 1)!;
+  assert.equal(migrated.battles, 0);
+  assert.equal(migrated.quietReviews, 0);
+  assert.equal(migrated.battlesAtReview, 0);
+
+  const legacy2 = JSON.parse(saveSimulation(sim));
+  const rel2 = legacy2.relations.find((r: { factions: number[] }) => r.factions.join("-") === "0-1");
+  rel2.battles = 12;
+  rel2.battlesAtReview = 999;
+  rel2.quietReviews = -7;
+  const loaded2 = loadSimulation(JSON.stringify(legacy2))!;
+  const migrated2 = relationFor(loaded2, 0, 1)!;
+  assert.equal(migrated2.battles, 12);
+  assert.equal(migrated2.quietReviews, 0, "negative quietReviews sanitize to 0");
+  assert.equal(migrated2.battlesAtReview, 12, "snapshot clamps down to battles");
 });
 
 test("the war planner leaves colony-ship supplies in the port when mobilizing", () => {
@@ -2024,7 +2325,11 @@ test("repeated planner reviews never equip past the floor-adjusted total bound",
   sim.ledger.initial.metal += 870;
 
   let sawZeroAdditional = false;
-  for (let i = 0; i < 12; i++) {
+  // Galaxy-depth Task 2 recalibration: with zero production sustainable is 0,
+  // so the sustainable surge caps the first equip at 25% of supplied (~0.49
+  // total, was ~1.7) and stocks drain far slower — the loop horizon extends
+  // 24y -> 200y for the floor guard to bind. The bound assertions are unchanged.
+  for (let i = 0; i < 100; i++) {
     const boundBefore = sol.troops + reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS);
     if (reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS) === 0) sawZeroAdditional = true;
     const troopsBefore = sol.troops;
@@ -2141,8 +2446,8 @@ test("the invasion planner never embarks a settlement below colony-viable popula
   const relation = relationFor(sim, 0, rival.owner)!;
   relation.status = "war";
   relation.sinceYear = sim.year;
-  // A tiny colony garrison: embarking waves would drain it under 2.01 people
-  // (Task 2 scale-up: 2.0 settlers + 0.01 reserve; was 0.21).
+  // A tiny colony garrison: embarking waves would drain it under the staging
+  // floor (Galaxy-depth Task 2 lowered it 2.01 -> 0.21; this port sits at 0.2).
   sol.population = 0.2;
   sol.troops = 0.05;
   stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });

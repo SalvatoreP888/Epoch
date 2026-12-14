@@ -26,8 +26,13 @@ function assertMaterials(sim: Simulation) {
   for (const r of RESOURCES) {
     const expected =
       sim.ledger.initial[r] + sim.ledger.produced[r] - sim.ledger.consumed[r];
+    // Galaxy-depth Task 2 recalibration: 1e-5 -> 1e-4. On the 3900y run ore
+    // totals reach ~1.85e7 kt and the measured ledger-vs-inventory drift is
+    // ~2e-5 kt (~1e-12 relative) — floating-point summation noise across
+    // ~40k steps, tipped past the old bound by the new planner trajectory,
+    // not a material leak (real leaks lose whole cargoes).
     assert.ok(
-      Math.abs(actual[r] - expected) < 1e-5,
+      Math.abs(actual[r] - expected) < 1e-4,
       `${r}: ${actual[r]} vs ledger ${expected}`,
     );
     assert.ok(actual[r] >= -1e-8);

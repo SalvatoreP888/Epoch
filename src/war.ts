@@ -119,12 +119,12 @@ export const TROOP_CIVILIAN_RESERVE = 0.01;
  * invasion are exempt so defence equipping is never floor-blocked.
  */
 export const MOBILIZATION_SUPPLY_HORIZON_YEARS = 15;
-/** Garrison cap as a population fraction in peace (~2%; Task 2 scale-up, was ~1%). */
-export const MOBILIZATION_PEACE_FRACTION = 0.02;
-/** Garrison cap fraction at war for a faction with zero militarization (Task 2: 3%, was 2%). */
-export const MOBILIZATION_WAR_BASE_FRACTION = 0.03;
-/** Hard garrison cap fraction at war, reached at militarization 1 (Task 2: 12%, was 8%). */
-export const MOBILIZATION_MAX_FRACTION = 0.12;
+/** Garrison cap as a population fraction in peace (Galaxy-depth Task 2: 4%, was 2%). */
+export const MOBILIZATION_PEACE_FRACTION = 0.04;
+/** Garrison cap fraction at war for a faction with zero militarization (Galaxy-depth Task 2: 5%, was 3%). */
+export const MOBILIZATION_WAR_BASE_FRACTION = 0.05;
+/** Hard garrison cap fraction at war, reached at militarization 1 (Galaxy-depth Task 2: 20%, was 12%; war fraction is BASE + mil*(MAX-BASE), so 5%+mil*15%). */
+export const MOBILIZATION_MAX_FRACTION = 0.2;
 /** Neighbourhood size used to decide whether a system is on a frontier. */
 export const FRONTIER_NEIGHBOUR_COUNT = 5;
 /** Port metal (kt) kept in reserve above a warship hull's cost before the planner builds another hull. */
@@ -137,18 +137,27 @@ export const STATIONED_WARSHIP_CAP = 3;
 export const ESCORT_WARSHIPS_PER_INVASION = 2;
 /** Troop transports launched per invasion target per war review. */
 export const MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW = 3;
-/** Fraction of a staging port's current garrison that stays home as its defence reserve. */
+/** Fraction of a staging port's current garrison that stays home as its defence reserve (fallback when no garrison cap is supplied). */
 export const HOME_DEFENCE_RESERVE_FRACTION = 0.5;
+/**
+ * Fraction of a staging port's garrison CAP kept home as its defence reserve
+ * when the planner supplies the cap (Galaxy-depth Task 2: 25% of cap, instead
+ * of half the current garrison — a port raised only to its sustainable level
+ * can still embark above this smaller reserve).
+ */
+export const HOME_DEFENCE_CAP_RESERVE_FRACTION = 0.25;
 /** Absolute floor (population units) for the troops left defending a staging port. */
 export const MIN_HOME_DEFENCE_RESERVE = 0.01;
 /**
  * Population floor for an invasion staging port: the planner never embarks a
- * settlement below the population it needs to crew a colony vessel (2.0
- * settlers + the 0.01 settlement reserve; Task 2 scale-up, was 0.21), so
- * tiny colonies are not cannibalized wave by wave into permanent viability
- * collapse.
+ * settlement below this population (plus crossing crew per wave). Galaxy-depth
+ * Task 2 lowered it 2.01 -> 0.21 so small late-game colonies can still
+ * contribute invasion lift instead of being locked out entirely; the home
+ * defence reserve above still guards every staging port.
  */
-export const MIN_STAGING_POPULATION = 2.01;
+export const MIN_STAGING_POPULATION = 0.21;
+/** Own ports gathered for one invasion target per war review (nearest first, star id tie-break); only the nearest also sends escorts. */
+export const MAX_INVASION_ORIGINS = 3;
 /** Port food (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
 export const SUPPLY_ORIGIN_FOOD_RESERVE = 100;
 /** Port fuel (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
@@ -173,6 +182,13 @@ export const GRIEVANCE_DECAY_PER_REVIEW = 1;
 export const EXHAUSTION_TRUCE_YEARS = 12;
 /** Consecutive war reviews with a side unable to field forces required before an exhaustion armistice. */
 export const EXHAUSTION_REVIEWS_REQUIRED = 3;
+/**
+ * Consecutive war reviews (2y each, so 100 years) with no new orbital battle
+ * and no capture attributed to the pair required before a stalemate armistice
+ * ends their war. Ground battles deliberately do not reset this counter —
+ * only the orbital-battle count (relation.battles) and captures do.
+ */
+export const STALEMATE_QUIET_REVIEWS_REQUIRED = 50;
 /**
  * Troop strength (population units) below which a faction counts as having
  * near-zero fieldable force, absent ships or a rebuild path. Also the
@@ -1177,8 +1193,15 @@ export function resolveGroundBattle(
     const capturer = invasion.factionId;
     // A lost world is the deepest grievance there is; it outlives any truce.
     const relation = relationFor(sim, formerOwner, capturer);
-    if (relation)
+    if (relation) {
       relation.grievance = Math.max(0, finiteOrZero(relation.grievance)) + GRIEVANCE_PER_CAPTURE;
+      // Capture attribution: a capture breaks any stalemate quiet streak for
+      // this belligerent pair (attacker and victim share the one relation),
+      // so the next war review re-snapshots from the current battle count.
+      // Ground battles short of capture deliberately do not reset this.
+      relation.quietReviews = 0;
+      relation.battlesAtReview = Number.isFinite(relation.battles) ? relation.battles : 0;
+    }
     addMilitarization(sim, capturer, MILITARIZATION_PER_CAPTURE);
     addMilitarization(sim, formerOwner, MILITARIZATION_PER_CAPTURE);
     star.owner = capturer;

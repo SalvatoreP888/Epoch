@@ -63,8 +63,10 @@ import {
   FRONT_PORT_METAL_TARGET,
   garrisonCapFractionWithNeighbours,
   GRIEVANCE_DECAY_PER_REVIEW,
+  HOME_DEFENCE_CAP_RESERVE_FRACTION,
   HOME_DEFENCE_RESERVE_FRACTION,
   isFrontierStarWithNeighbours,
+  MAX_INVASION_ORIGINS,
   MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW,
   MILITARIZATION_DECAY_PER_REVIEW,
   MIN_HOME_DEFENCE_RESERVE,
@@ -79,6 +81,7 @@ import {
   repairOrbitalDefense,
   resolveGroundBattle,
   resolveOrbitalBattle,
+  STALEMATE_QUIET_REVIEWS_REQUIRED,
   STATIONED_WARSHIP_CAP,
   stationedHulls,
   SUPPLY_CONVOYS_PER_REVIEW,
@@ -86,8 +89,10 @@ import {
   SUPPLY_ORIGIN_FUEL_RESERVE,
   SUPPLY_ORIGIN_METAL_RESERVE,
   reserveFlooredAdditionalTroops,
+  suppliedTroopLimit,
   TROOP_FUEL_PER_YEAR,
   TROOP_FOOD_PER_YEAR,
+  TROOP_METAL_PER_YEAR,
   troopTransportCargo,
   TROOP_TRANSPORT_CAPACITY,
   WAR_REVIEW_INTERVAL_YEARS,
@@ -1199,8 +1204,16 @@ function changeRelation(
 ) {
   relation.status = status;
   relation.sinceYear = sim.year;
-  if (status === "war") relation.battles = 0;
+  if (status === "war") {
+    relation.battles = 0;
+    relation.battlesAtReview = 0;
+    relation.quietReviews = 0;
+  }
   if (status === "war" || status === "truce") relation.stalemateReviews = 0;
+  if (status === "truce") {
+    relation.quietReviews = 0;
+    relation.battlesAtReview = Number.isFinite(relation.battles) ? relation.battles : 0;
+  }
   if (status === "truce" || status === "neutral") {
     // Pressure clears with the guns; grievance deliberately does not — it is
     // the memory that can reignite the war after an exhaustion armistice.
@@ -1946,6 +1959,81 @@ export function farmWorkforceFactor(population: number) {
   );
 }
 
+/**
+ * Terran-only completed-tech check, replicating the complete() closure inside
+ * simulateWorld for the standalone rate helpers below (owner 0 only).
+ */
+function terranComplete(sim: Simulation, star: Star, id: string) {
+  return star.owner === 0 && sim.research.completed.includes(id);
+}
+
+/** Farm food production per year (kt/yr): the single formula simulateWorld produces with (times dt there). */
+export function farmFoodRatePerYear(sim: Simulation, star: Star): number {
+  const farm = star.facilities.find((f) => f.kind === "farm");
+  if (!farm) return 0;
+  const boost = terranComplete(sim, star, "dyson-swarms") ? 1.5 : 1;
+  return (
+    farm.production *
+    star.habitability *
+    boost *
+    (terranComplete(sim, star, "synthetic-biology") ? 2 : 1) *
+    farmWorkforceFactor(star.population)
+  );
+}
+
+/** Civilian food need per year (kt/yr) at current population, closed-cycle discounted; simulateWorld consumes this times dt. */
+export function civilianFoodNeedPerYear(sim: Simulation, star: Star): number {
+  return (1.2 + star.population * 0.00025) * (terranComplete(sim, star, "closed-cycle") ? 0.7 : 1);
+}
+
+/**
+ * Refinery inflow rates per year at full ore supply: ore consumed is the
+ * refinery production times the dyson boost, metal is 45% of that ore times
+ * the forge factor (stellar-forges 3, else orbital-foundries 1.5, Terran-only),
+ * fuel is 19% of that ore (doubled by helium-breeding). simulateWorld scales
+ * metal/fuel by the fraction of ore actually refined each step.
+ */
+export function refineryRatesPerYear(
+  sim: Simulation,
+  star: Star,
+): { ore: number; metal: number; fuel: number } {
+  const refinery = star.facilities.find((f) => f.kind === "refinery");
+  if (!refinery) return { ore: 0, metal: 0, fuel: 0 };
+  const ore = refinery.production * (terranComplete(sim, star, "dyson-swarms") ? 1.5 : 1);
+  const metal =
+    ore *
+    0.45 *
+    (terranComplete(sim, star, "stellar-forges")
+      ? 3
+      : terranComplete(sim, star, "orbital-foundries")
+        ? 1.5
+        : 1);
+  const fuel = ore * 0.19 * (terranComplete(sim, star, "helium-breeding") ? 2 : 1);
+  return { ore, metal, fuel };
+}
+
+/**
+ * Troops (population units) a star's own farm/refinery inflows can sustain
+ * forever: the minimum of the food-surplus, fuel-inflow and metal-inflow
+ * bounds, each divided by the yearly troop upkeep of that resource. Zero for
+ * farm-less, refinery-less, destroyed or unowned stars. The war planner
+ * equips toward this plus a 25%-of-supplied surge (see reviewWar).
+ */
+export function sustainableTroopLimit(sim: Simulation, star: Star): number {
+  if (!star || star.destroyed || star.owner < 0) return 0;
+  const farm = star.facilities.find((f) => f.kind === "farm");
+  const refinery = star.facilities.find((f) => f.kind === "refinery");
+  if (!farm || !refinery) return 0;
+  const foodSurplus = Math.max(0, farmFoodRatePerYear(sim, star) - civilianFoodNeedPerYear(sim, star));
+  const rates = refineryRatesPerYear(sim, star);
+  const limit = Math.min(
+    foodSurplus / TROOP_FOOD_PER_YEAR,
+    rates.fuel / TROOP_FUEL_PER_YEAR,
+    rates.metal / TROOP_METAL_PER_YEAR,
+  );
+  return Number.isFinite(limit) ? Math.max(0, limit) : 0;
+}
+
 function simulateWorld(
   sim: Simulation,
   star: Star,
@@ -1955,8 +2043,7 @@ function simulateWorld(
   instituteLabId?: string,
 ) {
   if (star.owner < 0 || star.destroyed) return;
-  const complete = (id: string) =>
-    star.owner === 0 && sim.research.completed.includes(id);
+  const complete = (id: string) => terranComplete(sim, star, id);
   const boost = complete("dyson-swarms") ? 1.5 : 1;
   const mine = star.facilities.find((f) => f.kind === "mine")!,
     refinery = star.facilities.find((f) => f.kind === "refinery")!,
@@ -2038,45 +2125,24 @@ function simulateWorld(
       MINE_RESERVE_CAP,
       (mine.reserves || 0) + reserveRegen,
     );
-  const refined = consume(
-    sim,
-    refinery.inventory,
-    "ore",
-    refinery.production * dt * boost,
-  );
-  produce(
-    sim,
-    refinery.inventory,
-    "metal",
-    refined *
-      0.45 *
-      (complete("stellar-forges")
-        ? 3
-        : complete("orbital-foundries")
-          ? 1.5
-          : 1),
-  );
-  produce(
-    sim,
-    refinery.inventory,
-    "fuel",
-    refined * 0.19 * (complete("helium-breeding") ? 2 : 1),
-  );
-  // Galaxy-depth Task 1: workforce factor from CURRENT population, applied
-  // inside this same production amount so the saturation capacity below
+  // Galaxy-depth Task 2: refinery and farm production call the shared rate
+  // helpers above (times dt) so simulateWorld, the saturation capacity and
+  // sustainableTroopLimit all read one formula. Metal/fuel scale with the
+  // ore actually refined this step: when refinery ore runs short, refined is
+  // below the ideal ore rate and outputs scale by the same fraction.
+  const refineryRates = refineryRatesPerYear(sim, star);
+  const refined = consume(sim, refinery.inventory, "ore", refineryRates.ore * dt);
+  const refinedFraction =
+    refineryRates.ore > 0 && dt > 0 ? refined / (refineryRates.ore * dt) : 0;
+  produce(sim, refinery.inventory, "metal", refineryRates.metal * dt * refinedFraction);
+  produce(sim, refinery.inventory, "fuel", refineryRates.fuel * dt * refinedFraction);
+  // Galaxy-depth Task 1 workforce factor lives inside farmFoodRatePerYear
+  // (from CURRENT population), so the saturation capacity below
   // (farmFoodProduced/dt) uses the boosted rate Task 9 surplus logic expects.
-  const workforceFactor = farmWorkforceFactor(star.population);
-  const farmFoodProduced =
-    farm.production *
-    star.habitability *
-    dt *
-    boost *
-    (complete("synthetic-biology") ? 2 : 1) *
-    workforceFactor;
+  const farmFoodProduced = farmFoodRatePerYear(sim, star) * dt;
   produce(sim, farm.inventory, "food", farmFoodProduced);
   const closedCycleFactor = complete("closed-cycle") ? 0.7 : 1;
-  const foodNeeded =
-    (1.2 + star.population * 0.00025) * dt * closedCycleFactor;
+  const foodNeeded = civilianFoodNeedPerYear(sim, star) * dt;
   const ate = consume(sim, farm.inventory, "food", foodNeeded);
   const adequate = ate + 1e-8 >= foodNeeded;
   // Task 8 food saturation: carrying capacity from this step's farm output
@@ -3082,17 +3148,25 @@ function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
 }
 
 /**
- * Troops a staging port may embark while keeping its home-defence reserve
- * (half its current garrison, floored) and never dropping the settlement
- * below colony-viable population (crew for this review's waves included).
+ * Troops a staging port may embark while keeping its home-defence reserve and
+ * never dropping the settlement below the staging population floor (crew for
+ * this review's waves included). When the planner supplies the port's
+ * garrison cap, the reserve is 25% of that cap (floored); otherwise it falls
+ * back to half the current garrison (floored), as before multi-origin assembly.
  */
-function invasionBudget(star: Star): number {
+function invasionBudget(star: Star, garrisonCapTroops?: number): number {
   const population = Number.isFinite(star.population) ? Math.max(0, star.population) : 0;
   const troops = Math.min(
     population,
     Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
   );
-  const reserve = Math.max(MIN_HOME_DEFENCE_RESERVE, troops * HOME_DEFENCE_RESERVE_FRACTION);
+  const reserve =
+    garrisonCapTroops !== undefined && Number.isFinite(garrisonCapTroops)
+      ? Math.max(
+          MIN_HOME_DEFENCE_RESERVE,
+          Math.max(0, garrisonCapTroops) * HOME_DEFENCE_CAP_RESERVE_FRACTION,
+        )
+      : Math.max(MIN_HOME_DEFENCE_RESERVE, troops * HOME_DEFENCE_RESERVE_FRACTION);
   const byPop = Math.max(
     0,
     population - MIN_STAGING_POPULATION - crossingCrew * MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW,
@@ -3103,17 +3177,26 @@ function invasionBudget(star: Star): number {
 /**
  * Send one invasion group from a single staging port: warship escorts first
  * (stationed hulls, or build-and-launch when the port holds a surplus above
- * the reserve floors), then troop-transport waves. Same origin for every
- * hull means the same computed voyage, so escorts and transports launched
- * together arrive in the same tick — and arrivals resolve warships first.
+ * the reserve floors), then troop-transport waves. Escorts are sent only when
+ * opts.escorts is true (the default for single-origin calls); multi-origin
+ * groups send escorts from the nearest origin only, so that origin's escorts
+ * and transports share one computed voyage and co-arrive (arrivals resolve
+ * warships first). Later origins' transports arrive staggered and divert if
+ * the blockade still stands — existing arrival logic handles that.
  */
-function dispatchInvasionFrom(sim: Simulation, originSite: PortSite, target: Star) {
+function dispatchInvasionFrom(
+  sim: Simulation,
+  originSite: PortSite,
+  target: Star,
+  garrisonCapTroops?: number,
+  opts: { escorts?: boolean } = {},
+) {
   const origin = originSite.star;
-  let budget = invasionBudget(origin);
+  let budget = invasionBudget(origin, garrisonCapTroops);
   if (budget <= 1e-12) return;
   const defensePoints = Number.isFinite(target.defense) ? Math.max(0, target.defense) : 0;
   const capable = stationedHulls(target) > 0 || defensePoints > ORBITAL_BLOCKADE_THRESHOLD;
-  if (capable) {
+  if (capable && opts.escorts !== false) {
     for (let i = 0; i < ESCORT_WARSHIPS_PER_INVASION; i++) {
       if (stationedHulls(origin) > 0) {
         if (!dispatch(sim, origin.id, target.id, "warship", "autonomous").ok) break;
@@ -3129,6 +3212,9 @@ function dispatchInvasionFrom(sim: Simulation, originSite: PortSite, target: Sta
     }
   }
   for (let wave = 0; wave < MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW; wave++) {
+    // Recompute the allowance per wave (launches deduct troops/population),
+    // as the per-wave stationed count already was.
+    budget = Math.min(budget, invasionBudget(origin, garrisonCapTroops));
     const population = Number.isFinite(origin.population) ? Math.max(0, origin.population) : 0;
     const stationed = Math.min(
       population,
@@ -3141,7 +3227,52 @@ function dispatchInvasionFrom(sim: Simulation, originSite: PortSite, target: Sta
   }
 }
 
-function planInvasion(sim: Simulation, factionId: number, enemyId: number, ports: Map<number, PortSite[]>) {
+/**
+ * Up to MAX_INVASION_ORIGINS own ports that can embark above their
+ * home-defence reserve for `target`, nearest first (travel years, then star
+ * id — a total deterministic order; no RNG draws in the planner).
+ */
+function originsFor(
+  sim: Simulation,
+  ownSites: PortSite[],
+  target: Star,
+  garrisonCapByStar?: Map<Star, number>,
+): PortSite[] {
+  return ownSites
+    .filter(
+      (site) =>
+        travelYears(sim, site.star, target) <= diplomaticRangeYears
+        && invasionBudget(site.star, garrisonCapByStar?.get(site.star)) > 1e-12,
+    )
+    .sort(
+      (a, b) =>
+        travelYears(sim, a.star, target) - travelYears(sim, b.star, target)
+        || a.star.id.localeCompare(b.star.id),
+    )
+    .slice(0, MAX_INVASION_ORIGINS);
+}
+
+/** Dispatch one invasion group: escorts only from the first (nearest) origin, transports from every gathered origin. */
+function dispatchInvasionGroup(
+  sim: Simulation,
+  origins: PortSite[],
+  target: Star,
+  garrisonCapByStar?: Map<Star, number>,
+) {
+  origins.forEach((site, index) => {
+    dispatchInvasionFrom(sim, site, target, garrisonCapByStar?.get(site.star), {
+      escorts: index === 0,
+    });
+  });
+}
+
+function planInvasion(
+  sim: Simulation,
+  factionId: number,
+  enemyId: number,
+  ports: Map<number, PortSite[]>,
+  garrisonCapByStar?: Map<Star, number>,
+) {
   const ownSites = ports.get(factionId) ?? [];
   const enemySites = ports.get(enemyId) ?? [];
   if (!ownSites.length || !enemySites.length) return;
@@ -3152,27 +3283,19 @@ function planInvasion(sim: Simulation, factionId: number, enemyId: number, ports
   );
   if (invasions.length) {
     for (const target of invasions) {
-      const staging = ownSites
-        .filter(
-          (site) =>
-            travelYears(sim, site.star, target) <= diplomaticRangeYears
-            && invasionBudget(site.star) > 1e-12,
-        )
-        .sort(
-          (a, b) =>
-            distanceLY(a.star, target) - distanceLY(b.star, target)
-            || a.star.id.localeCompare(b.star.id),
-        )[0];
-      if (staging) dispatchInvasionFrom(sim, staging, target);
+      const origins = originsFor(sim, ownSites, target, garrisonCapByStar);
+      if (origins.length) dispatchInvasionGroup(sim, origins, target, garrisonCapByStar);
     }
     return;
   }
 
   // Otherwise the nearest enemy border system reachable from a staging port
-  // that can actually embark troops above its home-defence reserve.
+  // that can actually embark troops above its home-defence reserve. The
+  // exhaustive best-pair search is unchanged in shape: it picks the TARGET,
+  // then the group gathers up to MAX_INVASION_ORIGINS ports for that target.
   let best: { origin: PortSite; destination: PortSite; years: number } | undefined;
   for (const origin of ownSites) {
-    if (invasionBudget(origin.star) <= 1e-12) continue;
+    if (invasionBudget(origin.star, garrisonCapByStar?.get(origin.star)) <= 1e-12) continue;
     for (const destination of enemySites) {
       const years = travelYears(sim, origin.star, destination.star);
       if (years > diplomaticRangeYears) continue;
@@ -3187,7 +3310,15 @@ function planInvasion(sim: Simulation, factionId: number, enemyId: number, ports
         best = { origin, destination, years };
     }
   }
-  if (best) dispatchInvasionFrom(sim, best.origin, best.destination.star);
+  if (best) {
+    const target = best.destination.star;
+    dispatchInvasionGroup(
+      sim,
+      originsFor(sim, ownSites, target, garrisonCapByStar),
+      target,
+      garrisonCapByStar,
+    );
+  }
 }
 
 /** A port can spare a freighter's load while keeping the supply reserve floors. */
@@ -3340,6 +3471,9 @@ export function reviewWar(sim: Simulation) {
   // i.e. only after mobilization, which is the last phase that mutates
   // troops/hulls. That loop itself mutates only relation statuses, so a
   // faction's force cannot change while the memo is in use.
+  // Garrison caps computed during mobilization, reused as the home-defence
+  // reserve basis when invasion planning gathers staging ports below.
+  const garrisonCapByStar = new Map<Star, number>();
   const fieldableCache = new Map<number, FieldableForce>();
   const fieldableCached = (factionId: number): FieldableForce => {
     let force = fieldableCache.get(factionId);
@@ -3376,12 +3510,26 @@ export function reviewWar(sim: Simulation) {
         atWarWith,
         factionAtWar,
       );
+      garrisonCapByStar.set(star, cap);
       const current = Math.min(
         Math.max(0, star.population),
         Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
       );
-      const wanted = cap - current;
-      if (wanted > 1e-12) {
+      // Sustainable equip target (Galaxy-depth Task 2), dimensionally split:
+      // sustainable is a TOTAL from inflow rates, supplied is ADDITIONAL from
+      // current stocks. A stockpile surge may take total troops to
+      // sustainable + 25% of supplied per review instead of burning the whole
+      // horizon supply at once; the target is then clamped to the cap.
+      // equipTroops still bounds the actual raise by supplied internally.
+      const sustainable = sustainableTroopLimit(sim, star);
+      const supplied = suppliedTroopLimit(sim, star);
+      const surgeTotal = sustainable + 0.25 * supplied;
+      const targetTotal = Math.min(
+        cap,
+        Math.max(sustainable, Math.min(current + supplied, surgeTotal)),
+      );
+      const additional = Math.max(0, targetTotal - current);
+      if (additional > 1e-12) {
         // Planner stockpile guard: equipping is capped so TOTAL troops stay
         // within the floor-adjusted bound above a colony ship's supplies.
         // Topping every port up to its bare 15-year supply limit would leave
@@ -3393,9 +3541,9 @@ export function reviewWar(sim: Simulation) {
         // are the usual launch origins, and exempting them (probed) pins
         // their stocks below launch floors and stalls settlement.
         const affordable = Boolean(star.invasion)
-          ? wanted
+          ? additional
           : Math.min(
-            wanted,
+            additional,
             reserveFlooredAdditionalTroops(sim, star, shipSupplies.colony),
           );
         if (affordable > 1e-12) equipTroops(sim, star, affordable);
@@ -3435,12 +3583,34 @@ export function reviewWar(sim: Simulation) {
       relation.stalemateReviews = firstForce.canField && secondForce.canField
         ? 0
         : (Number.isFinite(relation.stalemateReviews) ? Math.max(0, relation.stalemateReviews) : 0) + 1;
+      // Stalemate turnover: count consecutive war reviews where the orbital
+      // battle count is unchanged since the last review and no capture was
+      // attributed (resolveGroundBattle resets both counters on a capture).
+      // Ground battles deliberately do not reset this — only orbital battles
+      // (relation.battles) and captures break a quiet streak.
+      const battlesNow = Number.isFinite(relation.battles) ? Math.max(0, relation.battles) : 0;
+      const battlesSnapshot = Number.isFinite(relation.battlesAtReview)
+        ? relation.battlesAtReview
+        : battlesNow;
+      relation.quietReviews =
+        battlesNow === battlesSnapshot
+          ? (Number.isFinite(relation.quietReviews) ? Math.max(0, relation.quietReviews) : 0) + 1
+          : 0;
+      relation.battlesAtReview = battlesNow;
       if (relation.stalemateReviews >= EXHAUSTION_REVIEWS_REQUIRED)
         changeRelation(
           sim,
           relation,
           "truce",
           `${pair} agreed to a ${EXHAUSTION_TRUCE_YEARS}-year armistice after ${relation.battles} resolved ${relation.battles === 1 ? "battle" : "battles"} left at least one side unable to field forces. The grievances that started the war remain.`,
+          relation.lastIncident?.starId ?? relation.ports?.[0],
+        );
+      else if (relation.quietReviews >= STALEMATE_QUIET_REVIEWS_REQUIRED)
+        changeRelation(
+          sim,
+          relation,
+          "truce",
+          `${pair} agreed to a ${EXHAUSTION_TRUCE_YEARS}-year armistice after 100 years with no resolved battle or capture. The grievances that started the war remain.`,
           relation.lastIncident?.starId ?? relation.ports?.[0],
         );
       continue;
@@ -3536,7 +3706,7 @@ export function reviewWar(sim: Simulation) {
   // above are reflected even though the index was built before it.
   for (const faction of sim.factions) {
     const enemyIds = warEnemiesOf(index, faction.id);
-    for (const enemyId of enemyIds) planInvasion(sim, faction.id, enemyId, ports);
+    for (const enemyId of enemyIds) planInvasion(sim, faction.id, enemyId, ports, garrisonCapByStar);
   }
   planSupplyConvoys(sim, ports, index, neighboursByStar);
 }
@@ -4133,6 +4303,19 @@ export function migrateSimulation(value: unknown): Simulation | null {
       relation.stalemateReviews = Number.isFinite(relation.stalemateReviews)
         ? Math.max(0, relation.stalemateReviews)
         : 0;
+      // Stalemate tracking (Galaxy-depth Task 2): old saves gain safe defaults
+      // — battles sanitized to a finite count, quietReviews floored at 0, and
+      // the battle snapshot clamped into [0, battles] (absent means "now").
+      const battlesNow = Number.isFinite(relation.battles) ? Math.max(0, relation.battles) : 0;
+      relation.battles = battlesNow;
+      relation.quietReviews = Number.isFinite(relation.quietReviews)
+        ? Math.max(0, relation.quietReviews)
+        : 0;
+      const battlesAtReviewRaw =
+        typeof relation.battlesAtReview === "number" && Number.isFinite(relation.battlesAtReview)
+          ? relation.battlesAtReview
+          : battlesNow;
+      relation.battlesAtReview = Math.min(battlesNow, Math.max(0, battlesAtReviewRaw));
       // Stripped browser saves (persistence.saveGame) store relation events as
       // ids, since the events array itself is saved in full. Restore the very
       // same event objects from sim.events; an id whose event aged out of the
