@@ -743,8 +743,9 @@ test("friendly landing transfers exact survivors, troops and remaining cargo to 
   const enRouteFood = 0.08 * TROOP_FOOD_PER_YEAR * 0.1;
   near(neutral.troops, 0.08);
   // Task 8: emptyStar left farm production at 0, so carrying capacity is 0
-  // and adequate-food growth is 0 for this step (was a full 0.003/yr grow
-  // step, Task 2). Then the ship's people arrive.
+  // and there is no adequate-food growth step this tick (any rate, incl.
+  // the galaxy-depth 0.008/yr, saturates to zero at zero capacity). Then
+  // the ship's people arrive.
   near(neutral.population, 5 + 0.08 + 0.0004);
   const port = portOf(neutral);
   near(port.inventory.food, launchedCargo.food - enRouteFood);
@@ -853,8 +854,8 @@ test("enemy landing creates and strengthens an invasion without changing ownersh
   near(rival.invasion!.supplies.fuel, firstCargo.fuel + secondCargo.fuel);
   near(rival.invasion!.supplies.metal, firstCargo.metal + secondCargo.metal);
   // Task 8: emptyStar left farm production at 0 (capacity 0), so there is
-  // no adequate-food growth step (was 10 * exp(0.003*0.1)); the landed
-  // troops' populations then arrive.
+  // no adequate-food growth step this tick; the landed troops' populations
+  // then arrive.
   near(rival.population, 10 + 0.1 + 0.0004 + 0.05 + 0.0004);
   near(rival.troops, 0);
   for (const r of RESOURCES) near(portOf(rival).inventory[r], rivalPortBefore[r]);
@@ -1582,63 +1583,63 @@ test("reviewWar mobilizes to the peace cap and higher war caps on the frontier",
 
 // --- Task 2: population and army scale-up ---
 
-test("colony ships carry 2.0 settlers (8.0 with generation-ships) and deduct them from the origin", () => {
+test("colony ships carry 20.0 settlers (80.0 with generation-ships) and deduct them from the origin", () => {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   sim.nextWarReview = Infinity;
   const sol = sim.stars[0];
   const neutral = sim.stars.find((s) => s.owner < 0)!;
   moveNearSol(sim, neutral);
-  sol.population = 20;
+  sol.population = 200;
   sol.troops = 0;
   stockPort(sim, sol, { food: 10000, fuel: 10000, metal: 10000 });
 
   assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
   const ship = sim.ships.at(-1)!;
   assert.equal(ship.kind, "colony");
-  // Task 2 scale-up: base colony passengers are 2.0 (was 0.2); ship.population
+  // Galaxy-depth Task 1: base colony passengers are 20.0 (was 2.0); ship.population
   // is exactly the passengers and launch deducts it from the origin.
-  near(ship.population, 2.0, 1e-9);
-  near(sol.population, 18, 1e-9);
+  near(ship.population, 20.0, 1e-9);
+  near(sol.population, 180, 1e-9);
 
-  // Generation ships (Terran research) carry 8.0 (was 0.8).
+  // Generation ships (Terran research) carry 80.0 (was 8.0).
   const secondNeutral = sim.stars.find((s) => s.owner < 0 && s !== neutral)!;
   moveNearSol(sim, secondNeutral);
   sim.research.completed.push("generation-ships");
   assert.ok(dispatchShip(sim, sol.id, secondNeutral.id, "colony").ok);
   const generationShip = sim.ships.at(-1)!;
-  near(generationShip.population, 8.0, 1e-9);
-  near(sol.population, 10, 1e-9);
+  near(generationShip.population, 80.0, 1e-9);
+  near(sol.population, 100, 1e-9);
   assertMaterials(sim);
 });
 
-test("a 2.0-population origin cannot send a 2.0 colony ship and strand the settlement below its reserve", () => {
+test("a 20.0-population origin cannot send a 20.0 colony ship and strand the settlement below its reserve", () => {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   sim.nextWarReview = Infinity;
   const sol = sim.stars[0];
   const neutral = sim.stars.find((s) => s.owner < 0)!;
   moveNearSol(sim, neutral);
-  sol.population = 2.0;
+  sol.population = 20.0;
   sol.troops = 0;
   stockPort(sim, sol, { food: 10000, fuel: 10000, metal: 10000 });
   const shipsBefore = sim.ships.length;
 
-  // Task 2: passengers are 2.0, so the origin needs >= 2.0 + 0.01 reserve.
+  // Galaxy-depth Task 1: passengers are 20.0, so the origin needs >= 20.0 + 0.01 reserve.
   const refused = dispatchShip(sim, sol.id, neutral.id, "colony");
   assert.equal(refused.ok, false, refused.message);
   assert.equal(sim.ships.length, shipsBefore);
-  near(sol.population, 2.0, 0);
+  near(sol.population, 20.0, 0);
 
   // Exactly at the floor it launches and leaves precisely the reserve behind.
-  sol.population = 2.01;
+  sol.population = 20.01;
   assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
-  near(sim.ships.at(-1)!.population, 2.0, 1e-9);
+  near(sim.ships.at(-1)!.population, 20.0, 1e-9);
   near(sol.population, 0.01, 1e-9);
   assertMaterials(sim);
 });
 
-test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () => {
+test("adequate-food growth is 0.008/yr and starvation decline is -0.003/yr", () => {
   const grown = createSimulation();
   grown.nextAutonomy = Infinity;
   grown.nextWarReview = Infinity;
@@ -1651,18 +1652,22 @@ test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () 
   grown.ledger.initial.food += 100000;
   // Task 8: emptyStar zeroed farm production, which now means zero carrying
   // capacity and zero adequate-food growth. Restore a production rate whose
-  // capacity (~84M pop) keeps pop=5 far below saturation, so the saturation
-  // factor stays 1 within the 1e-6 pin and this still isolates the 0.003 rate.
+  // capacity (~84M pop, lifted ~3% by the galaxy-depth workforce factor at
+  // pop=5) keeps pop=5 far below saturation, so the saturation factor stays
+  // 1 within the 1e-6 pin and this still isolates the 0.008 rate.
   farm.production = 22000;
 
   tick(grown, 100);
 
-  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007) — over
-  // 100 years the increment is more than 3x the old increment.
-  near(sol.population, 5 * Math.exp(0.003 * 100), 1e-6);
+  // Galaxy-depth Task 1: adequate-food growth is now 0.008/yr (was 0.003) — over
+  // 100 years the increment is more than 2x the old 0.003 rate's increment.
+  // Tolerance widened 1e-6 -> 2e-6 (commented recalibration): at the faster
+  // rate the tiny saturation deficit (pop 5 vs ~89M capacity) integrates to
+  // ~1.1e-6 over 100y, just over the old pin.
+  near(sol.population, 5 * Math.exp(0.008 * 100), 2e-6);
   assert.ok(
-    sol.population - 5 > 3 * (5 * Math.exp(0.0007 * 100) - 5),
-    "100y adequate-food growth increment exceeds 3x the old rate's increment",
+    sol.population - 5 > 2 * (5 * Math.exp(0.003 * 100) - 5),
+    "100y adequate-food growth increment exceeds 2x the old 0.003 rate's increment",
   );
   assertMaterials(grown);
 
@@ -1679,6 +1684,38 @@ test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () 
   // Task 2 scale-up: starvation decline is now -0.003/yr (was -0.006).
   near(hungry.population, 5 * Math.exp(-0.003 * 10), 1e-6);
   assertMaterials(starving);
+});
+
+test("farm output scales with workforce: pop 20000 produces >2.5x pop 0 (galaxy-depth Task 1)", () => {
+  // Same star fixture twice; only population differs. Workforce factor is
+  // min(4, 1 + sqrt(pop/5000)): 1.0 at pop 0, 3.0 at pop 20000, so produced
+  // food over 10y should be ~3x (pop growth over the tick lifts it slightly).
+  // Measured via ledger.produced.food delta (Sol is the only owned star, so
+  // this is exactly this farm's output, immune to hauler transfers/consumption).
+  const measure = (population: number) => {
+    const sim = createSimulation();
+    sim.nextAutonomy = Infinity;
+    sim.nextWarReview = Infinity;
+    const sol = sim.stars[0];
+    emptyStar(sim, sol);
+    const farm = sol.facilities.find((f) => f.kind === "farm")!;
+    farm.production = 100;
+    farm.inventory.food = 100000;
+    sim.ledger.initial.food += 100000;
+    sol.population = population;
+    sol.troops = 0;
+    const producedBefore = sim.ledger.produced.food;
+    tick(sim, 10);
+    assertMaterials(sim);
+    return sim.ledger.produced.food - producedBefore;
+  };
+  const atZero = measure(0);
+  const at20000 = measure(20000);
+  assert.ok(atZero > 0, `pop-0 farm produces food (${atZero})`);
+  assert.ok(
+    at20000 > 2.5 * atZero,
+    `pop-20000 farm output ${at20000} must exceed 2.5x pop-0 output ${atZero}`,
+  );
 });
 
 test("population saturates near farm carrying capacity, leaving a food surplus (Task 8)", () => {
@@ -1699,14 +1736,21 @@ test("population saturates near farm carrying capacity, leaving a food surplus (
   // (0.85 * 0.7 = 0.595 of capacity) to keep the same saturationFactor = 0.15
   // this test has always isolated; at the old 0.85-of-capacity placement the
   // population would now sit above the asymptote and never grow at all.
-  const capacity = (farm.production * sol.habitability) / 0.00025;
+  // Galaxy-depth Task 1 recalibration: farm output now carries the workforce
+  // factor min(4, 1 + sqrt(pop/5000)), which is capped at x4 for any pop
+  // >= 45000 (this fixture sits at ~201k), so effective capacity is 4x the
+  // base rate. The fixture stays at 85% of the effective asymptote, keeping
+  // the same saturationFactor = 0.15 isolation.
+  const baseCapacity = (farm.production * sol.habitability) / 0.00025;
+  const capacity = baseCapacity * 4;
   sol.population = capacity * 0.85 * FOOD_SATURATION_FRACTION;
   const startPop = sol.population;
   const foodBefore = farm.inventory.food + portOf(sol).inventory.food;
 
   tick(sim, 100);
 
-  const unsaturatedGain = startPop * (Math.exp(0.003 * 100) - 1);
+  // Galaxy-depth Task 1: unsaturated comparison now uses the 0.008/yr rate.
+  const unsaturatedGain = startPop * (Math.exp(0.008 * 100) - 1);
   const gain = sol.population - startPop;
   assert.ok(gain > 0, "population still grows below carrying capacity");
   assert.ok(
@@ -1739,7 +1783,12 @@ test("star at saturation equilibrium accumulates a farm food surplus (Task 9)", 
   farm.inventory.food = 100000;
   sim.ledger.initial.food += 100000;
   sol.troops = 0;
-  const capacity = (farm.production * sol.habitability) / 0.00025;
+  // Galaxy-depth Task 1 recalibration: effective capacity includes the farm
+  // workforce factor, capped at x4 for pop >= 45000 (this fixture sits at
+  // ~237k), so the parked equilibrium is 0.7 * (4x base capacity), not
+  // 0.7 * base capacity.
+  const baseCapacity = (farm.production * sol.habitability) / 0.00025;
+  const capacity = baseCapacity * 4;
   sol.population = capacity * 0.7;
   // All food on the star: farm + port + inert lab + in-flight haulers, so
   // internal transfers cannot fake or hide accumulation.

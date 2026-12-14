@@ -102,8 +102,8 @@ function assertMaterials(sim: Simulation) {
   ship.totalYears = 0.1;
   tick(sim, 0.1);
   assert.equal(neutral.owner, 0);
-  // Task 2 scale-up: colony ships now land 2.0 settlers (was 0.2).
-  assert.equal(neutral.population, 2.0);
+  // Galaxy-depth Task 1: colony ships now land 20.0 settlers (was 2.0).
+  assert.equal(neutral.population, 20.0);
   assertMaterials(sim);
   // A colony already claimed by the same faction accepts the arriving settlers.
   const target = sim.stars.find((s) => s.owner < 0)!;
@@ -114,12 +114,13 @@ function assertMaterials(sim: Simulation) {
   first.totalYears = following.totalYears = 0.1;
   tick(sim, 0.1);
   assert.ok(!sim.ships.includes(following));
-  // Task 2 scale-up: two colony ships land 2.0 settlers each (was 0.4 total).
-  assert.equal(target.population, 4.0);
+  // Galaxy-depth Task 1: two colony ships land 20.0 settlers each (was 4.0 total).
+  assert.equal(target.population, 40.0);
   assertMaterials(sim);
   // Too-small settlements cannot duplicate inhabitants to crew a new vessel
-  // (Task 2: the floor is now 2.0 passengers + 0.01 reserve, so 2.0 refuses).
-  neutral.population = 2.0;
+  // (Galaxy-depth Task 1: the floor is now 20.0 passengers + 0.01 reserve,
+  // so a 20.0-population origin refuses).
+  neutral.population = 20.0;
   const other = sim.stars.find((s) => s.owner < 0)!;
   assert.equal(dispatchShip(sim, neutral.id, other.id, "colony").ok, false);
 }

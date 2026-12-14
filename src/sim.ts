@@ -1148,11 +1148,12 @@ const populationReserve = 0.01;
 
 function passengersFor(sim: Simulation, owner: number, kind: ShipKind) {
   if (kind !== "colony") return crossingCrew;
-  // Task 2 scale-up: 2.0M settlers per colony ship (8.0M on generation
-  // ships); was 0.2 / 0.8. Dispatch still reserves 0.01 at the origin.
+  // Galaxy-depth Task 1: 20.0M settlers per colony ship (80.0M on generation
+  // ships); was 2.0 / 8.0 (Task 2 scale-up from 0.2 / 0.8). Dispatch still
+  // reserves 0.01 at the origin, so it refuses origins below passengers+0.01.
   return owner === 0 && sim.research.completed.includes("generation-ships")
-    ? 8.0
-    : 2.0;
+    ? 80.0
+    : 20.0;
 }
 
 function operatingPort(star: Star | undefined) {
@@ -1928,6 +1929,23 @@ function researchLabTarget(sim: Simulation) {
  */
 export const FOOD_SATURATION_FRACTION = 0.7;
 
+/**
+ * Galaxy-depth Task 1: farm workforce scaling. More people work the farms,
+ * so output is multiplied by min(cap, 1 + sqrt(population/scale)), computed
+ * from the star's current population each production step (population units
+ * are millions: Sol's start 8400 gives ~2.3x; pop 20000 gives 3x; the cap
+ * binds from pop 45000 up). The saturation capacity below reuses the same
+ * boosted step amount, so the Task 9 surplus logic stays consistent.
+ */
+export const FARM_WORKFORCE_CAP = 4;
+export const FARM_WORKFORCE_POPULATION_SCALE = 5000;
+export function farmWorkforceFactor(population: number) {
+  return Math.min(
+    FARM_WORKFORCE_CAP,
+    1 + Math.sqrt(Math.max(0, population) / FARM_WORKFORCE_POPULATION_SCALE),
+  );
+}
+
 function simulateWorld(
   sim: Simulation,
   star: Star,
@@ -2044,12 +2062,17 @@ function simulateWorld(
     "fuel",
     refined * 0.19 * (complete("helium-breeding") ? 2 : 1),
   );
+  // Galaxy-depth Task 1: workforce factor from CURRENT population, applied
+  // inside this same production amount so the saturation capacity below
+  // (farmFoodProduced/dt) uses the boosted rate Task 9 surplus logic expects.
+  const workforceFactor = farmWorkforceFactor(star.population);
   const farmFoodProduced =
     farm.production *
     star.habitability *
     dt *
     boost *
-    (complete("synthetic-biology") ? 2 : 1);
+    (complete("synthetic-biology") ? 2 : 1) *
+    workforceFactor;
   produce(sim, farm.inventory, "food", farmFoodProduced);
   const closedCycleFactor = complete("closed-cycle") ? 0.7 : 1;
   const foodNeeded =
@@ -2075,10 +2098,11 @@ function simulateWorld(
           Math.max(0, 1 - star.population / (foodCapacity * FOOD_SATURATION_FRACTION)),
         )
       : 0;
-  // Task 2 scale-up: adequate food grows 0.003/yr and starvation falls
-  // 0.003/yr (was +0.0007 / -0.006); the posthuman x2 is unchanged.
+  // Galaxy-depth Task 1: adequate food grows 0.008/yr (was 0.003, Task 2
+  // scale-up from +0.0007); starvation still falls 0.003/yr (was -0.006);
+  // the posthuman x2 is unchanged. Saturation multiplies the new rate.
   star.population *= Math.exp(
-    (adequate ? 0.003 * saturationFactor : -0.003) *
+    (adequate ? 0.008 * saturationFactor : -0.003) *
       dt *
       (complete("posthuman") ? 2 : 1),
   );
