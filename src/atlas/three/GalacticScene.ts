@@ -12,6 +12,7 @@ import { surveySourcesInView } from "../SurveyCatalog";
 import { relationLinks, WAR_COLOR } from "../relationLinks";
 import {
   Dots,
+  Fills,
   Routes,
   TAU,
   clamp,
@@ -101,10 +102,12 @@ export class GalacticScene {
   private readonly seed: number;
   private readonly markers = new Dots(4800);
   private readonly routes = new Routes(32000);
+  private readonly fills = new Fills(16000);
   private readonly positions = new Map<string, THREE.Vector3>();
   private readonly colors = new Map<string, THREE.Color>();
   private readonly xyz = new THREE.Vector3();
   private readonly scratch = new THREE.Vector3();
+  private readonly centroid = new THREE.Vector3();
   private readonly previousEvents = new Map<number, number>();
   private frontlineCache: Array<[Star, Star]> = [];
   private frontlineSignature = "";
@@ -122,9 +125,11 @@ export class GalacticScene {
       this.haze.object,
       this.field.object,
       this.catalog.root,
+      this.fills.object,
       this.routes.object,
       this.markers.object,
     );
+    this.fills.object.renderOrder = -3;
     this.routes.object.renderOrder = -2;
     this.markers.object.renderOrder = 1;
     if (!cached) this.loadField();
@@ -193,21 +198,49 @@ export class GalacticScene {
     );
   }
 
-  private addTerritories(frame: ChartFrame, stars: Star[]) {
-    if (frame.layer !== "political") return;
-    const regions = new Map<
-      string,
-      { owner: number; points: THREE.Vector3[] }
-    >();
+  private addTerritories(frame: ChartFrame, stars: Star[], contacts: Contact[]) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    // One dimming mechanism for fills: material opacity per layer, with
+    // vertex light kept at 1 so faction colours stay true.
+    this.fills.object.material.opacity =
+      frame.layer === "political" ? 0.5 : 0.35;
+    type Group = {
+      owner: number;
+      points: THREE.Vector3[];
+      count: number;
+      sumX: number;
+      sumZ: number;
+      capital: Star | undefined;
+      capitalPop: number;
+    };
+    const regions = new Map<string, Group>();
     const padding = (frame.span / LIGHT_YEARS_PER_UNIT) * 0.011;
     for (const star of stars) {
       if (star.owner < 0 || star.destroyed) continue;
       const position = this.positions.get(star.id);
       if (!position || !this.onScreen(position, frame)) continue;
       const key = star.owner + "/" + star.region;
-      if (!regions.has(key))
-        regions.set(key, { owner: star.owner, points: [] });
-      const points = regions.get(key)!.points;
+      let group = regions.get(key);
+      if (!group) {
+        group = {
+          owner: star.owner,
+          points: [],
+          count: 0,
+          sumX: 0,
+          sumZ: 0,
+          capital: undefined,
+          capitalPop: -1,
+        };
+        regions.set(key, group);
+      }
+      group.count++;
+      group.sumX += position.x;
+      group.sumZ += position.z;
+      if (star.population > group.capitalPop) {
+        group.capitalPop = star.population;
+        group.capital = star;
+      }
+      const points = group.points;
       for (let i = 0; i < 8; i++) {
         const angle = (i * TAU) / 8;
         points.push(
@@ -219,16 +252,62 @@ export class GalacticScene {
         );
       }
     }
-    for (const { owner, points } of regions.values()) {
+    const bestByOwner = new Map<number, Group>();
+    for (const group of regions.values()) {
+      const { owner, points, count } = group;
       const outline = hull(points);
-      const ink = this.ink(frame.sim.factions[owner].color);
-      for (let i = 0; i < outline.length; i++)
-        this.routes.add(
-          outline[i],
-          outline[(i + 1) % outline.length],
-          ink,
-          0.38,
+      const faction = frame.sim.factions[owner];
+      const ink = this.ink(faction.color);
+      if (frame.layer === "political") {
+        for (let i = 0; i < outline.length; i++)
+          this.routes.add(
+            outline[i],
+            outline[(i + 1) % outline.length],
+            ink,
+            0.38,
+          );
+      }
+      if (outline.length >= 3 && count > 0) {
+        this.centroid.set(
+          group.sumX / count,
+          -padding * 0.13,
+          group.sumZ / count,
         );
+        for (let i = 0; i < outline.length; i++)
+          this.fills.addTriangle(
+            this.centroid,
+            outline[i],
+            outline[(i + 1) % outline.length],
+            ink,
+            1,
+          );
+      }
+      const best = bestByOwner.get(owner);
+      if (!best || count > best.count) bestByOwner.set(owner, group);
+    }
+    if (frame.band !== "neighborhood") {
+      for (const group of bestByOwner.values()) {
+        if (!group.capital || group.count <= 0) continue;
+        const faction = frame.sim.factions[group.owner];
+        contacts.push({
+          position: new THREE.Vector3(
+            group.sumX / group.count,
+            -padding * 0.13,
+            group.sumZ / group.count,
+          ),
+          // Labels.draw reads target.label for the text, so it must carry
+          // the faction name; id stays the capital star so clicks work.
+          target: {
+            kind: "star",
+            id: group.capital.id,
+            label: faction.name,
+            r: 10,
+          },
+          label: faction.name,
+          labelColor: faction.color,
+          priority: 7,
+        });
+      }
     }
   }
 
@@ -479,7 +558,7 @@ export class GalacticScene {
         priority: selected ? 9 : capital ? 6 : faction ? 4 : 1,
       });
     }
-    this.addTerritories(frame, sim.stars);
+    this.addTerritories(frame, sim.stars, contacts);
     this.addRelationLinks(frame, contacts);
     this.addFrontlines(frame, contacts);
     this.addInvasions(frame);
@@ -594,6 +673,7 @@ export class GalacticScene {
         if (frame.motion - start > 5) this.previousEvents.delete(id);
     this.markers.commit();
     this.routes.commit();
+    this.fills.commit();
     return contacts;
   }
 

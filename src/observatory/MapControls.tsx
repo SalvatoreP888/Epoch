@@ -304,6 +304,9 @@ export default function MapControls({
                 its crossing.
               </p>
             )}
+            {(layer === "political" || layer === "diplomacy") && (
+              <p className="obs-layer-note">Blocks = empire territory</p>
+            )}
             {stop === "galaxy" && (
               <label className="obs-angle">
                 Viewing angle <output>{inclination}°</output>

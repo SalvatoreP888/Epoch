@@ -234,6 +234,76 @@ export class Routes {
   }
 }
 
+/** Filled triangle soup for territory blocks; capacity is in triangles. */
+export class Fills {
+  readonly object: THREE.Mesh<
+    THREE.BufferGeometry,
+    THREE.MeshBasicMaterial
+  >;
+  private readonly position;
+  private readonly color;
+  private count = 0;
+
+  constructor(private readonly capacity: number) {
+    const geometry = new THREE.BufferGeometry();
+    this.position = floatAttribute(geometry, "position", capacity * 3, 3);
+    this.color = floatAttribute(geometry, "color", capacity * 3, 3);
+    geometry.setDrawRange(0, 0);
+    this.object = new THREE.Mesh(
+      geometry,
+      new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.5,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    this.object.frustumCulled = false;
+  }
+
+  addTriangle(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    c: THREE.Vector3,
+    tint: THREE.Color,
+    light: number,
+  ) {
+    if (this.count + 3 > this.capacity * 3) return;
+    this.position.setXYZ(this.count, a.x, a.y, a.z);
+    this.position.setXYZ(this.count + 1, b.x, b.y, b.z);
+    this.position.setXYZ(this.count + 2, c.x, c.y, c.z);
+    this.color.setXYZ(
+      this.count,
+      tint.r * light,
+      tint.g * light,
+      tint.b * light,
+    );
+    this.color.setXYZ(
+      this.count + 1,
+      tint.r * light,
+      tint.g * light,
+      tint.b * light,
+    );
+    this.color.setXYZ(
+      this.count + 2,
+      tint.r * light,
+      tint.g * light,
+      tint.b * light,
+    );
+    this.count += 3;
+  }
+
+  commit() {
+    this.object.geometry.setDrawRange(0, this.count);
+    if (this.count > 0) {
+      upload(this.position, this.count);
+      upload(this.color, this.count);
+    }
+    this.count = 0;
+  }
+}
+
 export function spectrum(type: string) {
   if (type.startsWith("B")) return "#91bdfb";
   if (type.startsWith("A")) return "#cadcf8";
