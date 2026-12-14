@@ -4,9 +4,9 @@ A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Wa
 
 ## Desktop launchers
 
-Download a launcher for your platform, then extract the entire ZIP before playing. Builds of the current version (the war simulation and modern UI) are produced locally into `release/` by the packaging step below (`EPOCH-Windows.zip` and `EPOCH-macOS.zip`, plus `EPOCH-source.zip` in this folder).
+Download a launcher for your platform from the [EPOCH v1.1.0 release](https://github.com/SalvatoreP888/Epoch/releases/tag/v1.1.0), then extract the entire ZIP before playing. You can also rebuild them locally into `release/` with the packaging step below (`EPOCH-Windows.zip` and `EPOCH-macOS.zip`, plus `EPOCH-source.zip` in this folder).
 
-> **Older release:** the [EPOCH v1.0.0 downloads](https://github.com/SalvatoreP888/Epoch/releases/tag/v1.0.0) on GitHub predate the war simulation — they are the earlier peaceful build, without garrisons, invasions, frontlines or endless wars. Use a locally packaged v1.1.0 build or **Play from source** below (`npm ci`, then `npm run dev`) for the current rules.
+> **Older release:** the [EPOCH v1.0.0 downloads](https://github.com/SalvatoreP888/Epoch/releases/tag/v1.0.0) predate the war simulation — they are the earlier peaceful build, without garrisons, invasions, frontlines or endless wars. Use the v1.1.0 release or **Play from source** below (`npm ci`, then `npm run dev`) for the current rules.
 
 - **Mac (Apple silicon or Intel)** — Extract `EPOCH-macOS.zip`, open the resulting EPOCH folder, and double-click **Play EPOCH.command**.
 - **Windows x64** — Extract `EPOCH-Windows.zip` and double-click **EPOCH.exe**.
