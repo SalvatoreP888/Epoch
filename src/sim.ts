@@ -3687,7 +3687,8 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         // exactly once, here at the completion moment.
         applyMiningCompletionGrant(sim, tech.id);
         labTarget = researchLabTarget(sim);
-        instituteLabId = researchInstitute(sim)?.lab.id;
+        const institute = researchInstitute(sim);
+        instituteLabId = institute?.lab.id;
         // A completion is the only in-tick event that can change mining
         // rates; refresh the tick-hoisted values for the next fixed step.
         refreshMiningTickState(sim, miningState);
@@ -3695,7 +3696,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
           sim,
           "research",
           `${tech.name} completed. A new chapter begins for the Terran Union.`,
-          "sol",
+          institute?.star.id ?? "sol",
         );
       }
     }

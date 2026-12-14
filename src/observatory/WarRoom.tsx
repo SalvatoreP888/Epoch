@@ -138,8 +138,8 @@ export default function WarRoomCard({
           <dd>{stats.barrenWorldsConsumed.toLocaleString()}</dd>
         </div>
         <div>
-          <dt>Barren ore mined</dt>
-          <dd>{formatTonnes(stats.barrenOreExtracted)} kt</dd>
+          <dt>Barren ore mined (kt)</dt>
+          <dd>{formatTonnes(stats.barrenOreExtracted)}</dd>
         </div>
       </dl>
       {wars.length > 0 ? (

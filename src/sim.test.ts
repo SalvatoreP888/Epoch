@@ -219,6 +219,14 @@ function assertMaterials(sim: Simulation) {
         `${r} must be drawn from the alien institute lab`,
       );
     assert.deepEqual(solLab.inventory, solBefore, "Sol lab untouched");
+    // The completion log is filed at the relocated institute star, not Sol.
+    sim.research.progress = 0.999999;
+    tick(sim, 0.1);
+    assert.ok(sim.research.completed.includes(tech.id));
+    const completion = sim.events.find(
+      (e) => e.type === "research" && e.message.includes(tech.name),
+    );
+    assert.equal(completion?.starId, rival.id, "completion logged at the institute star");
     assertMaterials(sim);
   }
   // (c) No owned labs anywhere: unavailable, and nothing mutates.
