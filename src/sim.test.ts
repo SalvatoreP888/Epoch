@@ -12,6 +12,7 @@ import {
   intervene,
   materialTotals,
   queueResearch,
+  nextMiningTech,
   getStats,
   RESOURCES,
   SIMULATION_VERSION,
@@ -151,6 +152,81 @@ function assertMaterials(sim: Simulation) {
     false,
     "Research may not teleport material from another facility",
   );
+}
+// Task 8: the research institute relocates when Sol falls. queueResearch draws
+// on the institute lab (Sol while Terran-held, else faction 0's home lab, else
+// the owned lab richest in science) instead of stalling forever on Sol.
+{
+  const stockLab = (sim: Simulation, starId: string, techId: string) => {
+    const star = sim.stars.find((s) => s.id === starId)!;
+    const lab = star.facilities.find((f) => f.kind === "lab")!;
+    const tech = sim.techs.find((t) => t.id === techId)!;
+    for (const r of RESOURCES) {
+      const extra = tech.cost[r] + 100;
+      lab.inventory[r] += extra;
+      sim.ledger.initial[r] += extra;
+    }
+    return lab;
+  };
+  // (a) Sol captured by faction 1: its stocked lab is the richest-science
+  // fallback, so the next mining tech queues and pays from the Sol lab.
+  {
+    const sim = createSimulation();
+    assert.ok(intervene(sim, sim.stars[1].id, "seed").ok);
+    const sol = sim.stars[0];
+    sol.owner = 1;
+    const tech = nextMiningTech(sim)!;
+    const lab = stockLab(sim, sol.id, tech.id);
+    const before = { ...lab.inventory };
+    const result = queueResearch(sim, tech.id);
+    assert.ok(result.ok, result.message);
+    assert.equal(sim.research.active, tech.id);
+    for (const r of RESOURCES)
+      assert.ok(
+        Math.abs(lab.inventory[r] - (before[r] - tech.cost[r])) < 1e-9,
+        `${r} must be drawn from the captured Sol lab`,
+      );
+    assertMaterials(sim);
+  }
+  // (b) Faction 0 extinct (no star owned by 0): an alien lab richest in
+  // science becomes the institute and pays for the queued tech.
+  {
+    const sim = createSimulation();
+    const rival = sim.stars[1];
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    for (const star of sim.stars) if (star.owner === 0) star.owner = rival.owner;
+    assert.ok(sim.stars.every((s) => s.owner !== 0), "fixture: faction 0 extinct");
+    const solLab = sim.stars[0].facilities.find((f) => f.kind === "lab")!;
+    sim.ledger.consumed.science += solLab.inventory.science;
+    solLab.inventory.science = 0;
+    const solBefore = { ...solLab.inventory };
+    const tech = nextMiningTech(sim)!;
+    const lab = stockLab(sim, rival.id, tech.id);
+    const before = { ...lab.inventory };
+    const result = queueResearch(sim, tech.id);
+    assert.ok(result.ok, result.message);
+    assert.equal(sim.research.active, tech.id);
+    for (const r of RESOURCES)
+      assert.ok(
+        Math.abs(lab.inventory[r] - (before[r] - tech.cost[r])) < 1e-9,
+        `${r} must be drawn from the alien institute lab`,
+      );
+    assert.deepEqual(solLab.inventory, solBefore, "Sol lab untouched");
+    assertMaterials(sim);
+  }
+  // (c) No owned labs anywhere: unavailable, and nothing mutates.
+  {
+    const sim = createSimulation();
+    for (const star of sim.stars) star.owner = -1;
+    const lab = sim.stars[0].facilities.find((f) => f.kind === "lab")!;
+    const before = { ...lab.inventory };
+    const result = queueResearch(sim, "deep-vein-prospecting");
+    assert.equal(result.ok, false);
+    assert.ok(result.message?.includes("institute"), result.message);
+    assert.equal(sim.research.active, null);
+    assert.deepEqual(sim.research.completed, []);
+    assert.deepEqual(lab.inventory, before, "failed queue mutates nothing");
+  }
 }
 {
   const sim = createSimulation();

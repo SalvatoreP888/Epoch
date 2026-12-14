@@ -259,6 +259,18 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
   assert.ok(dispatchShip(sim, terran.id, first.id, "colony").ok);
   assert.ok(dispatchShip(sim, ashen.id, first.id, "colony").ok);
   assert.ok(dispatchShip(sim, terran.id, second.id, "colony").ok);
+  // Task 8 retune (measured): with leaner upkeep the planner fields much
+  // larger garrisons and the home ports starve them out during the rivalry
+  // (war would arrive at +38y and end by exhaustion at 0 battles). Stock
+  // both home ports ledger-honestly so both sides stay fieldable: measured
+  // timeline is rivalry at +12y, war at +24y, battles from +38y.
+  for (const star of [terran, ashen]) {
+    const homePort = port(star);
+    for (const r of ["food", "fuel", "metal"] as const) {
+      homePort.inventory[r] += 20000;
+      sim.ledger.initial[r] += 20000;
+    }
+  }
   tick(sim, 12, observer);
   assert.equal(relation.status, "rivalry");
   // Settlement disputes (4) plus frontier pressure accrued each war review.
@@ -324,6 +336,17 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
     sim.troopsLost += Math.max(0, ship.troops ?? 0);
   }
   sim.ships = sim.ships.filter((s) => s.owner !== ashen.owner);
+  // Task 8 retune (measured): the stocked timeline leaves an Ashen beachhead
+  // landed on a Terran colony whose ~0.3 troops alone keep the Ashen side
+  // fieldable, so no exhaustion review ever counts. The drain therefore
+  // includes landed invasion troops and their supplies.
+  for (const star of sim.stars.filter(
+    (s) => s.invasion?.factionId === ashen.owner,
+  )) {
+    for (const r of RESOURCES) sim.ledger.consumed[r] += star.invasion!.supplies[r];
+    sim.troopsLost += Math.max(0, star.invasion!.troops);
+    delete star.invasion;
+  }
   // Reviews run every two years; stop at the armistice review itself. On the
   // galaxy-scaling mining timeline (Task 1) the truce lands inside a fixed
   // 6-year window and later reviews accrue fresh frontier pressure (measured

@@ -42,13 +42,16 @@ export { dispatchTroops, reviewWar } from "./sim";
  * Calibration against existing production: a farm yields roughly
  * 10-22 food/yr, a refinery roughly 3-6 metal/yr (and ~1-3 fuel/yr),
  * and an orbital port starts with 350-850 food. A 100k garrison (0.1)
- * therefore eats 10 food/yr — about one farm's output — 2.5 fuel/yr
- * and 5 metal/yr: meaningful logistics pressure, but a stocked port
- * (350 food, 250 fuel, 500 metal) feeds it for decades before imports.
+ * therefore eats 2 food/yr, 1 fuel/yr and 2 metal/yr: real logistics
+ * pressure, but a stocked port (350 food, 250 fuel, 500 metal) feeds it
+ * for well over a century before imports — and a farm surplus at
+ * carrying-capacity saturation (sim.ts, Task 8) can sustain it outright.
+ * Task 8 leaner upkeep: was 100 food / 25 fuel / 50 metal per year, which
+ * starved every garrison once civilian food demand reached farm output.
  */
-export const TROOP_FOOD_PER_YEAR = 100;
-export const TROOP_FUEL_PER_YEAR = 25;
-export const TROOP_METAL_PER_YEAR = 50;
+export const TROOP_FOOD_PER_YEAR = 20;
+export const TROOP_FUEL_PER_YEAR = 10;
+export const TROOP_METAL_PER_YEAR = 20;
 
 /** Fraction of a completely unsupplied garrison lost per year, scaled by the supply shortfall. */
 export const STARVED_TROOP_ATTRITION_PER_YEAR = 0.25;

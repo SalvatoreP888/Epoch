@@ -55,9 +55,11 @@ test("independent colonies create repeatable and distinct histories", () => {
   const histories = [7, 19].map((seed) => {
     const sim = createSimulation(seed);
     // Galaxy-scaling mining tree (Task 1) delays the first independence
-    // slightly (measured: year 2370 on seed 7, 2410 on seed 19). 230y covers
-    // both with margin; the property tested below is unchanged.
-    tick(sim, 230, observer);
+    // slightly (measured: year 2370 on seed 7, 2410 on seed 19). Task 8
+    // food saturation and leaner-upkeep planner draws delay it further
+    // (measured: year 2368 on seed 7, 2440 on seed 19). 250y covers both
+    // with margin; the property tested below is unchanged.
+    tick(sim, 250, observer);
     const first = sim.factions[1];
     assert.ok(first);
     const capital = sim.stars.find(({ id }) => id === first.home)!;
@@ -113,6 +115,15 @@ test("sandbox founds alien empires and grants independence with distinct lineage
   assert.equal(freighter.destination, sol.id);
   assert.deepEqual(freighter.cargo, manifest);
 
+  // Task 8 retune (measured): leaner troop upkeep lets the planner equip a
+  // ~2.5-unit Sol garrison by year 2222, draining port metal/fuel below a
+  // warship's build cost (190/90). Top the port up ledger-honestly so this
+  // dispatch tests the warship's arrival behaviour, not the planner's draw.
+  const solPort = sol.facilities.find((f) => f.kind === "port")!;
+  solPort.inventory.metal += 500;
+  solPort.inventory.fuel += 200;
+  sim.ledger.initial.metal += 500;
+  sim.ledger.initial.fuel += 200;
   assert.ok(dispatchShip(sim, sol.id, frontier.id, "warship").ok);
   frontier.defense = 0;
   const warship = sim.ships.at(-1)!;
@@ -136,6 +147,17 @@ test("version 4 saves keep existing accords and crossings when the new history l
   relation.status = "accord";
   relation.sinceYear = 2217;
   relation.exchanges = 5;
+  // Task 8 retune (measured): the planner's larger garrison drains Sol's
+  // port below colony build cost (metal 220 / fuel 100 / food 140) by the
+  // dispatch below; top up ledger-honestly so the save under test still
+  // carries the scheduled crossing.
+  const originPort = sim.stars[0].facilities.find((f) => f.kind === "port")!;
+  originPort.inventory.metal += 500;
+  originPort.inventory.fuel += 200;
+  originPort.inventory.food += 200;
+  sim.ledger.initial.metal += 500;
+  sim.ledger.initial.fuel += 200;
+  sim.ledger.initial.food += 200;
   assert.ok(dispatchShip(sim, "sol", "arcturus", "colony").ok);
   const legacy = JSON.parse(saveSimulation(sim));
   legacy.version = 4;

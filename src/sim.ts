@@ -36,6 +36,7 @@ import {
   getWorlds,
   getFacilityWorld,
   getHaulerRoute,
+  habitableWorldIndex,
   preferredWorld,
   syncWorlds,
   worldPhase,
@@ -1096,7 +1097,8 @@ export function createSimulation(seed = 7): Simulation {
       "metal",
       "fuel",
   ]);
-  startHauler(sim, sol, byKind("farm"), byKind("port"), ["food"], 1800);
+  // Task 8: mirrors the raised farm->port food ceiling in simulateWorld.
+  startHauler(sim, sol, byKind("farm"), byKind("port"), ["food"], 6000);
   sol.haulers.forEach((h, i) => {
     h.progress = 0.18 + i * 0.19;
     h.departureYear = sim.year - h.progress * h.totalYears;
@@ -1718,7 +1720,46 @@ function applyMiningCompletionGrant(sim: Simulation, techId: string) {
   }
 }
 
-export function researchAvailability(sim: Simulation, tech: Tech): { lab: Facility } | { message: string } {
+/**
+ * The institute that funds queued research (Task 8 relocation): Sol's lab
+ * while Sol is Terran-held (preserves early-game behaviour), else faction
+ * 0's home-star lab while faction 0 holds it, else the owned lab richest
+ * in science anywhere in the galaxy — so research survives Sol's fall and
+ * even faction 0's extinction. Undefined when no owned, undestroyed star
+ * has a lab. Ties keep the earliest star in chart order (deterministic).
+ */
+export function researchInstitute(
+  sim: Simulation,
+): { star: Star; lab: Facility } | undefined {
+  const labOf = (star: Star | undefined) =>
+    star && !star.destroyed && star.owner >= 0
+      ? star.facilities.find((f) => f.kind === "lab")
+      : undefined;
+  const sol = sim.stars.find((s) => s.id === "sol");
+  const solLab = sol?.owner === 0 ? labOf(sol) : undefined;
+  if (sol && solLab) return { star: sol, lab: solLab };
+  const homeId = sim.factions[0]?.home;
+  const home = homeId
+    ? sim.stars.find((s) => s.id === homeId)
+    : undefined;
+  const homeLab = home?.owner === 0 ? labOf(home) : undefined;
+  if (home && homeLab) return { star: home, lab: homeLab };
+  let best: { star: Star; lab: Facility; science: number } | undefined;
+  for (const star of sim.stars) {
+    const lab = labOf(star);
+    if (!lab) continue;
+    const science = Number.isFinite(lab.inventory.science)
+      ? lab.inventory.science
+      : 0;
+    if (!best || science > best.science) best = { star, lab, science };
+  }
+  return best;
+}
+
+export function researchAvailability(
+  sim: Simulation,
+  tech: Tech,
+): { lab: Facility; star: Star } | { message: string } {
   if (sim.research.active)
     return {
       message: "Finish the current research program before beginning another.",
@@ -1731,25 +1772,25 @@ export function researchAvailability(sim: Simulation, tech: Tech): { lab: Facili
     return {
       message: "Complete the prerequisite technologies first.",
     };
-  const sol = sim.stars.find((s) => s.id === "sol"),
-    lab = sol?.facilities.find((f) => f.kind === "lab");
-  if (!lab || sol?.owner !== 0 || sol.destroyed)
+  const institute = researchInstitute(sim);
+  if (!institute)
     return {
-      message: "The Terran research institute at Sol is unavailable.",
+      message: "No owned research institute is available.",
     };
+  const { star, lab } = institute;
   for (const r of RESOURCES)
     if (lab.inventory[r] + 1e-9 < tech.cost[r])
       return {
-        message: `Sol research institute needs ${Math.ceil(tech.cost[r] - lab.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Haulers must deliver supplies from the orbital terminal.`,
+        message: `${star.name} research institute needs ${Math.ceil(tech.cost[r] - lab.inventory[r])} more ${resourceLabels[r].toLowerCase()}. Haulers must deliver supplies from the orbital terminal.`,
       };
-  return { lab };
+  return { lab, star };
 }
 export function queueResearch(sim: Simulation, techId: string): ActionResult {
   const tech = sim.techs.find((t) => t.id === techId);
   if (!tech) return { ok: false, message: "Unknown research project." };
   const availability = researchAvailability(sim, tech);
   if ("message" in availability) return { ok: false, message: availability.message };
-  const { lab } = availability;
+  const { lab, star } = availability;
   for (const r of RESOURCES) consume(sim, lab.inventory, r, tech.cost[r]);
   sim.research.active = tech.id;
   sim.research.progress = 0;
@@ -1757,7 +1798,7 @@ export function queueResearch(sim: Simulation, techId: string): ActionResult {
     sim,
     "research",
     `${tech.name} research initiated. Expected program duration: ${tech.duration} years.`,
-    "sol",
+    star.id,
   );
   return {
     ok: true,
@@ -1884,6 +1925,7 @@ function simulateWorld(
   dt: number,
   playerLabTarget: Partial<Cargo>,
   mining: MiningTickState,
+  instituteLabId?: string,
 ) {
   if (star.owner < 0 || star.destroyed) return;
   const complete = (id: string) =>
@@ -1993,26 +2035,41 @@ function simulateWorld(
     "fuel",
     refined * 0.19 * (complete("helium-breeding") ? 2 : 1),
   );
-  produce(
-    sim,
-    farm.inventory,
-    "food",
+  const farmFoodProduced =
     farm.production *
-      star.habitability *
-      dt *
-      boost *
-      (complete("synthetic-biology") ? 2 : 1),
-  );
-  const foodNeeded =
-    (1.2 + star.population * 0.00025) *
+    star.habitability *
     dt *
-    (complete("closed-cycle") ? 0.7 : 1);
+    boost *
+    (complete("synthetic-biology") ? 2 : 1);
+  produce(sim, farm.inventory, "food", farmFoodProduced);
+  const closedCycleFactor = complete("closed-cycle") ? 0.7 : 1;
+  const foodNeeded =
+    (1.2 + star.population * 0.00025) * dt * closedCycleFactor;
   const ate = consume(sim, farm.inventory, "food", foodNeeded);
   const adequate = ate + 1e-8 >= foodNeeded;
+  // Task 8 food saturation: carrying capacity from this step's farm output
+  // rate (reusing the produced amount, not a second formula) over the
+  // per-population food term (base 1.2/yr term ignored), so adequate-food
+  // growth fades to zero at 90% of capacity and ~10% of farm output keeps
+  // flowing to the port instead of being eaten by ever-more civilians.
+  // Zero production means zero capacity and zero growth (no division by 0);
+  // the starvation branch below is unchanged.
+  const foodProductionRate = dt > 0 ? farmFoodProduced / dt : 0;
+  const foodCapacity =
+    foodProductionRate / (0.00025 * closedCycleFactor);
+  const saturationFactor =
+    foodCapacity > 0
+      ? Math.min(
+          1,
+          Math.max(0, 1 - star.population / (foodCapacity * 0.9)),
+        )
+      : 0;
   // Task 2 scale-up: adequate food grows 0.003/yr and starvation falls
   // 0.003/yr (was +0.0007 / -0.006); the posthuman x2 is unchanged.
   star.population *= Math.exp(
-    (adequate ? 0.003 : -0.003) * dt * (complete("posthuman") ? 2 : 1),
+    (adequate ? 0.003 * saturationFactor : -0.003) *
+      dt *
+      (complete("posthuman") ? 2 : 1),
   );
   // Stationed troops then draw their own food/fuel/metal from the port;
   // any shortfall starves soldiers out of both troops and population.
@@ -2060,9 +2117,18 @@ function simulateWorld(
   startHauler(sim, star, mine, refinery, ["ore"], 180);
   startHauler(sim, star, refinery, port, ["metal", "fuel"]);
   // Fuel would otherwise be crowded out by alloy. A distinct manifest keeps both moving.
-  const labTarget = star.owner === 0 ? playerLabTarget : defaultLabTarget;
+  // Task 8: the relocated institute lab (researchInstitute, hoisted per tick
+  // by tick()) is fed at the player target even when an alien star hosts it,
+  // so its stockpile can actually reach queued tech costs; every other
+  // non-Terran lab keeps the default target.
+  const labTarget =
+    star.owner === 0 || lab.id === instituteLabId
+      ? playerLabTarget
+      : defaultLabTarget;
   startHauler(sim, star, refinery, lab, ["fuel"], labTarget);
-  startHauler(sim, star, farm, port, ["food"], 1800);
+  // Task 8: raised farm->port food ceiling (was 1800) so the saturation
+  // surplus above can reach port stockpiles for troop upkeep.
+  startHauler(sim, star, farm, port, ["food"], 6000);
   startHauler(sim, star, port, lab, ["metal", "fuel", "food"], labTarget);
   // Orbital defence is built works: it only grows by spending port metal.
   repairOrbitalDefense(sim, star, dt);
@@ -3535,6 +3601,10 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   const dt = 0.1;
   if (sim.remainder + 1e-9 < dt) return;
   let labTarget = researchLabTarget(sim);
+  // Task 8: hoist the institute lab id once per tick() (refreshed at research
+  // completion alongside labTarget) so simulateWorld can feed it at the
+  // player target without rescanning the galaxy every 0.1y step.
+  let instituteLabId = researchInstitute(sim)?.lab.id;
   let inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
   // Mining rates are tick-level: computed once for this whole tick() call and
   // refreshed only at research completion below (see MiningTickState).
@@ -3543,7 +3613,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   while (sim.remainder + 1e-9 >= dt) {
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
-    for (const star of inhabited) simulateWorld(sim, star, dt, labTarget, miningState);
+    for (const star of inhabited) simulateWorld(sim, star, dt, labTarget, miningState, instituteLabId);
     for (const star of inhabited) {
       const ownerBefore = star.owner;
       const troopsLostBefore = sim.troopsLost;
@@ -3606,6 +3676,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         // exactly once, here at the completion moment.
         applyMiningCompletionGrant(sim, tech.id);
         labTarget = researchLabTarget(sim);
+        instituteLabId = researchInstitute(sim)?.lab.id;
         // A completion is the only in-tick event that can change mining
         // rates; refresh the tick-hoisted values for the next fixed step.
         refreshMiningTickState(sim, miningState);
@@ -3664,12 +3735,10 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
  */
 function syncHabitableWorld(star: Star) {
   if (star.id === "sol" || !star.worlds?.length) return;
-  const count = Math.max(1, Math.min(12, star.planets));
-  const habitableIndex = Math.min(
-    count - 1,
-    Math.max(0, Math.round(count * 0.3)),
-  );
-  const world = star.worlds[habitableIndex];
+  const habitableIndex = habitableWorldIndex(star);
+  // Task 8: find by the world's index field, not array position, so a
+  // reordered/trimmed worlds array cannot sync the wrong world.
+  const world = star.worlds.find((w) => w.index === habitableIndex);
   if (world && world.type !== "Gas giant" && world.type !== "Ice giant")
     world.habitability = star.habitability;
 }
@@ -3896,6 +3965,17 @@ export function migrateSimulation(value: unknown): Simulation | null {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
       return null;
     getWorlds(sim, star);
+    // Task 8 mantle sanitization: corrupt mantles (negative, null, strings)
+    // are dropped back to the lazy undefined state; consumed normalizes to
+    // the literal true only — anything else means unconsumed.
+    for (const world of star.worlds) {
+      if (
+        world.mantleLeft !== undefined &&
+        !(Number.isFinite(world.mantleLeft) && world.mantleLeft >= 0)
+      )
+        delete world.mantleLeft;
+      if (world.consumed !== true) delete world.consumed;
+    }
     star.humanShare ??= star.population > 0 ? 1 : 0;
     // War fields: older saves gain them as zero — never invented troops or hulls.
     const population = Number.isFinite(star.population)

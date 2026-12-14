@@ -3,17 +3,21 @@ import { test } from "node:test";
 import { createSimulation, materialTotals, RESOURCES, tick } from "./sim";
 
 /**
- * Seeded long run (seed 7, 2200 -> 3800) exercising the whole endless-war
+ * Seeded long run (seed 7, 2200 -> 4800) exercising the whole endless-war
  * loop: frontier pressure ignites first wars, mobilization fields garrisons,
  * invasions capture worlds, exhaustion truces grievance-driven reignitions
  * in time. Assertions carry generous margins around the measured values
- * (first war 2420, 208 declarations, 149 truces, 77 reignitions, 52 captures,
- * peak troops 1.31, 274 orbital conflicts, ~1e-6 material drift, ~3s local).
+ * (first war 2418, 89 declarations, 28 truces, 14 reignitions, 50 captures,
+ * peak troops 3.69, 152 orbital conflicts, ~1e-6 material drift).
  * Values recalibrated for the galaxy-scaling mining tree (Task 1), which
  * interleaves observer research and boosts every mine galaxy-wide, then for
  * the Task 2 population/army scale-up with the floor-corrected planner guard
  * (bigger colonies, garrisons and 12% war caps; assertions unchanged, margins
- * grew); Task 6 re-measures at year 40,000.
+ * grew). Task 8 (leaner troop upkeep + farm food saturation surplus) makes
+ * early wars far more persistent — first exhaustion truce at 3206 and first
+ * reignition at 4216 — so the horizon extends 3800 -> 4800 (measured at the
+ * old horizon: only 6 truces and 0 reignitions, 13 inhabited systems);
+ * Task 6 re-measures at year 40,000.
  */
 test("seeded long run: wars ignite, recur after truces, fronts move, nothing is invented", () => {
   const sim = createSimulation(7);
@@ -43,7 +47,7 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
     return n;
   };
 
-  while (sim.year < 3800 - 1e-9) {
+  while (sim.year < 4800 - 1e-9) {
     tick(sim, 2, observer);
 
     const prevOwned = new Set<number>();
@@ -96,8 +100,8 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
 
   // Fronts actually move and armies exist. troopsLost aggregates starvation
   // and battle losses alike; civilianWarDeaths isolates ground-battle
-  // collateral, so its threshold (measured 0.298 on this seed after the
-  // Task 2 scale-up; 0.0029 after Task 1, 0.035 before it) proves real
+  // collateral, so its threshold (measured 1.56 on this seed at the Task 8
+  // horizon; 0.298 after the Task 2 scale-up, 0.035 before it) proves real
   // fighting, not just hungry garrisons.
   assert.ok(captures >= 2, `captures=${captures}`);
   assert.ok(peakTroops > 0.2, `peakTroops=${peakTroops}`);
@@ -106,9 +110,9 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
   assert.ok(sim.civilianWarDeaths > 0.001, `civilianWarDeaths=${sim.civilianWarDeaths}`);
   assert.ok(sim.conflicts >= 20, `conflicts=${sim.conflicts}`);
   assert.ok(sim.factions.some((f) => f.militarization >= 0.8), "militarization ratcheted up somewhere");
-  // Grievance is remembered during the run (peak 30 measured). By year 3800
-  // on this timeline every relation has decayed back to zero, so the
-  // remembered peak — not the end state — carries the assertion.
+  // Grievance is remembered during the run (peak 330 measured at the Task 8
+  // horizon). On this timeline relations may still carry grievances at the
+  // end, so the remembered peak — not the end state — carries the assertion.
   assert.ok(peakGrievance > 0, "grievance remembered somewhere");
 
   // No phantom winner: territory is spread across several empires at the end.

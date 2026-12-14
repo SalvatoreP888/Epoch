@@ -414,15 +414,16 @@ test("a collapsed garrison lets the invasion capture and station its survivors",
 
   sol.population = 10;
   sol.troops = 0.01;
-  // One year of invader upkeep (food 10, fuel 2.5, metal 5) plus leftovers to capture.
+  // One year of invader upkeep (food 2, fuel 1, metal 2 at the Task 8 leaner
+  // rates; was 10 / 2.5 / 5) plus leftovers to capture.
   sol.invasion = {
     factionId: invaderId,
     troops: 0.1,
-    supplies: { ore: 0, metal: 7, fuel: 2.5, food: 11, science: 0 },
+    supplies: { ore: 0, metal: 4, fuel: 1, food: 3, science: 0 },
   };
-  sim.ledger.initial.metal += 7;
-  sim.ledger.initial.fuel += 2.5;
-  sim.ledger.initial.food += 11;
+  sim.ledger.initial.metal += 4;
+  sim.ledger.initial.fuel += 1;
+  sim.ledger.initial.food += 3;
   const portMetalBefore = portOf(sol).inventory.metal;
   const portFoodBefore = portOf(sol).inventory.food;
 
@@ -738,9 +739,10 @@ test("friendly landing transfers exact survivors, troops and remaining cargo to 
 
   const enRouteFood = 0.08 * TROOP_FOOD_PER_YEAR * 0.1;
   near(neutral.troops, 0.08);
-  // Population grows for the 0.1-year step (farm well stocked), then the ship's people arrive.
-  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007).
-  near(neutral.population, 5 * Math.exp(0.003 * 0.1) + 0.08 + 0.0004);
+  // Task 8: emptyStar left farm production at 0, so carrying capacity is 0
+  // and adequate-food growth is 0 for this step (was a full 0.003/yr grow
+  // step, Task 2). Then the ship's people arrive.
+  near(neutral.population, 5 + 0.08 + 0.0004);
   const port = portOf(neutral);
   near(port.inventory.food, launchedCargo.food - enRouteFood);
   near(port.inventory.fuel, launchedCargo.fuel);
@@ -847,8 +849,10 @@ test("enemy landing creates and strengthens an invasion without changing ownersh
   near(rival.invasion!.supplies.food, firstCargo.food - 0.1 * TROOP_FOOD_PER_YEAR * 0.1 + secondCargo.food - 0.05 * TROOP_FOOD_PER_YEAR * 0.1);
   near(rival.invasion!.supplies.fuel, firstCargo.fuel + secondCargo.fuel);
   near(rival.invasion!.supplies.metal, firstCargo.metal + secondCargo.metal);
-  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007).
-  near(rival.population, 10 * Math.exp(0.003 * 0.1) + 0.1 + 0.0004 + 0.05 + 0.0004);
+  // Task 8: emptyStar left farm production at 0 (capacity 0), so there is
+  // no adequate-food growth step (was 10 * exp(0.003*0.1)); the landed
+  // troops' populations then arrive.
+  near(rival.population, 10 + 0.1 + 0.0004 + 0.05 + 0.0004);
   near(rival.troops, 0);
   for (const r of RESOURCES) near(portOf(rival).inventory[r], rivalPortBefore[r]);
   assert.equal(sim.ships.includes(first), false);
@@ -1642,6 +1646,11 @@ test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () 
   const farm = sol.facilities.find((f) => f.kind === "farm")!;
   farm.inventory.food = 100000;
   grown.ledger.initial.food += 100000;
+  // Task 8: emptyStar zeroed farm production, which now means zero carrying
+  // capacity and zero adequate-food growth. Restore a production rate whose
+  // capacity (~84M pop) keeps pop=5 far below saturation, so the saturation
+  // factor stays 1 within the 1e-6 pin and this still isolates the 0.003 rate.
+  farm.production = 22000;
 
   tick(grown, 100);
 
@@ -1669,6 +1678,41 @@ test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () 
   assertMaterials(starving);
 });
 
+test("population saturates near farm carrying capacity, leaving a food surplus (Task 8)", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  const farm = sol.facilities.find((f) => f.kind === "farm")!;
+  farm.production = 22; // Sol's developed farm rate; all other production stays 0
+  farm.inventory.food = 100000;
+  sim.ledger.initial.food += 100000;
+  sol.troops = 0;
+  // Carrying capacity from the same rate the farm produces at this step:
+  // (22 * habitability food/yr) / 0.00025 food per pop per year.
+  const capacity = (farm.production * sol.habitability) / 0.00025;
+  sol.population = capacity * 0.85;
+  const startPop = sol.population;
+  const foodBefore = farm.inventory.food + portOf(sol).inventory.food;
+
+  tick(sim, 100);
+
+  const unsaturatedGain = startPop * (Math.exp(0.003 * 100) - 1);
+  const gain = sol.population - startPop;
+  assert.ok(gain > 0, "population still grows below carrying capacity");
+  assert.ok(
+    gain < unsaturatedGain * 0.25,
+    `saturated gain ${gain} must be <25% of the unsaturated ${unsaturatedGain}`,
+  );
+  const foodAfter = farm.inventory.food + portOf(sol).inventory.food;
+  assert.ok(
+    foodAfter > foodBefore,
+    `farm+port food surplus accumulates (${foodBefore} -> ${foodAfter})`,
+  );
+  assertMaterials(sim);
+});
+
 test("scaled mobilization equips over 3x the troops on identical stocks (15y horizon, 100kt equipment)", () => {
   assert.equal(MOBILIZATION_SUPPLY_HORIZON_YEARS, 15);
   assert.equal(TROOP_EQUIPMENT_METAL_PER_UNIT, 100);
@@ -1682,8 +1726,10 @@ test("scaled mobilization equips over 3x the troops on identical stocks (15y hor
     sim.ledger.consumed[r] += port.inventory[r];
     port.inventory[r] = 0;
   }
-  // Stocks that equip exactly 0.3 units under the scaled math:
-  // metal 0.3*(100 + 50*15)=255, food 0.3*100*15=450, fuel 0.3*25*15=112.5.
+  // Stocks unchanged. Under the Task 2 scaled math (100 food / 25 fuel /
+  // 50 metal upkeep) these equipped exactly 0.3 units. Task 8 leaner upkeep
+  // (20 / 10 / 20) makes metal the binding constraint:
+  // food 450/300=1.5, fuel 112.5/150=0.75, metal 255/(100+20*15)=0.6375.
   port.inventory.metal = 255;
   port.inventory.food = 450;
   port.inventory.fuel = 112.5;
@@ -1698,9 +1744,44 @@ test("scaled mobilization equips over 3x the troops on identical stocks (15y hor
     suppliedTroopLimit(sim, sol) >= 3 * oldLimit,
     `scaled supply limit ${suppliedTroopLimit(sim, sol)} must be >=3x the old ${oldLimit}`,
   );
-  near(suppliedTroopLimit(sim, sol), 0.3, 1e-9);
-  assert.ok(equipTroops(sim, sol, 0.5).ok);
-  near(sol.troops, 0.3, 1e-9);
+  near(suppliedTroopLimit(sim, sol), 0.6375, 1e-9);
+  assert.ok(equipTroops(sim, sol, 1).ok);
+  near(sol.troops, 0.6375, 1e-9);
+  assertMaterials(sim);
+});
+
+test("leaner troop upkeep scales the food-bound supply limit ~5x (Task 8)", () => {
+  // Task 8: yearly upkeep per troop unit fell from 100 food / 25 fuel /
+  // 50 metal kt to 20 / 10 / 20 kt, so a food-bound port equips ~5x more.
+  assert.equal(TROOP_FOOD_PER_YEAR, 20);
+  assert.equal(TROOP_FUEL_PER_YEAR, 10);
+  assert.equal(TROOP_METAL_PER_YEAR, 20);
+
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 100;
+  sol.troops = 0;
+  const port = portOf(sol);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  // Food-bound fixture: 300 food supports 300/(20*15) = 1.0 troops now,
+  // where the old 100/yr upkeep allowed only 300/(100*15) = 0.2 (fuel and
+  // metal limits sit at 10, well clear of the food bound).
+  port.inventory.food = 300;
+  port.inventory.fuel = 1500;
+  port.inventory.metal = 4000;
+  sim.ledger.initial.food += 300;
+  sim.ledger.initial.fuel += 1500;
+  sim.ledger.initial.metal += 4000;
+
+  const oldFoodBoundLimit = 300 / (100 * MOBILIZATION_SUPPLY_HORIZON_YEARS);
+  near(suppliedTroopLimit(sim, sol), 1.0, 1e-9);
+  assert.ok(
+    suppliedTroopLimit(sim, sol) >= 4.5 * oldFoodBoundLimit,
+    `leaner-upkeep limit ${suppliedTroopLimit(sim, sol)} must scale ~5x the old food-bound ${oldFoodBoundLimit}`,
+  );
   assertMaterials(sim);
 });
 
@@ -1756,14 +1837,17 @@ test("the war planner leaves colony-ship supplies in the port when mobilizing", 
     port.inventory[r] = 0;
   }
   // Colony floors (metal 220 / fuel 100 / food 140) plus exactly 0.5 units of
-  // scaled supply above them: food 140+750, fuel 100+187.5, metal 220+425.
-  port.inventory.food = 890;
-  port.inventory.fuel = 287.5;
-  port.inventory.metal = 645;
-  sim.ledger.initial.food += 890;
-  sim.ledger.initial.fuel += 287.5;
-  sim.ledger.initial.metal += 645;
-  // Direct equipping (no planner reserve) would raise ~0.593 on these stocks.
+  // scaled supply above them. Task 8 leaner upkeep (20 food / 10 fuel /
+  // 20 metal per year over the 15y horizon): food 140+0.5*300, fuel
+  // 100+0.5*150, metal 220+0.5*(100+20*15) (was 140+750 / 100+187.5 /
+  // 220+425 under the old 100/25/50 upkeep).
+  port.inventory.food = 290;
+  port.inventory.fuel = 175;
+  port.inventory.metal = 420;
+  sim.ledger.initial.food += 290;
+  sim.ledger.initial.fuel += 175;
+  sim.ledger.initial.metal += 420;
+  // Direct equipping (no planner reserve) would raise ~0.967 on these stocks.
   assert.ok(suppliedTroopLimit(sim, sol) > 0.5);
 
   reviewWar(sim);
@@ -1791,14 +1875,16 @@ test("reserveFlooredAdditionalTroops deducts the existing garrison's horizon upk
     sim.ledger.consumed[r] += port.inventory[r];
     port.inventory[r] = 0;
   }
-  // Total bound 0.9 troops (existing 0.4 + additional 0.5) over the floors:
-  // food 140+0.9*1500, fuel 100+0.9*375, metal 220+0.4*750+0.5*850.
-  port.inventory.food = 1490;
-  port.inventory.fuel = 437.5;
-  port.inventory.metal = 945;
-  sim.ledger.initial.food += 1490;
-  sim.ledger.initial.fuel += 437.5;
-  sim.ledger.initial.metal += 945;
+  // Total bound 0.9 troops (existing 0.4 + additional 0.5) over the floors.
+  // Task 8 leaner upkeep (20/10/20 over 15y): food 140+0.9*300, fuel
+  // 100+0.9*150, metal 220+0.4*300+0.5*400 (was 140+0.9*1500 / 100+0.9*375 /
+  // 220+0.4*750+0.5*850 under the old 100/25/50 upkeep).
+  port.inventory.food = 410;
+  port.inventory.fuel = 235;
+  port.inventory.metal = 540;
+  sim.ledger.initial.food += 410;
+  sim.ledger.initial.fuel += 235;
+  sim.ledger.initial.metal += 540;
 
   near(reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS), 0.5, 1e-9);
 
@@ -1816,8 +1902,10 @@ test("repeated planner reviews never equip past the floor-adjusted total bound",
   sol.population = 100;
   sol.troops = 0.3;
   const port = portOf(sol);
-  // Total bound 0.8 over the floors (existing 0.3 + additional 0.5):
-  // food 140+0.8*1500, fuel 100+0.8*375, metal 220+0.3*750+0.5*850.
+  // Stocks formerly sized for a 0.8 total bound under the old 100/25/50
+  // upkeep (food 140+0.8*1500, fuel 100+0.8*375, metal 220+0.3*750+0.5*850).
+  // Task 8 leaner upkeep (20/10/20) raises the initial bound to 1.7; the
+  // assertions below are bound-relative, so the fixture is unchanged.
   port.inventory.food = 1340;
   port.inventory.fuel = 400;
   port.inventory.metal = 870;
@@ -1864,7 +1952,8 @@ test("an invaded port equips defenders even at or below colony floors", () => {
   }
   // Every stock below its colony floor (food 140 / fuel 100 / metal 220), so
   // the guarded planner increment is zero; the bare supply limit is the
-  // food-bound 100/(100*15) = 0.0667.
+  // food-bound 100/(20*15) = 0.333 at Task 8 leaner upkeep (was
+  // 100/(100*15) = 0.0667 under the old 100/yr food upkeep).
   port.inventory.food = 100;
   port.inventory.fuel = 50;
   port.inventory.metal = 150;
@@ -1892,8 +1981,10 @@ test("expansion resumes when production is below garrison upkeep (ticked colony 
   sol.population = 50;
   sol.troops = 0.3;
   // Deliberately lean production: farm/mine/refinery at 30 (Sol richness
-  // ~0.66, habitability ~0.96 => ~19 ore/yr refined), far below the initial
-  // garrison's upkeep draw (food 30/yr, fuel 7.5/yr, metal 15/yr at 0.3).
+  // ~0.66, habitability ~0.96 => ~19 ore/yr refined), below the initial
+  // garrison's upkeep draw at the old rates (food 30/yr at 0.3); Task 8
+  // leaner upkeep draws food 6/yr, fuel 3/yr, metal 6/yr at 0.3, so stocks
+  // still ratchet up to the floors, just sooner.
   sol.facilities.find((f) => f.kind === "farm")!.production = 30;
   sol.facilities.find((f) => f.kind === "mine")!.production = 30;
   sol.facilities.find((f) => f.kind === "refinery")!.production = 30;
@@ -3437,6 +3528,27 @@ test("older saves without barrenOreExtracted load with a zero counter", () => {
     1e-9,
     "a finite positive counter survives migration",
   );
+});
+
+test("migration sanitizes invalid mantleLeft values and normalizes consumed (Task 8)", () => {
+  const sim = createSimulation(7);
+  const saved = JSON.parse(saveSimulation(sim));
+  const sol = saved.stars.find((s: { id: string }) => s.id === "sol");
+  sol.worlds[0].mantleLeft = -5;
+  sol.worlds[0].consumed = 1; // truthy but not === true: normalized away
+  sol.worlds[1].mantleLeft = null; // corrupt value: field deleted
+  sol.worlds[2].mantleLeft = 42.5;
+  sol.worlds[2].consumed = true;
+  sol.worlds[3].mantleLeft = 0;
+
+  const loaded = loadSimulation(JSON.stringify(saved))!;
+  const worlds = loaded.stars.find((s) => s.id === "sol")!.worlds;
+  assert.equal(worlds[0].mantleLeft, undefined, "negative mantle is deleted");
+  assert.equal(worlds[0].consumed, undefined, "non-true consumed normalizes away");
+  assert.equal(worlds[1].mantleLeft, undefined, "null mantle is deleted");
+  assert.equal(worlds[2].mantleLeft, 42.5, "valid partial mantle survives");
+  assert.equal(worlds[2].consumed, true, "consumed world stays consumed");
+  assert.equal(worlds[3].mantleLeft, 0, "drained mantle (0) survives");
 });
 
 test("saveGame preserves worlds with finite-mantle state instead of stripping them", () => {

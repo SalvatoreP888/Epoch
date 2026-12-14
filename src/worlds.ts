@@ -88,6 +88,16 @@ export function orbitalPosition(world: World, year: number) {
     y: Math.sin(phase) * world.radiusAU,
   };
 }
+/**
+ * Index of a star's habitable world: the ~30% orbital slot, clamped into the
+ * generated count (1..12 worlds). Shared by createWorlds (generation) and
+ * sim.ts syncHabitableWorld (post-intervention sync) so the two can never
+ * disagree about which world carries the star's habitability.
+ */
+export function habitableWorldIndex(star: Star): number {
+  const count = Math.max(1, Math.min(12, star.planets));
+  return Math.min(count - 1, Math.max(0, Math.round(count * 0.3)));
+}
 function createWorlds(seed: number, star: Star): World[] {
   const random = generator(hash(`${seed}:${star.id}:planets`));
   if (star.id === "sol") {
@@ -207,10 +217,7 @@ function createWorlds(seed: number, star: Star): World[] {
     );
   }
   const count = Math.max(1, Math.min(12, star.planets));
-  const habitableIndex = Math.min(
-    count - 1,
-    Math.max(0, Math.round(count * 0.3)),
-  );
+  const habitableIndex = habitableWorldIndex(star);
   const offset = 0.82 + random() * 0.4;
   return Array.from({ length: count }, (_, index) => {
     const radiusAU =

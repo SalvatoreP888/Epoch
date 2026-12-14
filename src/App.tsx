@@ -228,11 +228,12 @@ export default function App() {
   const viewedShip = shipViewId
     ? sim.ships.find((ship) => ship.id === shipViewId)
     : undefined;
+  // Derive-on-read: ticks no longer sync every inhabited star, so refresh
+  // the selected star's world shares here, before presentAtlas/getWorlds
+  // read them for the inspector (Task 8 render-order fix).
+  syncWorlds(selected);
   const atlas = presentAtlas(sim, selected);
   const stats = getStats(sim);
-  // Derive-on-read: ticks no longer sync every inhabited star, so refresh
-  // the selected star's world shares here, where the inspector renders them.
-  syncWorlds(selected);
   const worlds = getWorlds(sim, selected);
   const selectedWorld = worlds[exploration.worldIndex] || worlds[0];
   const band = exploration.galaxyBand ?? "galaxy";
