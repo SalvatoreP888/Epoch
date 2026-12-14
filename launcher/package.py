@@ -50,7 +50,11 @@ def build():
     if not go or not npm:
         raise SystemExit("Install Node.js with npm and the Go SDK to build the launchers.")
     go_root = Path(subprocess.check_output([go, "env", "GOROOT"], text=True).strip())
-    subprocess.run([npm, "run", "build"], cwd=ROOT, check=True)
+    # npm is a .cmd shim on Windows, which CreateProcess cannot run directly.
+    npm_command = (
+        ["cmd.exe", "/c", npm] if npm.lower().endswith((".cmd", ".bat")) else [npm]
+    )
+    subprocess.run(npm_command + ["run", "build"], cwd=ROOT, check=True)
     RELEASE.mkdir(exist_ok=True)
 
     licenses = [(go_root / "LICENSE", "licenses/Go-LICENSE.txt", False)]
