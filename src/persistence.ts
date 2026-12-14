@@ -75,12 +75,52 @@ export function loadGame(): Simulation {
 export function randomGalaxySeed() {
   return crypto.getRandomValues(new Uint32Array(1))[0];
 }
+/**
+ * Autosave failure visibility: warn only on the first failure since the last
+ * success (or the first failure ever), never on every 15-second retry.
+ * `alreadyWarned` is the App's "failure already reported" flag, reset to
+ * false by the next successful save.
+ */
+export function shouldWarnAutosaveFailure(alreadyWarned: boolean) {
+  return !alreadyWarned;
+}
 export function saveGame(sim: Simulation) {
   try {
-    const stars = sim.stars.map((star) => saveStar(star, sim.seed));
+    // Strip on a clone only — never the live sim: autosave runs every 15s
+    // against the live object, renderers index star.worlds directly, and
+    // receipt() unshifts live receipts during ticks. Receipts are
+    // display-only history, worlds regenerate deterministically from
+    // seed+star on load (migration getWorlds), and relation event objects
+    // duplicate entries already kept in sim.events, so all three are safe to
+    // drop here and restore (or leave safely absent) in migration.
+    // Receipts/worlds are emptied BEFORE saveStar runs, so its
+    // receipts.length guard sees [] and a receipt-only survey star can still
+    // compact to its id. Facilities (worldIndex drives regen repair),
+    // haulers, stocks and everything else pass through untouched.
+    const strippedStars = sim.stars.map((star) => ({
+      ...star,
+      receipts: [],
+      worlds: [],
+    }));
+    const stars = strippedStars.map((star) => saveStar(star, sim.seed));
+    const relations = sim.relations.map((relation) => {
+      const stripped = { ...relation };
+      if (stripped.latest) {
+        stripped.latestId = stripped.latest.id;
+        delete stripped.latest;
+      }
+      if (stripped.lastChange) {
+        stripped.lastChangeId = stripped.lastChange.id;
+        delete stripped.lastChange;
+      }
+      return stripped;
+    });
     localStorage.setItem(
       KEY,
-      JSON.stringify({ version: SIMULATION_VERSION, sim: { ...sim, stars } }),
+      JSON.stringify({
+        version: SIMULATION_VERSION,
+        sim: { ...sim, stars, relations },
+      }),
     );
     return true;
   } catch {

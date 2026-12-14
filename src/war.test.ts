@@ -29,7 +29,7 @@ import {
   type Star,
 } from "./sim";
 import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
-import { loadGame, saveGame } from "./persistence";
+import { loadGame, saveGame, shouldWarnAutosaveFailure } from "./persistence";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import {
   buildWarship,
@@ -2499,6 +2499,9 @@ test("loadGame accepts a v5 payload instead of falling back to a fresh galaxy, a
     const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
     assert.equal(saved.version, SIMULATION_VERSION, "outer wrapper stamps the current version");
     assert.equal(saved.sim.version, SIMULATION_VERSION, "inner payload stamps the current version");
+    // saveGame intentionally strips display-only receipts (worlds regenerate
+    // identically on load), so normalize that one field on the expected side.
+    for (const star of loaded.stars) star.receipts = [];
     assert.deepEqual(loadGame(), loaded, "the v6 save round-trips through loadGame");
   } finally {
     restore();
@@ -2542,6 +2545,303 @@ test("saveGame compacts an untouched survey star but keeps a war-touched one as 
   } finally {
     restore();
   }
+});
+
+// --- Galaxy-scaling Task 3: stripped browser saves + lossless restore ---
+
+function fakeReceiptForTest(star: Star, index: number) {
+  return {
+    id: `${star.id}-fixture-receipt-${index}`,
+    year: 2200 + index,
+    carrierId: `${star.id}-fixture-hauler`,
+    carrierName: "Fixture hauler",
+    origin: star.id,
+    destination: star.id,
+    originWorld: 0,
+    destinationWorld: 0,
+    cargo: emptyCargo(),
+    mode: "ground" as const,
+  };
+}
+
+test("saveGame strips receipts, worlds and relation event duplicates from the payload only", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 1);
+    const sol = sim.stars[0];
+    const rival = sim.stars[1];
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    const third = sim.stars[2];
+    assert.ok(intervene(sim, third.id, "seed").ok);
+    const relation = relationFor(sim, 0, rival.owner)!;
+    assert.ok(sim.events.length >= 2, "fixture has at least two events to reference");
+    relation.latest = sim.events[0];
+    relation.lastChange = sim.events[1];
+    const latestId = relation.latest.id;
+    const lastChangeId = relation.lastChange.id;
+    const control = sim.relations.find((r) => r !== relation)!;
+    assert.ok(control, "fixture has a second relation");
+    delete control.latest;
+    delete control.lastChange;
+    for (let i = 0; i < 3; i++) sol.receipts.push(fakeReceiptForTest(sol, i));
+    for (let i = 0; i < 2; i++) rival.receipts.push(fakeReceiptForTest(rival, i));
+    assert.ok(sol.worlds.length > 0 && rival.worlds.length > 0, "fixture stars have worlds");
+    const solReceiptsBefore = sol.receipts.length;
+    const rivalReceiptsBefore = rival.receipts.length;
+    assert.ok(solReceiptsBefore >= 3 && rivalReceiptsBefore >= 2, "fixture receipts present");
+
+    assert.ok(saveGame(sim));
+
+    // The live sim is never mutated: autosave runs it every 15s and renderers
+    // index star.worlds / star.receipts directly.
+    assert.equal(sol.receipts.length, solReceiptsBefore, "live receipts survive saveGame");
+    assert.equal(rival.receipts.length, rivalReceiptsBefore, "live rival receipts survive saveGame");
+    assert.ok(sol.worlds.length > 0, "live worlds survive saveGame");
+    assert.equal(relation.latest, sim.events[0], "live relation.latest keeps its object");
+    assert.equal(relation.lastChange, sim.events[1], "live relation.lastChange keeps its object");
+
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    const savedSim = saved.sim;
+    for (const entry of savedSim.stars) {
+      if (typeof entry === "string") continue;
+      assert.deepEqual(entry.receipts, [], `${entry.id} receipts stripped in payload`);
+      assert.deepEqual(entry.worlds, [], `${entry.id} worlds stripped in payload`);
+    }
+    const savedSol = savedSim.stars.find((s: Star) => s.id === sol.id);
+    assert.equal(savedSol.facilities.length, sol.facilities.length, "facilities are kept");
+    assert.deepEqual(
+      savedSol.facilities.map((f: Star["facilities"][number]) => f.worldIndex),
+      sol.facilities.map((f) => f.worldIndex),
+      "facility worldIndex values are kept so regeneration can repair them",
+    );
+    assert.equal(savedSol.haulers.length, sol.haulers.length, "haulers are kept");
+
+    const savedRelation = savedSim.relations.find(
+      (r: (typeof sim.relations)[number]) =>
+        r.factions[0] === relation.factions[0] && r.factions[1] === relation.factions[1],
+    )!;
+    assert.ok(savedRelation, "relation kept in payload");
+    assert.equal("latest" in savedRelation, false, "latest object duplicate removed");
+    assert.equal("lastChange" in savedRelation, false, "lastChange object duplicate removed");
+    assert.equal(savedRelation.latestId, latestId, "latest replaced by its event id");
+    assert.equal(savedRelation.lastChangeId, lastChangeId, "lastChange replaced by its event id");
+    assert.equal(savedRelation.status, relation.status, "relation logic fields unchanged");
+
+    const savedControl = savedSim.relations.find(
+      (r: (typeof sim.relations)[number]) =>
+        r.factions[0] === control.factions[0] && r.factions[1] === control.factions[1],
+    )!;
+    assert.equal("latestId" in savedControl, false, "no latestId invented when latest was absent");
+    assert.equal("lastChangeId" in savedControl, false, "no lastChangeId invented when absent");
+
+    assert.equal(savedSim.events.length, sim.events.length, "events array kept in full");
+    assert.equal(savedSim.ships.length, sim.ships.length, "ships kept");
+    assert.equal(savedSim.factions.length, sim.factions.length, "factions kept");
+    assert.equal(savedSim.techs.length, sim.techs.length, "techs kept");
+    assert.equal(
+      savedSim.factions[0].founding?.event.id,
+      sim.factions[0].founding?.event.id,
+      "founding event kept inside factions",
+    );
+    const savedRival = savedSim.stars.find((s: Star) => s.id === rival.id);
+    assert.equal(
+      savedRival.settlement?.event.id,
+      rival.settlement?.event.id,
+      "settlement event kept on the star",
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("loadGame regenerates stripped worlds and restores relation events by id", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 1);
+    const sol = sim.stars[0];
+    const rival = sim.stars[1];
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    const relation = relationFor(sim, 0, rival.owner)!;
+    relation.latest = sim.events[0];
+    relation.lastChange = sim.events[1];
+    const latestId = relation.latest.id;
+    const lastChangeId = relation.lastChange.id;
+    const solWorldCount = sol.worlds.length;
+    const rivalWorldCount = rival.worlds.length;
+    sol.receipts.push(fakeReceiptForTest(sol, 0));
+
+    assert.ok(saveGame(sim));
+    const loaded = loadGame();
+    const loadedSol = loaded.stars[0];
+    const loadedRival = loaded.stars.find((s) => s.id === rival.id)!;
+    assert.equal(loadedSol.worlds.length, solWorldCount, "Sol worlds regenerated");
+    assert.equal(loadedRival.worlds.length, rivalWorldCount, "rival worlds regenerated");
+    assert.deepEqual(loadedSol.receipts, [], "receipts backfilled empty on load");
+    for (const star of loaded.stars) {
+      assert.ok(star.worlds.length > 0, `${star.id} worlds regenerated`);
+      for (const facility of star.facilities)
+        assert.ok(
+          facility.worldIndex < star.worlds.length,
+          `${star.id} facility ${facility.id} worldIndex valid after regeneration`,
+        );
+    }
+
+    const loadedRelation = relationFor(loaded, 0, rival.owner)!;
+    assert.equal(loadedRelation.latest?.id, latestId, "latest restored from events by id");
+    assert.equal(
+      loadedRelation.latest,
+      loaded.events.find((e) => e.id === latestId),
+      "restored latest is the very event object from sim.events",
+    );
+    assert.equal(loadedRelation.lastChange?.id, lastChangeId, "lastChange restored by id");
+    assert.equal(
+      loadedRelation.lastChange,
+      loaded.events.find((e) => e.id === lastChangeId),
+      "restored lastChange is the very event object from sim.events",
+    );
+    assert.equal("latestId" in loadedRelation, false, "latestId consumed by migration");
+    assert.equal("lastChangeId" in loadedRelation, false, "lastChangeId consumed by migration");
+  } finally {
+    restore();
+  }
+});
+
+test("loadGame leaves an aged-out relation event undefined without crashing", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 1);
+    const rival = sim.stars[1];
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    const relation = relationFor(sim, 0, rival.owner)!;
+    relation.latest = sim.events[0];
+    relation.lastChange = sim.events[1];
+    const agedOutId = relation.latest.id;
+    const keptId = relation.lastChange.id;
+    // Simulate the event ageing out of the 120-event window before the save.
+    sim.events = sim.events.filter((e) => e.id !== agedOutId);
+
+    assert.ok(saveGame(sim));
+    const loaded = loadGame();
+    const loadedRelation = relationFor(loaded, 0, rival.owner)!;
+    assert.equal(loadedRelation.latest, undefined, "aged-out latest loads as undefined");
+    assert.equal(loadedRelation.lastChange?.id, keptId, "in-window lastChange still restores");
+    assert.equal("latestId" in loadedRelation, false, "aged-out latestId still consumed");
+    assert.equal("lastChangeId" in loadedRelation, false, "lastChangeId consumed");
+    assert.ok(loaded.stars.every((s) => s.worlds.length > 0), "galaxy still loads whole");
+  } finally {
+    restore();
+  }
+});
+
+test("stripped save round-trips deterministically: save, load, tick(10) equals direct tick(10)", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 1);
+    const rival = sim.stars[1];
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    const relation = relationFor(sim, 0, rival.owner)!;
+    relation.latest = sim.events[0];
+
+    const direct = loadSimulation(saveSimulation(sim))!;
+    assert.ok(direct, "full-fidelity clone loads");
+    assert.ok(saveGame(sim));
+    const loaded = loadGame();
+    // Receipts are display-only history that stripping intentionally drops
+    // (receipt() only unshifts; no tick logic reads them). Clear them on the
+    // direct branch so this comparison isolates tick behaviour.
+    for (const star of direct.stars) star.receipts = [];
+
+    tick(direct, 10);
+    tick(loaded, 10);
+    assert.deepEqual(loaded, direct, "stripped round-trip ticks identically to the live sim");
+  } finally {
+    restore();
+  }
+});
+
+test("stripped payload is under 60% of the full serialization on a receipts-saturated fixture", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 1);
+    // Saturate like a long-running galaxy: 24 receipts per star plus every
+    // star's full worlds list (the two caches stripping removes).
+    for (const star of sim.stars)
+      for (let i = 0; i < 24; i++) star.receipts.push(fakeReceiptForTest(star, i));
+    const full = saveSimulation(sim);
+    assert.ok(saveGame(sim));
+    const stripped = storage.get("epoch-galaxy-v1")!;
+    assert.ok(
+      stripped.length < full.length * 0.6,
+      `stripped ${stripped.length} bytes must be < 60% of full ${full.length} bytes`,
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("intervene keeps the habitable world's habitability in step with its star", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    // Mirrors the habitable-index rule in createWorlds (worlds.ts).
+    const habitableWorldOf = (star: Star) => {
+      const count = Math.max(1, Math.min(12, star.planets));
+      const index = Math.min(count - 1, Math.max(0, Math.round(count * 0.3)));
+      return star.worlds[index];
+    };
+    const sim = createSimulation(7);
+    const seedTarget = sim.stars.find(
+      (s) => s.owner < 0 && !s.destroyed && s.id !== "sol" && s.habitability < 0.75,
+    )!;
+    assert.ok(seedTarget, "fixture has a low-habitability unclaimed star");
+    assert.ok(intervene(sim, seedTarget.id, "seed").ok);
+    assert.equal(
+      habitableWorldOf(seedTarget).habitability,
+      seedTarget.habitability,
+      "seed updates the existing habitable world, so a stripped save regenerates it losslessly",
+    );
+
+    const sim2 = createSimulation(7);
+    const enrichTarget = sim2.stars.find(
+      (s) => s.owner < 0 && !s.destroyed && s.id !== "sol" && s.habitability < 0.75,
+    )!;
+    assert.ok(enrichTarget, "fixture has an enrichable unclaimed star");
+    assert.ok(intervene(sim2, enrichTarget.id, "enrich").ok);
+    assert.equal(
+      habitableWorldOf(enrichTarget).habitability,
+      enrichTarget.habitability,
+      "enrich updates the existing habitable world, so a stripped save regenerates it losslessly",
+    );
+
+    assert.ok(saveGame(sim));
+    const loaded = loadGame();
+    const loadedTarget = loaded.stars.find((s) => s.id === seedTarget.id)!;
+    assert.equal(
+      habitableWorldOf(loadedTarget).habitability,
+      loadedTarget.habitability,
+      "regenerated worlds keep the intervened habitability after a stripped round-trip",
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("autosave failure warns only on the first failure since the last success", () => {
+  // The App keeps an "already warned" flag: the first failure ever (or the
+  // first after a success reset the flag) warns once; repeats stay quiet so
+  // the 15-second autosave does not toast over and over.
+  assert.equal(shouldWarnAutosaveFailure(false), true, "first failure ever warns");
+  assert.equal(shouldWarnAutosaveFailure(true), false, "repeated failures stay quiet");
 });
 
 test("migration clamps a stale nextWarReview up to the current year", () => {

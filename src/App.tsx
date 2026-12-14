@@ -73,6 +73,7 @@ import type { CrossingOutcome, Intervention, Ship, Simulation } from "./sim";
 import {
   loadGame,
   saveGame,
+  shouldWarnAutosaveFailure,
   formatPopulation,
   formatTonnes,
   randomGalaxySeed,
@@ -134,6 +135,9 @@ export default function App() {
   const [sim, setSim] = useState<Simulation>(() => loadGame());
   const simRef = useRef(sim);
   simRef.current = sim;
+  // Once-only autosave-failure warning latch: set when the toast shows,
+  // cleared by the next successful save (autosave or manual).
+  const autosaveWarnedRef = useRef(false);
   const [, render] = useState(0);
   const [view, setView] = useState<View>("Galaxy");
   const [selectedId, setSelectedId] = useState("sol");
@@ -532,7 +536,18 @@ export default function App() {
     };
   }, [paused, speed, sandbox]);
   useEffect(() => {
-    const id = window.setInterval(() => saveGame(simRef.current), 15000);
+    const id = window.setInterval(() => {
+      if (saveGame(simRef.current)) {
+        autosaveWarnedRef.current = false;
+        return;
+      }
+      if (shouldWarnAutosaveFailure(autosaveWarnedRef.current)) {
+        autosaveWarnedRef.current = true;
+        notice(
+          "Could not save: browser storage is full — your progress since the last successful save may be lost on reload.",
+        );
+      }
+    }, 15000);
     return () => clearInterval(id);
   }, []);
   useEffect(() => {
@@ -616,12 +631,15 @@ export default function App() {
     if (r.ok) setModal(null);
     force();
   };
-  const save = () =>
+  const save = () => {
+    const saved = saveGame(sim);
+    if (saved) autosaveWarnedRef.current = false;
     notice(
-      saveGame(sim)
+      saved
         ? "Universe saved. You can return to this moment."
         : "Could not save: browser storage is unavailable.",
     );
+  };
   const reset = () => {
     const n = newSeed.trim() ? Number(newSeed) : randomGalaxySeed();
     if (!Number.isFinite(n)) {

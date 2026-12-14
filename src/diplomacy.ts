@@ -55,6 +55,14 @@ export interface FactionRelation {
   lastExchangeYear?: number;
   lastChange?: SimEvent;
   latest?: SimEvent;
+  /**
+   * Stripped-save transport only: persistence.saveGame replaces the
+   * duplicated `latest`/`lastChange` event objects with these ids (the events
+   * array itself is always saved), and migration restores the objects from
+   * sim.events then deletes the ids. Never present on a live relation.
+   */
+  latestId?: number;
+  lastChangeId?: number;
 }
 
 export const relationNames: Record<RelationStatus, string> = {

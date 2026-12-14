@@ -3401,6 +3401,27 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   if (Math.abs(sim.remainder) < 1e-8) sim.remainder = 0;
   for (const star of inhabited) syncWorlds(star);
 }
+/**
+ * Keep an already-generated habitable world in step when an intervention
+ * raises star.habitability. createWorlds (worlds.ts) gives the habitable
+ * world the star's habitability at generation time and draws no random for
+ * it, so syncing here makes stripped-save regeneration lossless instead of
+ * silently raising that world's habitability after a reload. Sol is exempt:
+ * its worlds are a fixed table whose Earth habitability is not star-derived.
+ * No-op when worlds were never generated — regeneration reads the star's
+ * current habitability anyway.
+ */
+function syncHabitableWorld(star: Star) {
+  if (star.id === "sol" || !star.worlds?.length) return;
+  const count = Math.max(1, Math.min(12, star.planets));
+  const habitableIndex = Math.min(
+    count - 1,
+    Math.max(0, Math.round(count * 0.3)),
+  );
+  const world = star.worlds[habitableIndex];
+  if (world && world.type !== "Gas giant" && world.type !== "Ice giant")
+    world.habitability = star.habitability;
+}
 export function intervene(
   sim: Simulation,
   starId: string,
@@ -3423,6 +3444,7 @@ export function intervene(
     placeFacilities(star);
     star.defense = 100;
     star.habitability = Math.max(0.75, star.habitability);
+    syncHabitableWorld(star);
     for (const f of star.facilities)
       for (const r of RESOURCES) sim.ledger.produced[r] += f.inventory[r];
     star.stocks = getInventory(star);
@@ -3438,6 +3460,7 @@ export function intervene(
     if (star.owner < 0) {
       star.richness = Math.min(8, star.richness + 1.5);
       star.habitability = Math.min(1, star.habitability + 0.25);
+      syncHabitableWorld(star);
       log(
         sim,
         "god",
@@ -3731,6 +3754,29 @@ export function migrateSimulation(value: unknown): Simulation | null {
       relation.stalemateReviews = Number.isFinite(relation.stalemateReviews)
         ? Math.max(0, relation.stalemateReviews)
         : 0;
+      // Stripped browser saves (persistence.saveGame) store relation events as
+      // ids, since the events array itself is saved in full. Restore the very
+      // same event objects from sim.events; an id whose event aged out of the
+      // 120-event window simply leaves the field absent (undefined). The id
+      // fields are always consumed here so a restored relation is identical
+      // in shape to a full-fidelity one and round-trips unchanged. Old saves
+      // carry embedded objects and no ids, so they pass through untouched.
+      if (relation.latestId !== undefined || relation.lastChangeId !== undefined) {
+        if (relation.latestId !== undefined) {
+          const latest = sim.events.find((event) => event.id === relation.latestId);
+          if (latest) relation.latest = latest;
+          else delete relation.latest;
+        }
+        if (relation.lastChangeId !== undefined) {
+          const lastChange = sim.events.find(
+            (event) => event.id === relation.lastChangeId,
+          );
+          if (lastChange) relation.lastChange = lastChange;
+          else delete relation.lastChange;
+        }
+        delete relation.latestId;
+        delete relation.lastChangeId;
+      }
     }
   }
   // A stale (past) review date clamps up to now; a future one is preserved.
