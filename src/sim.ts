@@ -283,6 +283,8 @@ export interface Simulation {
   ledger: { initial: Cargo; produced: Cargo; consumed: Cargo };
   /** Cumulative soldiers lost, in population units (1.0 = 1,000,000 people). */
   troopsLost: number;
+  /** Cumulative kt of ore mined by breaking down barren worlds (finite mantles). */
+  barrenOreExtracted: number;
   /** Cumulative civilians lost to war, in population units. */
   civilianWarDeaths: number;
   conflicts: number;
@@ -316,6 +318,10 @@ export interface Stats {
   troopsLost: number;
   /** Cumulative civilian war deaths in population units, from the simulation counter. */
   civilianWarDeaths: number;
+  /** Cumulative kt of ore mined by breaking down barren worlds, from the simulation counter. */
+  barrenOreExtracted: number;
+  /** Worlds broken down for materials: derived count of consumed worlds across all stars. */
+  barrenWorldsConsumed: number;
 }
 export const emptyCargo = (): Cargo => ({
   ore: 0,
@@ -942,6 +948,7 @@ export function createSimulation(seed = 7): Simulation {
       consumed: emptyCargo(),
     },
     troopsLost: 0,
+    barrenOreExtracted: 0,
     civilianWarDeaths: 0,
     conflicts: 0,
     nextId: 1,
@@ -1579,6 +1586,13 @@ const MINING_PRODUCTION_MULTIPLIERS = [1.5, 2, 1.5, 2, 2] as const;
  * worlds (~65 AU) yield ~195 kt/yr at T3, x2 at T4 and x3 at T5.
  */
 export const BARREN_ORE_PER_AU_PER_YEAR = 3;
+/**
+ * Finite mantle per barren world: kt of ore per AU of orbit radius, lazily
+ * applied (radiusAU * MANTLE_KT_PER_AU) on first extraction. Against the
+ * 3 kt/yr/AU T3 rate a lone world lasts ~2,667 years at T3 (~889 at T5);
+ * Sol's ~65 barren AU hold ~520,000 kt total.
+ */
+export const MANTLE_KT_PER_AU = 8000;
 /** Highest completed mining tier (0-5). Real play completes the chain in order. */
 export function miningTier(sim: Simulation): number {
   let tier = 0;
@@ -1602,23 +1616,32 @@ export function mineProductionMultiplier(sim: Simulation): number {
   return mineProductionMultiplierForTier(miningTier(sim));
 }
 /**
- * Ore per year from breaking down a star's barren worlds at an explicit tier
- * (World.habitability < 0.3, scaled by World.radiusAU). Zero before T3; T4
- * doubles the base rate and T5 triples it. Arithmetic order matches the
- * exported helper exactly so cached tick rates are bit-identical.
+ * Ore per year from breaking down a star's REMAINING barren worlds at an
+ * explicit tier (World.habitability < 0.3, scaled by World.radiusAU). A world
+ * counts while unconsumed with mantle left; mantleLeft === undefined counts
+ * in full (the finite mantle is lazy-initialised on first extraction, so this
+ * helper never mutates). Zero before T3; T4 doubles the base rate and T5
+ * triples it. Arithmetic order matches the exported helper exactly so cached
+ * tick rates are bit-identical.
  */
 function barrenOrePerYearForTier(tier: number, star: Star): number {
   if (tier < 3) return 0;
   const tierFactor = tier >= 5 ? 3 : tier === 4 ? 2 : 1;
   let orbitAU = 0;
   for (const world of star.worlds || [])
-    if (world.habitability < 0.3) orbitAU += world.radiusAU;
+    if (
+      world.habitability < 0.3 &&
+      !world.consumed &&
+      (world.mantleLeft === undefined || world.mantleLeft > 0)
+    )
+      orbitAU += world.radiusAU;
   return BARREN_ORE_PER_AU_PER_YEAR * orbitAU * tierFactor;
 }
 /**
- * Ore per year from breaking down a star's barren worlds (World.habitability
- * < 0.3, scaled by World.radiusAU). Zero before T3; T4 doubles the base rate
- * and T5 triples it.
+ * Ore per year from breaking down a star's REMAINING barren worlds
+ * (World.habitability < 0.3, scaled by World.radiusAU; consumed worlds and
+ * drained mantles drop out). Zero before T3; T4 doubles the base rate and T5
+ * triples it. Pure read: it does not lazy-initialise mantles.
  */
 export function barrenOrePerYear(sim: Simulation, star: Star): number {
   return barrenOrePerYearForTier(miningTier(sim), star);
@@ -1630,6 +1653,9 @@ export function barrenOrePerYear(sim: Simulation, star: Star): number {
  * first use within the tick; world habitability/radius never change during
  * ticks (only god interventions between ticks mutate them), and the cache is
  * cleared on refresh, so values are bit-identical to per-star recomputation.
+ * One in-tick event does change a star's barren rate: a world being consumed
+ * drops its radiusAU from the remaining-worlds sum, so extraction deletes
+ * that star's cache entry on consumption and the next step recomputes.
  */
 interface MiningRates {
   tier: number;
@@ -1882,17 +1908,59 @@ function simulateWorld(
   );
   mine.reserves = (mine.reserves || 0) - ore;
   produce(sim, mine.inventory, "ore", ore);
-  // Barren-world breaking (T3+): breakdown ore goes straight to the mine
-  // inventory through the ledger; it draws nothing from reserves. The rate
-  // is tick-hoisted per star (see MiningTickState) — same value the exported
-  // barrenOrePerYear helper computes, without rescanning worlds each step.
+  // Barren-world breaking (T3+): finite mantles (lazy-initialised to
+  // radiusAU * MANTLE_KT_PER_AU on first extraction) are drawn largest-first
+  // (tie-break lowest world index) up to this step's desired amount — the
+  // remaining-worlds rate, cached per star per tick (see MiningTickState).
+  // The total goes to the mine inventory through the ledger in one produce()
+  // call and into sim.barrenOreExtracted; a drained world is consumed, logged
+  // once, and drops out of the rate from the next step. No rnd draws.
   let barrenRate = mining.barrenByStar.get(star);
   if (barrenRate === undefined) {
     barrenRate = barrenOrePerYearForTier(mining.rates.tier, star);
     mining.barrenByStar.set(star, barrenRate);
   }
   const barrenOre = barrenRate * dt;
-  if (barrenOre > 0) produce(sim, mine.inventory, "ore", barrenOre);
+  if (barrenOre > 0) {
+    const candidates: World[] = [];
+    for (const world of star.worlds || []) {
+      if (world.habitability >= 0.3 || world.consumed) continue;
+      if (world.mantleLeft === undefined)
+        world.mantleLeft = world.radiusAU * MANTLE_KT_PER_AU;
+      if (world.mantleLeft > 0) candidates.push(world);
+    }
+    candidates.sort(
+      (a, b) => b.mantleLeft! - a.mantleLeft! || a.index - b.index,
+    );
+    let amountLeft = barrenOre;
+    let solid = 0;
+    let consumedAny = false;
+    for (const world of candidates) {
+      if (amountLeft <= 0) break;
+      const take = Math.min(world.mantleLeft!, amountLeft);
+      world.mantleLeft! -= take;
+      solid += take;
+      amountLeft -= take;
+      if (world.mantleLeft! <= 1e-9) {
+        world.mantleLeft = 0;
+        if (!world.consumed) {
+          world.consumed = true;
+          consumedAny = true;
+          log(
+            sim,
+            "system",
+            `${star.name}'s ${world.name} has been broken down for materials.`,
+            star.id,
+          );
+        }
+      }
+    }
+    if (solid > 0) {
+      produce(sim, mine.inventory, "ore", solid);
+      sim.barrenOreExtracted += solid;
+    }
+    if (consumedAny) mining.barrenByStar.delete(star);
+  }
   // New veins refill worked-out reserves after extraction. Reserves are not
   // inventory, so regen is ledger-free, capped at MINE_RESERVE_CAP.
   const reserveRegen = mining.rates.regenPerYear * dt;
@@ -3757,6 +3825,14 @@ export function getStats(sim: Simulation): Stats {
     civilianWarDeaths: Number.isFinite(sim.civilianWarDeaths)
       ? Math.max(0, sim.civilianWarDeaths)
       : 0,
+    barrenOreExtracted: Number.isFinite(sim.barrenOreExtracted)
+      ? Math.max(0, sim.barrenOreExtracted)
+      : 0,
+    // Worlds may be [] pre-regen (stripped saves); those stars simply add 0.
+    barrenWorldsConsumed: sim.stars.reduce(
+      (n, s) => n + (s.worlds || []).filter((w) => w.consumed === true).length,
+      0,
+    ),
   };
 }
 export function saveSimulation(sim: Simulation): string {
@@ -3925,6 +4001,10 @@ export function migrateSimulation(value: unknown): Simulation | null {
     sim.relations = initialRelations(sim.factions, sim.year);
   sim.troopsLost = Number.isFinite(sim.troopsLost)
     ? Math.max(0, sim.troopsLost)
+    : 0;
+  // Barren-mantle counter: older saves gain it as zero — never invented ore.
+  sim.barrenOreExtracted = Number.isFinite(sim.barrenOreExtracted)
+    ? Math.max(0, sim.barrenOreExtracted)
     : 0;
   sim.civilianWarDeaths = Number.isFinite(sim.civilianWarDeaths)
     ? Math.max(0, sim.civilianWarDeaths)

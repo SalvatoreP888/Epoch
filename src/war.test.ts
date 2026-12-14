@@ -6,6 +6,7 @@ import WarRoomCard from "./observatory/WarRoom";
 import {
   BARREN_ORE_PER_AU_PER_YEAR,
   barrenOrePerYear,
+  MANTLE_KT_PER_AU,
   createSimulation,
   dispatchShip,
   emptyCargo,
@@ -3294,6 +3295,193 @@ test("planetary shattering turns barren worlds into ore, and earlier tiers do no
   sim.research.completed.push("galactic-quarry-network");
   near(barrenOrePerYear(sim, sol), baseRate * 3, 1e-9, "T5 triples the barren rate");
   assertMaterials(sim);
+});
+
+// --- Galaxy-scaling Task 6: finite barren mantles + consumption tracker ---
+
+/**
+ * One barren world at Sol with everything else silenced (production stopped,
+ * ships discarded honestly, autonomy/war reviews parked at Infinity) so barren
+ * extraction is exact and the 120-event window cannot flood the breakdown log.
+ */
+function singleBarrenWorldSim() {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  for (const ship of sim.ships)
+    for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+  sim.ships = [];
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const barren = sol.worlds[0];
+  assert.ok(barren && barren.habitability < 0.3, "fixture world starts barren");
+  for (const world of sol.worlds)
+    world.habitability = world === barren ? 0.1 : 0.9;
+  sim.research.completed.push(
+    "deep-vein-prospecting",
+    "orbital-strip-mining",
+    "planetary-shattering",
+  );
+  return { sim, sol, barren };
+}
+
+test("a barren world's finite mantle is lazy-initialised, drained exactly, then consumed once", () => {
+  const { sim, sol, barren } = singleBarrenWorldSim();
+  const initialMantle = barren.radiusAU * MANTLE_KT_PER_AU;
+  assert.equal(barren.mantleLeft, undefined, "mantle is lazy: untouched before first extraction");
+  assert.ok(!barren.consumed, "not consumed before extraction");
+  // Remaining-worlds basis: an untouched (undefined-mantle) barren world counts in full.
+  near(barrenOrePerYear(sim, sol), BARREN_ORE_PER_AU_PER_YEAR * barren.radiusAU, 1e-9);
+  const extractedBefore = sim.barrenOreExtracted;
+  tick(sim, 1);
+  assert.ok(
+    barren.mantleLeft !== undefined && barren.mantleLeft < initialMantle,
+    "first extraction lazy-initialises the mantle",
+  );
+  near(
+    initialMantle - barren.mantleLeft!,
+    BARREN_ORE_PER_AU_PER_YEAR * barren.radiusAU,
+    1e-6,
+    "one year draws exactly the T3 rate",
+  );
+  assert.ok(!barren.consumed, "not consumed after one year");
+  assert.equal(getStats(sim).barrenWorldsConsumed, 0);
+
+  for (let i = 0; i < 400 && !barren.consumed; i++) tick(sim, 10);
+  assert.equal(barren.consumed, true, "world consumed once its mantle is gone");
+  assert.equal(barren.mantleLeft, 0);
+  near(
+    sim.barrenOreExtracted - extractedBefore,
+    initialMantle,
+    1e-6,
+    "total barren ore equals the initial mantle",
+  );
+  const stats = getStats(sim);
+  near(stats.barrenOreExtracted, initialMantle, 1e-6);
+  assert.equal(stats.barrenWorldsConsumed, 1);
+
+  // Exactly one breakdown event, system-typed and addressed to the star.
+  const breakdowns = sim.events.filter(
+    (e) => e.type === "system" && e.message.includes("broken down for materials"),
+  );
+  assert.equal(breakdowns.length, 1, "consumption logs exactly one event");
+  assert.equal(
+    breakdowns[0].message,
+    `${sol.name}'s ${barren.name} has been broken down for materials.`,
+  );
+  assert.equal(breakdowns[0].starId, sol.id);
+
+  // Habitable worlds in the same system are never touched.
+  for (const world of sol.worlds) {
+    if (world === barren) continue;
+    assert.equal(world.mantleLeft, undefined, `${world.name} never gains a mantle`);
+    assert.ok(!world.consumed, `${world.name} never consumed`);
+  }
+
+  // Rate drops to zero and nothing more is extracted or logged.
+  assert.equal(barrenOrePerYear(sim, sol), 0, "no remaining barren worlds, no rate");
+  const afterConsumption = sim.barrenOreExtracted;
+  tick(sim, 10);
+  tick(sim, 10);
+  assert.equal(sim.barrenOreExtracted, afterConsumption, "consumed world yields nothing more");
+  assert.equal(
+    sim.events.filter((e) => e.message.includes("broken down for materials")).length,
+    1,
+    "the breakdown log fires once only",
+  );
+  assertMaterials(sim);
+});
+
+test("habitable worlds never gain a mantle or consumed flag", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  for (const world of sol.worlds) world.habitability = 0.9;
+  sim.research.completed.push(
+    "deep-vein-prospecting",
+    "orbital-strip-mining",
+    "planetary-shattering",
+  );
+  tick(sim, 2);
+  assert.equal(sim.barrenOreExtracted, 0);
+  assert.equal(barrenOrePerYear(sim, sol), 0);
+  for (const world of sol.worlds) {
+    assert.equal(world.mantleLeft, undefined, `${world.name} untouched`);
+    assert.ok(!world.consumed, `${world.name} not consumed`);
+  }
+  assert.equal(getStats(sim).barrenWorldsConsumed, 0);
+  // Pre-regen shape (worlds stripped to []): the derived count is simply 0.
+  sol.worlds = [];
+  assert.equal(getStats(sim).barrenWorldsConsumed, 0);
+});
+
+test("older saves without barrenOreExtracted load with a zero counter", () => {
+  const sim = createSimulation(7);
+  tick(sim, 0.2);
+  const missing = JSON.parse(saveSimulation(sim));
+  delete missing.barrenOreExtracted;
+  const loaded = loadSimulation(JSON.stringify(missing));
+  assert.ok(loaded, "save without the counter still loads");
+  assert.equal(loaded.barrenOreExtracted, 0, "missing counter backfills to 0");
+  const negative = JSON.parse(saveSimulation(sim));
+  negative.barrenOreExtracted = -42;
+  assert.equal(
+    loadSimulation(JSON.stringify(negative))?.barrenOreExtracted,
+    0,
+    "negative counter clamps to 0",
+  );
+  const kept = JSON.parse(saveSimulation(sim));
+  kept.barrenOreExtracted = 123.5;
+  near(
+    loadSimulation(JSON.stringify(kept))!.barrenOreExtracted,
+    123.5,
+    1e-9,
+    "a finite positive counter survives migration",
+  );
+});
+
+test("saveGame preserves worlds with finite-mantle state instead of stripping them", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    tick(sim, 0.2);
+    const sol = sim.stars[0];
+    const consumed = sol.worlds[4];
+    consumed.consumed = true;
+    consumed.mantleLeft = 0;
+    const partial = sol.worlds[5];
+    partial.mantleLeft = 123.5;
+    assert.ok(saveGame(sim));
+
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    const savedSol = saved.sim.stars.find(
+      (s: { id?: string } | string) => typeof s === "object" && s !== null && s.id === sol.id,
+    ) as { worlds: Array<{ id: string; consumed?: boolean; mantleLeft?: number }> };
+    assert.ok(savedSol.worlds.length > 0, "star with mantle state keeps its worlds in the payload");
+    const savedConsumed = savedSol.worlds.find((w) => w.id === consumed.id)!;
+    assert.equal(savedConsumed.consumed, true);
+    assert.equal(savedConsumed.mantleLeft, 0);
+    const savedOther = saved.sim.stars.find(
+      (s: { id?: string } | string) =>
+        typeof s === "object" && s !== null && (s as { id?: string }).id !== sol.id,
+    ) as { worlds: unknown[] };
+    assert.deepEqual(savedOther.worlds, [], "stars without mantle state still strip worlds");
+
+    const loaded = loadGame();
+    const loadedSol = loaded.stars.find((s) => s.id === sol.id)!;
+    const loadedConsumed = loadedSol.worlds.find((w) => w.id === consumed.id)!;
+    assert.equal(loadedConsumed.consumed, true, "consumed survives the roundtrip");
+    assert.equal(loadedConsumed.mantleLeft, 0);
+    assert.equal(
+      loadedSol.worlds.find((w) => w.id === partial.id)?.mantleLeft,
+      123.5,
+      "partial mantle survives the roundtrip",
+    );
+    assert.equal(getStats(loaded).barrenWorldsConsumed, 1);
+    near(loaded.barrenOreExtracted, sim.barrenOreExtracted, 1e-9);
+  } finally {
+    restore();
+  }
 });
 
 test("orbital strip mining grants mapped reserves exactly once on completion", () => {

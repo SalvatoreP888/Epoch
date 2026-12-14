@@ -26,6 +26,14 @@ export interface World {
   traits: string[];
   specialization: string;
   settled: boolean;
+  /**
+   * Remaining barren-world mantle in kt of ore. Lazily initialised on first
+   * extraction (radiusAU * MANTLE_KT_PER_AU in sim.ts); habitable worlds
+   * (habitability >= 0.3) never gain one and the field stays undefined.
+   */
+  mantleLeft?: number;
+  /** True once a barren world's mantle has been fully broken down for materials. */
+  consumed?: boolean;
 }
 export interface OrbitEndpoint {
   starId: string;

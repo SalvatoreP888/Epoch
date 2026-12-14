@@ -702,7 +702,10 @@ export default function AtlasInspector({
                           <WorldToken world={w} seed={sim.seed} />
                           <span>
                             <b>{w.name}</b>
-                            <small>{w.type}</small>
+                            <small>
+                              {w.type}
+                              {w?.consumed === true ? " · Broken down" : ""}
+                            </small>
                           </span>
                           <em>
                             {w.radiusAU.toFixed(w.radiusAU < 1 ? 2 : 1)} AU

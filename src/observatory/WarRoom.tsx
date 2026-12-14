@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { Swords } from "lucide-react";
 import type { Simulation, Stats } from "../sim";
-import { formatTroopsDisplay } from "../persistence";
+import { formatTonnes, formatTroopsDisplay } from "../persistence";
 import { frontlinePairs } from "../war";
 
 /**
@@ -132,6 +132,14 @@ export default function WarRoomCard({
         <div>
           <dt>Civilians lost</dt>
           <dd>{formatTroopsDisplay(stats.civilianWarDeaths)}</dd>
+        </div>
+        <div>
+          <dt>Worlds broken down</dt>
+          <dd>{stats.barrenWorldsConsumed.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Barren ore mined</dt>
+          <dd>{formatTonnes(stats.barrenOreExtracted)}</dd>
         </div>
       </dl>
       {wars.length > 0 ? (

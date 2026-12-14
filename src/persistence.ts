@@ -12,6 +12,12 @@ const KEY = "epoch-galaxy-v1";
 // The compact representation preserves exploration order even after thousands of visits.
 function saveStar(star: Star, seed: number): Star | string {
   if (
+    // Finite-mantle state lives only on the worlds array; never compact a
+    // star carrying it away to a bare id (worlds are preserved for such
+    // stars in saveGame, and compaction would silently drop them).
+    (star.worlds || []).some(
+      (w) => w.consumed === true || w.mantleLeft !== undefined,
+    ) ||
     !star.id.startsWith("survey-") ||
     star.owner >= 0 ||
     star.destroyed ||
@@ -97,10 +103,18 @@ export function saveGame(sim: Simulation) {
     // receipts.length guard sees [] and a receipt-only survey star can still
     // compact to its id. Facilities (worldIndex drives regen repair),
     // haulers, stocks and everything else pass through untouched.
+    // Exception: a star whose worlds carry finite-mantle state (any
+    // consumed === true or mantleLeft !== undefined) keeps its worlds array
+    // as-is — regenerated worlds would lose that state. The size impact is
+    // tiny (a handful of numbers per affected star).
     const strippedStars = sim.stars.map((star) => ({
       ...star,
       receipts: [],
-      worlds: [],
+      worlds: (star.worlds || []).some(
+        (w) => w.consumed === true || w.mantleLeft !== undefined,
+      )
+        ? star.worlds
+        : [],
     }));
     const stars = strippedStars.map((star) => saveStar(star, sim.seed));
     const relations = sim.relations.map((relation) => {
