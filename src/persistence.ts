@@ -137,6 +137,14 @@ export function formatPeople(n: number) {
   if (!Number.isFinite(n) || n <= 0) return "0";
   return Math.round(n * 1_000_000).toLocaleString("en-US");
 }
+/**
+ * War Room troop counts: exact people below one million (so 40,000 troops
+ * does not round away to "0.0M"), short population form at one million and up.
+ */
+export function formatTroopsDisplay(n: number) {
+  if (!Number.isFinite(n) || n < 1) return formatPeople(n);
+  return formatPopulation(n);
+}
 export function formatTonnes(n: number) {
   return n >= 10000
     ? `${(n / 1000).toFixed(1)}k`

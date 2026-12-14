@@ -34,7 +34,17 @@ import {
   relationFor,
   relationPairKey,
 } from "./diplomacy";
-import { loadGame, saveGame, shouldWarnAutosaveFailure } from "./persistence";
+import {
+  formatTroopsDisplay,
+  loadGame,
+  saveGame,
+  shouldWarnAutosaveFailure,
+} from "./persistence";
+import Civilizations, {
+  aliveFactions,
+  extinctFactionCount,
+  factionPresence,
+} from "./observatory/Civilizations";
 import { syncWorlds } from "./worlds";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import {
@@ -2855,6 +2865,96 @@ test("autosave failure warns only on the first failure since the last success", 
   // the 15-second autosave does not toast over and over.
   assert.equal(shouldWarnAutosaveFailure(false), true, "first failure ever warns");
   assert.equal(shouldWarnAutosaveFailure(true), false, "repeated failures stay quiet");
+});
+
+// --- Galaxy-scaling Task 5: exact War Room numbers + extinct roster ---
+
+test("formatTroopsDisplay shows exact counts below one million and short counts above it", () => {
+  assert.equal(formatTroopsDisplay(0), "0");
+  assert.equal(formatTroopsDisplay(0.04), "40,000");
+  assert.equal(formatTroopsDisplay(0.5), "500,000");
+  assert.equal(formatTroopsDisplay(123.4), "123M");
+  assert.equal(formatTroopsDisplay(1500), "1.5B");
+});
+
+test("WarRoom card shows exact small troop counts instead of rounded millions", () => {
+  const sim = createSimulation();
+  sim.stars[0].troops = 0.04;
+  sim.troopsLost = 0.5;
+  sim.civilianWarDeaths = 0;
+  const html = renderToString(
+    React.createElement(WarRoomCard, { sim, stats: getStats(sim) }),
+  ).replace(/<!-- -->/g, "");
+  assert.ok(html.includes("40,000"), "soldiers in field shows the exact small count");
+  assert.ok(html.includes("500,000"), "soldiers lost shows the exact small count");
+  assert.ok(!html.includes("0.0M"), "small counts are not rounded away to 0.0M");
+});
+
+test("aliveFactions hides factions with no systems and no ships, but keeps ship-only factions", () => {
+  const sim = createSimulation();
+  assert.ok(intervene(sim, sim.stars[1].id, "seed").ok);
+  const rivalId = sim.stars[1].owner;
+  assert.ok(rivalId > 0, "seeded rival owns its home system");
+
+  const before = factionPresence(sim);
+  assert.ok(
+    aliveFactions(sim, before).some((faction) => faction.id === rivalId),
+    "an empire that owns a system is listed",
+  );
+
+  for (const star of sim.stars) if (star.owner === rivalId) star.owner = -1;
+  sim.ships = sim.ships.filter((ship) => ship.owner !== rivalId);
+  const extinct = factionPresence(sim);
+  assert.ok(
+    !aliveFactions(sim, extinct).some((faction) => faction.id === rivalId),
+    "0 systems and 0 ships: the faction is hidden",
+  );
+  assert.equal(extinctFactionCount(sim, extinct), 1);
+
+  const donor = sim.ships.find((ship) => ship.owner === 0);
+  assert.ok(donor, "fixture sim has a donor ship to reassign");
+  sim.ships.push({ ...donor, id: "ship-extinct-test", owner: rivalId });
+  const shipOnly = factionPresence(sim);
+  assert.ok(
+    aliveFactions(sim, shipOnly).some((faction) => faction.id === rivalId),
+    "a ship alone keeps the faction listed",
+  );
+  assert.equal(extinctFactionCount(sim, shipOnly), 0);
+});
+
+test("Civilizations roster hides an extinct faction, notes it, and still shows its profile when selected", () => {
+  const sim = createSimulation();
+  assert.ok(intervene(sim, sim.stars[1].id, "seed").ok);
+  const rivalId = sim.stars[1].owner;
+  assert.ok(rivalId > 0);
+  const rivalName = sim.factions[rivalId].name;
+  for (const star of sim.stars) if (star.owner === rivalId) star.owner = -1;
+  sim.ships = sim.ships.filter((ship) => ship.owner !== rivalId);
+
+  const html = renderToString(
+    React.createElement(Civilizations, {
+      sim,
+      selectedId: rivalId,
+      onSelect: () => {},
+      onLocate: () => {},
+      onMap: () => {},
+    }),
+  ).replace(/<!-- -->/g, "");
+
+  const roster = html.slice(
+    html.indexOf("obs-roster"),
+    html.indexOf("obs-profile"),
+  );
+  assert.ok(roster.includes(sim.factions[0].name), "living faction stays in the roster");
+  assert.ok(!roster.includes(rivalName), "extinct faction is not in the roster");
+  assert.ok(
+    html.includes("1 extinct empire not shown"),
+    "heading notes the extinct empire that is not shown",
+  );
+  assert.ok(
+    html.includes(rivalName),
+    "selected extinct faction still renders its historical profile",
+  );
 });
 
 test("migration clamps a stale nextWarReview up to the current year", () => {

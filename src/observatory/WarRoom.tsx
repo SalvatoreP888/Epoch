@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { Swords } from "lucide-react";
 import type { Simulation, Stats } from "../sim";
-import { formatPopulation } from "../persistence";
+import { formatTroopsDisplay } from "../persistence";
 import { frontlinePairs } from "../war";
 
 /**
@@ -115,7 +115,7 @@ export default function WarRoomCard({
         </div>
         <div>
           <dt>Soldiers in field</dt>
-          <dd>{formatPopulation(stats.troops)}</dd>
+          <dd>{formatTroopsDisplay(stats.troops)}</dd>
         </div>
         <div>
           <dt>Warships</dt>
@@ -127,11 +127,11 @@ export default function WarRoomCard({
         </div>
         <div>
           <dt>Soldiers lost</dt>
-          <dd>{formatPopulation(stats.troopsLost)}</dd>
+          <dd>{formatTroopsDisplay(stats.troopsLost)}</dd>
         </div>
         <div>
           <dt>Civilians lost</dt>
-          <dd>{formatPopulation(stats.civilianWarDeaths)}</dd>
+          <dd>{formatTroopsDisplay(stats.civilianWarDeaths)}</dd>
         </div>
       </dl>
       {wars.length > 0 ? (

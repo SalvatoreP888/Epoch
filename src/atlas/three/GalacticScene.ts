@@ -237,7 +237,14 @@ export class GalacticScene {
     const start = new THREE.Vector3();
     const end = new THREE.Vector3();
     for (const relation of frame.sim.relations) {
-      if (relation.status === "neutral" || !relation.ports) continue;
+      // Accord arcs drown the galaxy view, so they are culled at galaxy
+      // zoom only; war/rivalry/truce arcs stay at every zoom.
+      if (
+        relation.status === "neutral" ||
+        !relation.ports ||
+        (frame.band === "galaxy" && relation.status === "accord")
+      )
+        continue;
       const [startId, endId] = relation.ports;
       const from = this.positions.get(startId);
       const to = this.positions.get(endId);

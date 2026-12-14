@@ -639,6 +639,7 @@ export default function App() {
   const save = () => {
     const saved = saveGame(sim);
     if (saved) autosaveWarnedRef.current = false;
+    else autosaveWarnedRef.current = true;
     notice(
       saved
         ? "Universe saved. You can return to this moment."

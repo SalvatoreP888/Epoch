@@ -30,6 +30,47 @@ function FactionCrest({ faction }: { faction: Faction }) {
   );
 }
 
+export interface FactionPresence {
+  systems: Map<number, number>;
+  ships: Map<number, number>;
+}
+
+/** Live footprint per faction: owned undestroyed systems and flying ships. */
+export function factionPresence(sim: Simulation): FactionPresence {
+  const systems = new Map<number, number>();
+  for (const star of sim.stars) {
+    if (!star.destroyed && star.owner >= 0)
+      systems.set(star.owner, (systems.get(star.owner) ?? 0) + 1);
+  }
+  const ships = new Map<number, number>();
+  for (const ship of sim.ships)
+    ships.set(ship.owner, (ships.get(ship.owner) ?? 0) + 1);
+  return { systems, ships };
+}
+
+/**
+ * Factions still present in the world: at least one system or at least one
+ * ship. Extinct factions stay in `sim.factions` (ids are array indices used
+ * by owners and relations) but are hidden from rosters.
+ */
+export function aliveFactions(
+  sim: Simulation,
+  presence: FactionPresence = factionPresence(sim),
+): Faction[] {
+  return sim.factions.filter(
+    (faction) =>
+      (presence.systems.get(faction.id) ?? 0) > 0 ||
+      (presence.ships.get(faction.id) ?? 0) > 0,
+  );
+}
+
+export function extinctFactionCount(
+  sim: Simulation,
+  presence: FactionPresence = factionPresence(sim),
+): number {
+  return sim.factions.length - aliveFactions(sim, presence).length;
+}
+
 export function FactionList({
   sim,
   onSelect,
@@ -39,15 +80,11 @@ export function FactionList({
   onSelect: (id: number) => void;
   selectedId?: number;
 }) {
-  const counts = new Map<number, number>();
-  for (const star of sim.stars) {
-    if (!star.destroyed && star.owner >= 0)
-      counts.set(star.owner, (counts.get(star.owner) ?? 0) + 1);
-  }
+  const presence = factionPresence(sim);
   return (
     <div className="obs-roster">
-      {sim.factions.map((faction) => {
-        const count = counts.get(faction.id) ?? 0;
+      {aliveFactions(sim, presence).map((faction) => {
+        const count = presence.systems.get(faction.id) ?? 0;
         return (
           <button
             key={faction.id}
@@ -100,12 +137,21 @@ export default function Civilizations({
   const relations = sim.relations
     .filter((relation) => relation.factions.includes(faction.id))
     .sort((a, b) => relationOrder[a.status] - relationOrder[b.status]);
+  const presence = factionPresence(sim);
+  const aliveCount = aliveFactions(sim, presence).length;
+  const extinctCount = extinctFactionCount(sim, presence);
   return (
     <section className="obs-records">
       <div className="obs-page-heading">
         <div>
           <h1>Civilizations</h1>
-          <p>{sim.factions.length} civilizations under observation</p>
+          <p>{aliveCount} civilizations under observation</p>
+          {extinctCount > 0 && (
+            <p>
+              {extinctCount} extinct{" "}
+              {extinctCount === 1 ? "empire" : "empires"} not shown
+            </p>
+          )}
         </div>
       </div>
       <div className="obs-directory">
