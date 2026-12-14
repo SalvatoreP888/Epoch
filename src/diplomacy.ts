@@ -134,6 +134,78 @@ export function relationFor(
   );
 }
 
+/** Order-independent key for an unordered faction pair. */
+export function relationPairKey(a: number, b: number): string {
+  return `${Math.min(a, b)}-${Math.max(a, b)}`;
+}
+
+export interface RelationIndex {
+  /** Pair key -> relation object (the same objects in sim.relations; first wins on duplicates, like relationFor's find). */
+  byPair: Map<string, FactionRelation>;
+  /** Faction id -> its relations, in sim.relations order. */
+  byFaction: Map<number, FactionRelation[]>;
+  /** War pairs as a snapshot at build time. Callers that must observe later status flips use indexedRelationFor/warEnemiesOf, which read live objects. */
+  warPairs: Set<string>;
+}
+
+/**
+ * Build an ephemeral index over a relations array for one review/programme
+ * invocation. It is deliberately NOT persistent: reviews rebuild it each call,
+ * so a pair pushed mid-interval by foundCivilization (or an array replaced by
+ * migration) is never served stale — callers rebuild once per invocation,
+ * after any founding, and the index holds the live relation objects so status
+ * mutations made during the review are visible through the adjacency views.
+ */
+export function buildRelationIndex(
+  relations: readonly FactionRelation[],
+): RelationIndex {
+  const byPair = new Map<string, FactionRelation>();
+  const byFaction = new Map<number, FactionRelation[]>();
+  const warPairs = new Set<string>();
+  for (const relation of relations) {
+    const [first, second] = relation.factions;
+    const key = relationPairKey(first, second);
+    if (!byPair.has(key)) byPair.set(key, relation);
+    const firstList = byFaction.get(first);
+    if (firstList) firstList.push(relation);
+    else byFaction.set(first, [relation]);
+    if (second !== first) {
+      const secondList = byFaction.get(second);
+      if (secondList) secondList.push(relation);
+      else byFaction.set(second, [relation]);
+    }
+    if (relation.status === "war") warPairs.add(key);
+  }
+  return { byPair, byFaction, warPairs };
+}
+
+/** Indexed lookup with relationFor semantics (either argument order); misses — including the self pair — are undefined. */
+export function indexedRelationFor(
+  index: RelationIndex,
+  a: number,
+  b: number,
+): FactionRelation | undefined {
+  if (a === b) return undefined;
+  return index.byPair.get(relationPairKey(a, b));
+}
+
+/** Factions currently at war with `factionId`, ascending. Reads live statuses, so flips made earlier in the same review count. */
+export function warEnemiesOf(index: RelationIndex, factionId: number): number[] {
+  const relations = index.byFaction.get(factionId);
+  if (!relations) return [];
+  const enemies: number[] = [];
+  for (const relation of relations) {
+    if (relation.status !== "war") continue;
+    enemies.push(
+      relation.factions[0] === factionId
+        ? relation.factions[1]
+        : relation.factions[0],
+    );
+  }
+  enemies.sort((a, b) => a - b);
+  return enemies;
+}
+
 export function canExport(inventory: Cargo, good: TradeGood, quantity: number) {
   return tradeGoods.every(
     (resource) =>

@@ -19,6 +19,7 @@ import {
   type Star,
 } from "./sim";
 import { loadGame, saveGame } from "./persistence";
+import { syncWorlds } from "./worlds";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import { presentAtlas } from "./atlas/presentation";
 
@@ -143,6 +144,9 @@ function removePlanetaryFields(sim: Simulation): unknown {
   );
   const differentSeed = createSimulation(19);
   assert.notDeepEqual(a.stars[4].worlds, differentSeed.stars[4].worlds);
+  // Derive-on-read (Task 4): launches/ticks no longer sync world shares, so
+  // refresh explicitly before asserting shares sum to star population.
+  for (const star of a.stars) syncWorlds(star);
   for (const star of a.stars) {
     assert.equal(star.worlds.length, star.planets);
     for (const [index, world] of star.worlds.entries()) {

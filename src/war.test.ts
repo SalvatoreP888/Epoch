@@ -28,8 +28,14 @@ import {
   type Simulation,
   type Star,
 } from "./sim";
-import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
+import {
+  buildRelationIndex,
+  dispositionMilitarizationFloor,
+  relationFor,
+  relationPairKey,
+} from "./diplomacy";
 import { loadGame, saveGame, shouldWarnAutosaveFailure } from "./persistence";
+import { syncWorlds } from "./worlds";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import {
   buildWarship,
@@ -42,6 +48,10 @@ import {
   FIELDABLE_MIN_TROOPS,
   fieldableForce,
   garrisonCapFraction,
+  garrisonCapFractionWithNeighbours,
+  FRONTIER_NEIGHBOUR_COUNT,
+  isFrontierStar,
+  isFrontierStarWithNeighbours,
   GRIEVANCE_PER_CAPTURE,
   BORDER_PRESSURE_PER_REVIEW,
   MILITARIZATION_DECAY_PER_REVIEW,
@@ -490,6 +500,9 @@ test("current war fields survive a save and load roundtrip", () => {
   sim.troopsLost = 0.25;
   sim.civilianWarDeaths = 0.5;
 
+  // Derive-on-read (Task 4): migration syncs worlds on load while the live
+  // sim's derived shares may be stale; canonicalize before comparing.
+  for (const s of sim.stars) syncWorlds(s);
   const restored = loadSimulation(saveSimulation(sim))!;
   assert.deepEqual(restored, sim);
 });
@@ -3256,4 +3269,91 @@ test("observer auto-research falls back to propulsion when the mining pick is un
   sim.ledger.initial.science += 87 - 120;
   tick(sim, 0.1, { autoPropulsion: true });
   assert.equal(sim.research.active, "nuclear-pulse");
+});
+
+test("neighbour-cached garrison/frontier variants match the public helpers", () => {
+  const scenario = (frontier: boolean, atWar: boolean) => {
+    const sim = createSimulation();
+    sim.nextAutonomy = Infinity;
+    const sol = sim.stars[0];
+    const rival = sim.stars[1];
+    if (frontier) moveNearSol(sim, rival);
+    else {
+      rival.x = sol.x + 100;
+      rival.y = sol.y;
+    }
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    if (atWar) {
+      const relation = relationFor(sim, 0, rival.owner)!;
+      relation.status = "war";
+      relation.sinceYear = sim.year;
+    }
+    sim.factions[0].militarization = 0.7;
+    return { sim, sol, rivalOwner: rival.owner };
+  };
+
+  for (const frontier of [true, false]) {
+    for (const atWar of [true, false]) {
+      const { sim, sol } = scenario(frontier, atWar);
+      const neighbours = nearestNeighbourSystems(
+        sim,
+        sol,
+        FRONTIER_NEIGHBOUR_COUNT,
+      );
+      const index = buildRelationIndex(sim.relations);
+      const atWarWith = (otherId: number) =>
+        otherId >= 0 &&
+        otherId !== 0 &&
+        index.warPairs.has(relationPairKey(0, otherId));
+      const factionAtWar = (index.byFaction.get(0) ?? []).some(
+        (r) => r.status === "war",
+      );
+      assert.equal(
+        garrisonCapFractionWithNeighbours(
+          sim,
+          sim.factions[0],
+          sol,
+          neighbours,
+          atWarWith,
+          factionAtWar,
+        ),
+        garrisonCapFraction(sim, sim.factions[0], sol),
+        `frontier=${frontier} war=${atWar}`,
+      );
+      assert.equal(
+        isFrontierStarWithNeighbours(sol, neighbours),
+        isFrontierStar(sim, sol),
+        `frontier=${frontier} war=${atWar}`,
+      );
+    }
+  }
+
+  // Invasion short-circuit: a rear world under attack by a belligerent must
+  // agree between the cached-neighbour variant and the public helper.
+  const invaded = scenario(false, true);
+  invaded.sol.invasion = {
+    factionId: invaded.rivalOwner,
+    troops: 1,
+    supplies: emptyCargo(),
+  };
+  const neighbours = nearestNeighbourSystems(
+    invaded.sim,
+    invaded.sol,
+    FRONTIER_NEIGHBOUR_COUNT,
+  );
+  const index = buildRelationIndex(invaded.sim.relations);
+  assert.equal(
+    garrisonCapFractionWithNeighbours(
+      invaded.sim,
+      invaded.sim.factions[0],
+      invaded.sol,
+      neighbours,
+      (otherId) =>
+        otherId >= 0 &&
+        otherId !== 0 &&
+        index.warPairs.has(relationPairKey(0, otherId)),
+      true,
+    ),
+    garrisonCapFraction(invaded.sim, invaded.sim.factions[0], invaded.sol),
+  );
 });

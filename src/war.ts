@@ -23,7 +23,12 @@ import type {
   ActionResult,
 } from "./sim";
 import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
-import { dispositionMilitarizationFloor, relationFor } from "./diplomacy";
+import {
+  buildRelationIndex,
+  dispositionMilitarizationFloor,
+  relationFor,
+  relationPairKey,
+} from "./diplomacy";
 
 // The launch itself lives in sim.ts beside launchVessel; re-exported here so
 // war callers (planner, tests) need only this module for troop movement.
@@ -398,10 +403,12 @@ export const FRONTLINE_NEIGHBOUR_COUNT = 6;
 export function frontlinePairs(sim: Simulation): Array<[Star, Star]> {
   const pairs = new Map<string, [Star, Star]>();
   const owned = sim.stars.filter((star) => !star.destroyed && star.owner >= 0);
+  // Ephemeral war-pair index for this call (no relation statuses change here).
+  const warPairs = buildRelationIndex(sim.relations).warPairs;
   for (const star of owned) {
     for (const other of nearestAmong(owned, star, FRONTLINE_NEIGHBOUR_COUNT, () => true)) {
       if (other.owner === star.owner) continue;
-      if (relationFor(sim, star.owner, other.owner)?.status !== "war") continue;
+      if (!warPairs.has(relationPairKey(star.owner, other.owner))) continue;
       const [first, second] =
         star.id.localeCompare(other.id) <= 0 ? [star, other] : [other, star];
       pairs.set(`${first.id}\u0000${second.id}`, [first, second]);
@@ -412,12 +419,55 @@ export function frontlinePairs(sim: Simulation): Array<[Star, Star]> {
     .map(([, pair]) => pair);
 }
 
+/**
+ * Frontier test against an already-computed nearest-neighbour list (the
+ * war review computes each port's list once and reuses it here). The list
+ * must be `nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT)` —
+ * all undestroyed systems, unowned included, exactly as the public helper
+ * scans — so the crowd-out semantics stay identical.
+ */
+export function isFrontierStarWithNeighbours(
+  star: Star,
+  neighbours: readonly Star[],
+): boolean {
+  if (!star || star.owner < 0 || star.destroyed) return false;
+  return neighbours.some(
+    (other) => other.owner >= 0 && other.owner !== star.owner,
+  );
+}
+
 /** True when a claimed foreign system sits in `star`'s nearest neighbourhood: this world is on a frontier. */
 export function isFrontierStar(sim: Simulation, star: Star): boolean {
   if (!star || star.owner < 0 || star.destroyed) return false;
-  return nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT).some(
-    (other) => other.owner >= 0 && other.owner !== star.owner,
+  return isFrontierStarWithNeighbours(
+    star,
+    nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT),
   );
+}
+
+/**
+ * Shared garrison-cap arithmetic. `neighbours` and `factionAtWar` are thunks
+ * so each wrapper pays only for the checks the short-circuit order reaches:
+ * invasion first, then the frontier neighbourhood, then the empire-wide war.
+ */
+function garrisonCapFractionCore(
+  militarization: number,
+  star: Star,
+  neighbours: () => readonly Star[],
+  atWarWith: (otherId: number) => boolean,
+  factionAtWar: () => boolean,
+): number {
+  const warFraction = Math.min(
+    MOBILIZATION_MAX_FRACTION,
+    MOBILIZATION_WAR_BASE_FRACTION
+      + militarization * (MOBILIZATION_MAX_FRACTION - MOBILIZATION_WAR_BASE_FRACTION),
+  );
+  if (star.invasion && atWarWith(star.invasion.factionId)) return warFraction;
+  if (neighbours().some((other) => atWarWith(other.owner))) return warFraction;
+  return factionAtWar()
+    ? MOBILIZATION_PEACE_FRACTION
+      + (warFraction - MOBILIZATION_PEACE_FRACTION) * 0.25
+    : MOBILIZATION_PEACE_FRACTION;
 }
 
 /**
@@ -429,30 +479,45 @@ export function isFrontierStar(sim: Simulation, star: Star): boolean {
  */
 export function garrisonCapFraction(sim: Simulation, faction: Faction, star: Star): number {
   if (!faction || !star || star.owner < 0) return MOBILIZATION_PEACE_FRACTION;
-  const militarization = factionMilitarization(sim, faction.id);
-  const warFraction = Math.min(
-    MOBILIZATION_MAX_FRACTION,
-    MOBILIZATION_WAR_BASE_FRACTION
-      + militarization * (MOBILIZATION_MAX_FRACTION - MOBILIZATION_WAR_BASE_FRACTION),
-  );
   const atWarWith = (otherId: number) =>
     otherId >= 0
     && otherId !== faction.id
     && relationFor(sim, faction.id, otherId)?.status === "war";
-  if (star.invasion && atWarWith(star.invasion.factionId)) return warFraction;
-  if (
-    nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT).some((other) =>
-      atWarWith(other.owner),
-    )
-  )
-    return warFraction;
-  const factionAtWar = sim.relations.some(
-    (relation) => relation.status === "war" && relation.factions.includes(faction.id),
+  return garrisonCapFractionCore(
+    factionMilitarization(sim, faction.id),
+    star,
+    () => nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT),
+    atWarWith,
+    () =>
+      sim.relations.some(
+        (relation) => relation.status === "war" && relation.factions.includes(faction.id),
+      ),
   );
-  return factionAtWar
-    ? MOBILIZATION_PEACE_FRACTION
-      + (warFraction - MOBILIZATION_PEACE_FRACTION) * 0.25
-    : MOBILIZATION_PEACE_FRACTION;
+}
+
+/**
+ * Review-path variant of `garrisonCapFraction`: the caller supplies the
+ * port's once-computed neighbour list, an O(1) war check, and the
+ * precomputed empire-at-war flag, so a war review scans neither the
+ * neighbourhood nor the relations array per port. Semantics (arithmetic,
+ * short-circuit order, neighbour crowd-out) are the public helper's.
+ */
+export function garrisonCapFractionWithNeighbours(
+  sim: Simulation,
+  faction: Faction,
+  star: Star,
+  neighbours: readonly Star[],
+  atWarWith: (otherId: number) => boolean,
+  factionAtWar: boolean,
+): number {
+  if (!faction || !star || star.owner < 0) return MOBILIZATION_PEACE_FRACTION;
+  return garrisonCapFractionCore(
+    factionMilitarization(sim, faction.id),
+    star,
+    () => neighbours,
+    atWarWith,
+    () => factionAtWar,
+  );
 }
 
 /** Garrison cap for `star` in population units. */

@@ -16,6 +16,7 @@ import {
   type Ship,
   type Simulation,
 } from "./sim";
+import { syncWorlds } from "./worlds";
 
 const observer = { autoPropulsion: true };
 
@@ -72,6 +73,9 @@ test("independent colonies create repeatable and distinct histories", () => {
     assert.ok(!sim.events.some(({ id }) => id === founding.id));
     const restored = loadSimulation(saveSimulation(sim))!;
     assert.deepEqual(restored.factions[1].founding?.event, founding);
+    // Derive-on-read (Task 4): migration syncs worlds on load while the live
+    // sim's derived shares may be stale; canonicalize before comparing.
+    for (const s of sim.stars) syncWorlds(s);
     assert.deepEqual(restored, sim);
     return founding.message;
   });

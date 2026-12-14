@@ -1,16 +1,21 @@
 /** Long-horizon galaxy simulation. All material moves through explicit inventories. */
 import {
+  buildRelationIndex,
   canExport,
   diplomaticRangeYears,
   dispositionMilitarizationFloor,
   freighterSupplies,
+  indexedRelationFor,
   initialRelations,
   newRelation,
   offerFor,
   relationFor,
+  relationPairKey,
+  warEnemiesOf,
   type DiplomaticEvent,
   type FactionRelation,
   type MilitaryOrder,
+  type RelationIndex,
   type RelationStatus,
   type TradeOffer,
   type TradeVoyage,
@@ -50,14 +55,15 @@ import {
   EXHAUSTION_TRUCE_YEARS,
   factionMilitarization,
   fieldableForce,
+  type FieldableForce,
   FRONTIER_NEIGHBOUR_COUNT,
   FRONT_PORT_FOOD_TARGET,
   FRONT_PORT_FUEL_TARGET,
   FRONT_PORT_METAL_TARGET,
-  garrisonCapFraction,
+  garrisonCapFractionWithNeighbours,
   GRIEVANCE_DECAY_PER_REVIEW,
   HOME_DEFENCE_RESERVE_FRACTION,
-  isFrontierStar,
+  isFrontierStarWithNeighbours,
   MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW,
   MILITARIZATION_DECAY_PER_REVIEW,
   MIN_HOME_DEFENCE_RESERVE,
@@ -1254,7 +1260,8 @@ function launchVessel(
     );
   }
   origin.population -= ship.population;
-  syncWorlds(origin);
+  // No syncWorlds here (derive-on-read, Task 4): world population shares are
+  // refreshed on the selected star at render, not on every launch.
   sim.ships.push(ship);
   origin.stocks = getInventory(origin);
   return ship;
@@ -1584,12 +1591,29 @@ export function miningTier(sim: Simulation): number {
 export function mineRegenPerYear(sim: Simulation): number {
   return MINE_REGEN_PER_YEAR[miningTier(sim)];
 }
-/** Cumulative mine ore production multiplier for the highest completed tier. */
-export function mineProductionMultiplier(sim: Simulation): number {
-  const tier = miningTier(sim);
+/** Cumulative mine ore production multiplier for an explicit tier (tick-level hoist; see MiningRates). */
+function mineProductionMultiplierForTier(tier: number): number {
   let multiplier = 1;
   for (let i = 0; i < tier; i++) multiplier *= MINING_PRODUCTION_MULTIPLIERS[i];
   return multiplier;
+}
+/** Cumulative mine ore production multiplier for the highest completed tier. */
+export function mineProductionMultiplier(sim: Simulation): number {
+  return mineProductionMultiplierForTier(miningTier(sim));
+}
+/**
+ * Ore per year from breaking down a star's barren worlds at an explicit tier
+ * (World.habitability < 0.3, scaled by World.radiusAU). Zero before T3; T4
+ * doubles the base rate and T5 triples it. Arithmetic order matches the
+ * exported helper exactly so cached tick rates are bit-identical.
+ */
+function barrenOrePerYearForTier(tier: number, star: Star): number {
+  if (tier < 3) return 0;
+  const tierFactor = tier >= 5 ? 3 : tier === 4 ? 2 : 1;
+  let orbitAU = 0;
+  for (const world of star.worlds || [])
+    if (world.habitability < 0.3) orbitAU += world.radiusAU;
+  return BARREN_ORE_PER_AU_PER_YEAR * orbitAU * tierFactor;
 }
 /**
  * Ore per year from breaking down a star's barren worlds (World.habitability
@@ -1597,13 +1621,41 @@ export function mineProductionMultiplier(sim: Simulation): number {
  * and T5 triples it.
  */
 export function barrenOrePerYear(sim: Simulation, star: Star): number {
-  const tier = miningTier(sim);
-  if (tier < 3) return 0;
-  const tierFactor = tier >= 5 ? 3 : tier === 4 ? 2 : 1;
-  let orbitAU = 0;
-  for (const world of star.worlds || [])
-    if (world.habitability < 0.3) orbitAU += world.radiusAU;
-  return BARREN_ORE_PER_AU_PER_YEAR * orbitAU * tierFactor;
+  return barrenOrePerYearForTier(miningTier(sim), star);
+}
+/**
+ * Mining rates hoisted to tick level: computed once per tick() call and
+ * refreshed only when a research completes (the only in-tick event that can
+ * change the tier). Per-star barren rates are cached in `barrenByStar` on
+ * first use within the tick; world habitability/radius never change during
+ * ticks (only god interventions between ticks mutate them), and the cache is
+ * cleared on refresh, so values are bit-identical to per-star recomputation.
+ */
+interface MiningRates {
+  tier: number;
+  multiplier: number;
+  regenPerYear: number;
+}
+interface MiningTickState {
+  rates: MiningRates;
+  barrenByStar: Map<Star, number>;
+}
+function miningRatesForTier(tier: number): MiningRates {
+  return {
+    tier,
+    multiplier: mineProductionMultiplierForTier(tier),
+    regenPerYear: MINE_REGEN_PER_YEAR[tier],
+  };
+}
+function freshMiningTickState(sim: Simulation): MiningTickState {
+  return {
+    rates: miningRatesForTier(miningTier(sim)),
+    barrenByStar: new Map(),
+  };
+}
+function refreshMiningTickState(sim: Simulation, state: MiningTickState): void {
+  state.rates = miningRatesForTier(miningTier(sim));
+  state.barrenByStar.clear();
 }
 /** Next incomplete mining tech in chain order, mirroring nextPropulsionTech. */
 export function nextMiningTech(sim: Simulation): Tech | undefined {
@@ -1695,6 +1747,18 @@ function startHauler(
   target: number | Partial<Cargo> = Infinity,
 ) {
   if (star.haulers.some((h) => h.origin === from.id && h.destination === to.id))
+    return;
+  // Allocation-free early-out: when no requested resource is eligible
+  // (predicate mirrors the manifest filter below exactly), the manifest
+  // would load zero and refund itself — return before any allocation/mutation.
+  if (
+    !resources.some(
+      (r) =>
+        from.inventory[r] > 0.001 &&
+        to.inventory[r] <
+          (typeof target === "number" ? target : (target[r] ?? Infinity)),
+    )
+  )
     return;
   const originWorld = getFacilityWorld(star, from),
     destinationWorld = getFacilityWorld(star, to);
@@ -1793,6 +1857,7 @@ function simulateWorld(
   star: Star,
   dt: number,
   playerLabTarget: Partial<Cargo>,
+  mining: MiningTickState,
 ) {
   if (star.owner < 0 || star.destroyed) return;
   const complete = (id: string) =>
@@ -1813,17 +1878,24 @@ function simulateWorld(
       dt *
       boost *
       (complete("deep-core") ? 1.6 : 1) *
-      mineProductionMultiplier(sim),
+      mining.rates.multiplier,
   );
   mine.reserves = (mine.reserves || 0) - ore;
   produce(sim, mine.inventory, "ore", ore);
   // Barren-world breaking (T3+): breakdown ore goes straight to the mine
-  // inventory through the ledger; it draws nothing from reserves.
-  const barrenOre = barrenOrePerYear(sim, star) * dt;
+  // inventory through the ledger; it draws nothing from reserves. The rate
+  // is tick-hoisted per star (see MiningTickState) — same value the exported
+  // barrenOrePerYear helper computes, without rescanning worlds each step.
+  let barrenRate = mining.barrenByStar.get(star);
+  if (barrenRate === undefined) {
+    barrenRate = barrenOrePerYearForTier(mining.rates.tier, star);
+    mining.barrenByStar.set(star, barrenRate);
+  }
+  const barrenOre = barrenRate * dt;
   if (barrenOre > 0) produce(sim, mine.inventory, "ore", barrenOre);
   // New veins refill worked-out reserves after extraction. Reserves are not
   // inventory, so regen is ledger-free, capped at MINE_RESERVE_CAP.
-  const reserveRegen = mineRegenPerYear(sim) * dt;
+  const reserveRegen = mining.rates.regenPerYear * dt;
   if (reserveRegen > 0)
     mine.reserves = Math.min(
       MINE_RESERVE_CAP,
@@ -1914,7 +1986,9 @@ function simulateWorld(
       } else for (const r of RESOURCES) sim.ledger.consumed[r] += h.cargo[r];
     }
   }
-  star.haulers = star.haulers.filter((h) => h.progress < 1);
+  // Only allocate a fresh haulers array when something actually arrived.
+  if (star.haulers.some((h) => h.progress >= 1))
+    star.haulers = star.haulers.filter((h) => h.progress < 1);
   startHauler(sim, star, mine, refinery, ["ore"], 180);
   startHauler(sim, star, refinery, port, ["metal", "fuel"]);
   // Fuel would otherwise be crowded out by alloy. A distinct manifest keeps both moving.
@@ -2544,6 +2618,32 @@ function byTravelTime(a: ForeignRoute, b: ForeignRoute) {
   );
 }
 
+function routesBetween(
+  sim: Simulation,
+  first: PortSite[],
+  second: PortSite[],
+): ForeignRoute[] {
+  return [...reachableRoutes(sim, first, second), ...reachableRoutes(sim, second, first)];
+}
+
+/**
+ * Single-pass minimum under byTravelTime (optionally among routes satisfying
+ * `accept`). byTravelTime is a total order over distinct origin/destination
+ * port pairs, so the minimum equals sorted[0] — or the first accepted route
+ * in sorted order — without sorting the whole route list.
+ */
+function minRoute(
+  routes: readonly ForeignRoute[],
+  accept?: (route: ForeignRoute) => boolean,
+): ForeignRoute | undefined {
+  let best: ForeignRoute | undefined;
+  for (const route of routes) {
+    if (accept && !accept(route)) continue;
+    if (!best || byTravelTime(route, best) < 0) best = route;
+  }
+  return best;
+}
+
 export function readyWarship(sim: Simulation, { star, terminal }: PortSite) {
   void sim;
   // Ready when a hull can leave now: either one is already stationed, or
@@ -2609,11 +2709,15 @@ function announceAccord(
   );
 }
 
-function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
+function reviewDiplomacy(
+  sim: Simulation,
+  ports: Map<number, PortSite[]>,
+  index: RelationIndex,
+) {
   const trading = new Set<FactionRelation>();
   for (const ship of sim.ships) {
     if (!ship.trade) continue;
-    const relation = relationFor(sim, ship.owner, ship.trade.partnerId);
+    const relation = indexedRelationFor(index, ship.owner, ship.trade.partnerId);
     if (relation) trading.add(relation);
   }
   for (const relation of sim.relations) {
@@ -2637,11 +2741,11 @@ function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
     const incident = relation.lastIncident;
     if (incident && sim.year - incident.year >= 36)
       relation.pressure = Math.max(0, relation.pressure - 1);
-    const routes = () =>
-      [
-        ...reachableRoutes(sim, first, second),
-        ...reachableRoutes(sim, second, first),
-      ].sort(byTravelTime);
+    const allRoutes = () => routesBetween(sim, first, second);
+    // Sorted iteration is kept only for the accord-trade branch below (it
+    // walks routes until an offer fits); the [0]/first-ready branches take a
+    // single-pass minimum instead of sorting.
+    const routes = () => allRoutes().sort(byTravelTime);
 
     if (relation.status === "war") {
       // No timer/battle-count truce: wars end only by repeated-review
@@ -2656,7 +2760,7 @@ function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
       relation.status === "truce" ||
       (relation.status === "rivalry" && relation.pressure < 3)
     ) {
-      const route = routes()[0];
+      const route = minRoute(allRoutes());
       if (route) announceAccord(sim, relation, route);
       else if (relation.status !== "neutral")
         changeRelation(
@@ -2680,10 +2784,9 @@ function reviewDiplomacy(sim: Simulation, ports: Map<number, PortSite[]>) {
           + ((sim.factions[ownerId].militarization ?? 0) >= RIVALRY_MILITARIZATION_EASE_THRESHOLD ? 1 : 0);
         return Math.max(4, base - ease);
       };
-      const route = routes().find(
-        ({ origin }) =>
-          relation.pressure >= requiredPressure(origin.star.owner) &&
-          readyWarship(sim, origin),
+      const route = minRoute(allRoutes(), ({ origin }) =>
+        relation.pressure >= requiredPressure(origin.star.owner) &&
+        readyWarship(sim, origin),
       );
       if (!route) continue;
       const { origin, destination } = route;
@@ -2937,7 +3040,12 @@ function nearestForeignPortDistance(sim: Simulation, star: Star): number {
   return nearest;
 }
 
-function planSupplyConvoys(sim: Simulation, ports: Map<number, PortSite[]>) {
+function planSupplyConvoys(
+  sim: Simulation,
+  ports: Map<number, PortSite[]>,
+  index: RelationIndex,
+  neighboursByStar: Map<Star, Star[]>,
+) {
   for (const faction of sim.factions) {
     const sites = ports.get(faction.id) ?? [];
     if (!sites.length) continue;
@@ -2954,7 +3062,7 @@ function planSupplyConvoys(sim: Simulation, ports: Map<number, PortSite[]>) {
     );
     for (const target of invasions) {
       const invasion = target.invasion!;
-      if (relationFor(sim, faction.id, target.owner)?.status !== "war") continue;
+      if (indexedRelationFor(index, faction.id, target.owner)?.status !== "war") continue;
       const needFood = invasion.troops * TROOP_FOOD_PER_YEAR * BEACHHEAD_SUPPLY_HORIZON_YEARS;
       const needFuel = invasion.troops * TROOP_FUEL_PER_YEAR * BEACHHEAD_SUPPLY_HORIZON_YEARS;
       if (invasion.supplies.food >= needFood && invasion.supplies.fuel >= needFuel) continue;
@@ -2979,7 +3087,13 @@ function planSupplyConvoys(sim: Simulation, ports: Map<number, PortSite[]>) {
     // Own front ports: ordinary freighters from surplus ports, rear-most
     // (farthest from any foreign port) preferred, nearest tender first.
     const needyFront = sites
-      .filter((site) => isFrontierStar(sim, site.star))
+      .filter((site) =>
+        isFrontierStarWithNeighbours(
+          site.star,
+          neighboursByStar.get(site.star) ??
+            nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT),
+        ),
+      )
       .filter(
         (site) =>
           site.terminal.inventory.food < FRONT_PORT_FOOD_TARGET
@@ -3032,20 +3146,67 @@ function planSupplyConvoys(sim: Simulation, ports: Map<number, PortSite[]>) {
  */
 export function reviewWar(sim: Simulation) {
   const ports = portsByFaction(sim);
-  const relationsByFaction = (factionId: number) =>
-    sim.relations.filter((relation) => relation.factions.includes(factionId));
+  // Ephemeral relation/neighbourhood indexes for this one review (Task 4):
+  // pair + adjacency maps replace per-faction full-relation scans, and each
+  // port's nearest-neighbour list is computed once here and reused by the
+  // mobilization caps, the frontier-pair grind, and supply-convoy planning.
+  // Neighbour lists use the public helper unchanged — all undestroyed
+  // systems including unowned, so crowd-out semantics are preserved.
+  const index = buildRelationIndex(sim.relations);
+  const neighboursByStar = new Map<Star, Star[]>();
+  for (const sites of ports.values())
+    for (const site of sites)
+      neighboursByStar.set(
+        site.star,
+        nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT),
+      );
+  const neighboursOf = (star: Star): Star[] => {
+    const cached = neighboursByStar.get(star);
+    if (cached) return cached;
+    const computed = nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT);
+    neighboursByStar.set(star, computed);
+    return computed;
+  };
+  // Fieldable-force memo, populated lazily in the termination loop below —
+  // i.e. only after mobilization, which is the last phase that mutates
+  // troops/hulls. That loop itself mutates only relation statuses, so a
+  // faction's force cannot change while the memo is in use.
+  const fieldableCache = new Map<number, FieldableForce>();
+  const fieldableCached = (factionId: number): FieldableForce => {
+    let force = fieldableCache.get(factionId);
+    if (!force) {
+      force = fieldableForce(sim, factionId);
+      fieldableCache.set(factionId, force);
+    }
+    return force;
+  };
 
   // Mobilization and fleet building.
   for (const faction of sim.factions) {
     const sites = ports.get(faction.id) ?? [];
+    const factionRelations = index.byFaction.get(faction.id) ?? [];
     // Hulls are built at war — and at rivalry, as the deterrent that also keeps
     // the port war-ready (a stationed hull needs no build supplies to launch).
-    const factionThreatened = relationsByFaction(faction.id).some(
+    const factionThreatened = factionRelations.some(
       (r) => r.status === "war" || r.status === "rivalry",
     );
+    const factionAtWar = factionRelations.some((r) => r.status === "war");
+    // War-pair snapshot is exact during mobilization: equipping/building
+    // spends port stocks only and cannot flip a relation status.
+    const atWarWith = (otherId: number) =>
+      otherId >= 0
+      && otherId !== faction.id
+      && index.warPairs.has(relationPairKey(faction.id, otherId));
     for (const site of sites) {
       const star = site.star;
-      const cap = Math.max(0, star.population) * garrisonCapFraction(sim, faction, star);
+      const cap = Math.max(0, star.population) * garrisonCapFractionWithNeighbours(
+        sim,
+        faction,
+        star,
+        neighboursOf(star),
+        atWarWith,
+        factionAtWar,
+      );
       const current = Math.min(
         Math.max(0, star.population),
         Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
@@ -3072,7 +3233,7 @@ export function reviewWar(sim: Simulation) {
       }
       if (
         factionThreatened
-        && isFrontierStar(sim, star)
+        && isFrontierStarWithNeighbours(star, neighboursOf(star))
         && stationedHulls(star) < STATIONED_WARSHIP_CAP
         && site.terminal.inventory.metal + 1e-9 >= WARSHIP_METAL_COST + WARSHIP_BUILD_METAL_RESERVE
         && site.terminal.inventory.fuel + 1e-9 >= WARSHIP_FUEL_COST + WARSHIP_BUILD_FUEL_RESERVE
@@ -3086,7 +3247,7 @@ export function reviewWar(sim: Simulation) {
   const frontierPairs = new Set<string>();
   for (const sites of ports.values())
     for (const site of sites)
-      for (const neighbour of nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT))
+      for (const neighbour of neighboursOf(site.star))
         if (neighbour.owner >= 0 && neighbour.owner !== site.star.owner)
           frontierPairs.add(
             `${Math.min(site.star.owner, neighbour.owner)}-${Math.max(site.star.owner, neighbour.owner)}`,
@@ -3100,8 +3261,8 @@ export function reviewWar(sim: Simulation) {
     if (!first || !second) continue;
     const pair = `${first.name} and ${second.name}`;
     if (relation.status === "war") {
-      const firstForce = fieldableForce(sim, firstId);
-      const secondForce = fieldableForce(sim, secondId);
+      const firstForce = fieldableCached(firstId);
+      const secondForce = fieldableCached(secondId);
       relation.stalemateReviews = firstForce.canField && secondForce.canField
         ? 0
         : (Number.isFinite(relation.stalemateReviews) ? Math.max(0, relation.stalemateReviews) : 0) + 1;
@@ -3148,7 +3309,9 @@ export function reviewWar(sim: Simulation) {
       const candidate = sim.factions[candidateId];
       const other = sim.factions[candidateId === firstId ? secondId : firstId];
       if (!candidate || !other) continue;
-      if (!fieldableForce(sim, candidateId).canField) continue;
+      // Reachability before fieldable force: both gates are pure reads, so
+      // swapping only saves force scans for unreachable candidates and
+      // cannot change which aggressor (if any) the score loop selects.
       const ownSites = ports.get(candidateId) ?? [];
       const enemySites = ports.get(other.id) ?? [];
       const reachable = ownSites.some((own) =>
@@ -3157,6 +3320,7 @@ export function reviewWar(sim: Simulation) {
         ),
       );
       if (!reachable) continue;
+      if (!fieldableCached(candidateId).canField) continue;
       const score =
         Math.max(0, Number.isFinite(relation.grievance) ? relation.grievance : 0)
         + Math.max(0, relation.pressure) * REIGNITION_PRESSURE_WEIGHT
@@ -3187,7 +3351,7 @@ export function reviewWar(sim: Simulation) {
   // a rivalry is armed suspicion, not peace, so it holds its militarization.
   for (const faction of sim.factions) {
     if (
-      relationsByFaction(faction.id).some(
+      (index.byFaction.get(faction.id) ?? []).some(
         (r) => r.status === "war" || r.status === "rivalry",
       )
     )
@@ -3198,21 +3362,23 @@ export function reviewWar(sim: Simulation) {
       faction.militarization = Math.max(floor, current - MILITARIZATION_DECAY_PER_REVIEW);
   }
 
-  // Invasions and supply, under the statuses judged above.
+  // Invasions and supply, under the statuses judged above. warEnemiesOf
+  // reads live relation objects, so reignitions/exhaustions from the loop
+  // above are reflected even though the index was built before it.
   for (const faction of sim.factions) {
-    const enemyIds = relationsByFaction(faction.id)
-      .filter((relation) => relation.status === "war")
-      .map((relation) => (relation.factions[0] === faction.id ? relation.factions[1] : relation.factions[0]))
-      .sort((a, b) => a - b);
+    const enemyIds = warEnemiesOf(index, faction.id);
     for (const enemyId of enemyIds) planInvasion(sim, faction.id, enemyId, ports);
   }
-  planSupplyConvoys(sim, ports);
+  planSupplyConvoys(sim, ports, index, neighboursByStar);
 }
 
 function autonomy(sim: Simulation) {
   let ports = portsByFaction(sim);
   if (reviewIndependence(sim, ports)) ports = portsByFaction(sim);
-  reviewDiplomacy(sim, ports);
+  // Built after independence review (which may found a civilization and push
+  // relations) and shared with diplomacy + the war-dispatch enemy scan below.
+  const index = buildRelationIndex(sim.relations);
+  reviewDiplomacy(sim, ports, index);
   // Browsing the catalogue should never change the simulation's decisions.
   const free = sim.stars.filter((star) =>
     star.owner < 0 && !star.destroyed && !star.id.startsWith("survey-")
@@ -3270,10 +3436,13 @@ function autonomy(sim: Simulation) {
     if (rnd(sim) < (faction.disposition === "Militarist" ? 0.55 : 0.18)) {
       const ready =
         ports.get(faction.id)?.filter((site) => readyWarship(sim, site)) ?? [];
-      const enemies = sim.factions.flatMap(({ id }) =>
-        relationFor(sim, faction.id, id)?.status === "war"
-          ? (ports.get(id) ?? [])
-          : [],
+      // War-enemy ports from the index adjacency (live statuses, so wars
+      // declared moments ago in reviewDiplomacy count). Enemy ids ascend —
+      // the same order the old factions flatMap produced — and the route
+      // pick below sorts by byTravelTime, a total order over distinct
+      // port pairs, so enemy iteration order cannot change the dispatch.
+      const enemies = warEnemiesOf(index, faction.id).flatMap(
+        (id) => ports.get(id) ?? [],
       );
       const route = reachableRoutes(sim, ready, enemies).sort(byTravelTime)[0];
       if (route)
@@ -3299,11 +3468,14 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   if (sim.remainder + 1e-9 < dt) return;
   let labTarget = researchLabTarget(sim);
   let inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
+  // Mining rates are tick-level: computed once for this whole tick() call and
+  // refreshed only at research completion below (see MiningTickState).
+  const miningState = freshMiningTickState(sim);
   // Fixed simulation steps make pause, time acceleration and save restoration deterministic.
   while (sim.remainder + 1e-9 >= dt) {
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
-    for (const star of inhabited) simulateWorld(sim, star, dt, labTarget);
+    for (const star of inhabited) simulateWorld(sim, star, dt, labTarget, miningState);
     for (const star of inhabited) {
       const ownerBefore = star.owner;
       const troopsLostBefore = sim.troopsLost;
@@ -3341,12 +3513,18 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         ARRIVAL_KIND_PRIORITY[a.kind] - ARRIVAL_KIND_PRIORITY[b.kind] ||
         a.id.localeCompare(b.id),
     );
+    // Terminal ships are collected during the sorted arrival loop and
+    // removed with one filter afterwards (redirected "return" ships stay).
+    // onCrossingEnd still fires in-loop, in the same sorted order.
+    const finished = new Set<Ship>();
     for (const ship of completed) {
       const result = arrive(sim, ship);
       if (result === "return") continue;
-      sim.ships = sim.ships.filter((s) => s !== ship);
+      finished.add(ship);
       onCrossingEnd?.(ship, result);
     }
+    if (finished.size)
+      sim.ships = sim.ships.filter((s) => !finished.has(s));
     if (completed.some((ship) => ship.kind === "colony"))
       inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
     if (sim.research.active) {
@@ -3360,6 +3538,9 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         // exactly once, here at the completion moment.
         applyMiningCompletionGrant(sim, tech.id);
         labTarget = researchLabTarget(sim);
+        // A completion is the only in-tick event that can change mining
+        // rates; refresh the tick-hoisted values for the next fixed step.
+        refreshMiningTickState(sim, miningState);
         log(
           sim,
           "research",
@@ -3399,7 +3580,9 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
     }
   }
   if (Math.abs(sim.remainder) < 1e-8) sim.remainder = 0;
-  for (const star of inhabited) syncWorlds(star);
+  // No tick-end syncWorlds batch (derive-on-read, Task 4): world shares are
+  // derived from star.population/facilities on demand at the App render site
+  // for the selected star; placeFacilities/migration/arrivals still sync.
 }
 /**
  * Keep an already-generated habitable world in step when an intervention

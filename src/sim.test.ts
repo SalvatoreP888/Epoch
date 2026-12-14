@@ -18,6 +18,7 @@ import {
   emptyCargo,
   type Simulation,
 } from "./sim";
+import { syncWorlds } from "./worlds";
 
 function assertMaterials(sim: Simulation) {
   const actual = materialTotals(sim);
@@ -343,6 +344,9 @@ function assertMaterials(sim: Simulation) {
   assert.deepEqual(materialTotals(sim), before);
   assert.ok(intervene(sim, star.id, "seed").ok);
   assert.equal(surveySystem(sim, descriptor).owner, 1);
+  // Derive-on-read (Task 4): migration syncs worlds on load while the live
+  // sim's derived shares may be stale; canonicalize before comparing.
+  for (const s of sim.stars) syncWorlds(s);
   assert.deepEqual(loadSimulation(saveSimulation(sim)), sim);
 }
 

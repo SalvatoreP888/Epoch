@@ -46,7 +46,7 @@ import Fleets, { type FleetFilters } from "./observatory/Fleets";
 import Research from "./observatory/Research";
 import ObservatoryDialog from "./observatory/ObservatoryDialog";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
-import { getWorlds } from "./worlds";
+import { getWorlds, syncWorlds } from "./worlds";
 import type {
   AtlasLevel,
   AtlasTarget,
@@ -230,6 +230,9 @@ export default function App() {
     : undefined;
   const atlas = presentAtlas(sim, selected);
   const stats = getStats(sim);
+  // Derive-on-read: ticks no longer sync every inhabited star, so refresh
+  // the selected star's world shares here, where the inspector renders them.
+  syncWorlds(selected);
   const worlds = getWorlds(sim, selected);
   const selectedWorld = worlds[exploration.worldIndex] || worlds[0];
   const band = exploration.galaxyBand ?? "galaxy";
@@ -312,6 +315,8 @@ export default function App() {
   ) {
     const destination = resolveStar(starId) || selected;
     const bodies = getWorlds(sim, destination);
+    // Fresh settled flags for the landing-world choice below (derive-on-read).
+    syncWorlds(destination);
     const planetIndex =
       worldIndex ??
       (starId === exploration.starId

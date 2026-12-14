@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { relationFor } from "./diplomacy";
+import {
+  buildRelationIndex,
+  indexedRelationFor,
+  newRelation,
+  relationFor,
+  relationPairKey,
+  warEnemiesOf,
+} from "./diplomacy";
 import {
   createSimulation,
   dispatchShip,
@@ -18,8 +25,15 @@ import {
   type Simulation,
   type Star,
 } from "./sim";
+import { syncWorlds } from "./worlds";
 
 const observer = { autoPropulsion: true };
+
+/** Derive-on-read (Task 4): ticks no longer refresh derived world shares and
+ * migration syncs on load, so canonicalize both sides before deep compares. */
+function syncDerivedWorlds(sim: Simulation) {
+  for (const star of sim.stars) syncWorlds(star);
+}
 
 function assertConserved(sim: Simulation) {
   const actual = materialTotals(sim);
@@ -359,9 +373,12 @@ test("diplomacy agrees across time slices and save restoration", () => {
   const { sim } = firstTrade();
   const restored = loadSimulation(saveSimulation(sim));
   assert.ok(restored);
+  syncDerivedWorlds(sim);
   assert.deepEqual(restored, sim);
   tick(sim, 100, observer);
   for (let index = 0; index < 400; index++) tick(restored, 0.25, observer);
+  syncDerivedWorlds(sim);
+  syncDerivedWorlds(restored);
   assert.deepEqual(restored, sim);
   assertConserved(restored);
 });
@@ -386,4 +403,59 @@ test("a v3 save upgrades without rescheduling an existing military crossing", ()
   assert.deepEqual(militaryOrder, { kind: "deliberate", targetFactionId: 1 });
   assert.deepEqual(crossing, legacy.ships.at(-1));
   assertConserved(restored);
+});
+
+test("ephemeral relation index mirrors relationFor after pushes, replacement, and founding", () => {
+  const relations = [
+    newRelation(0, 1, 2200),
+    newRelation(0, 2, 2200),
+    newRelation(1, 2, 2200),
+  ];
+  relations[1].status = "war";
+  relations[2].status = "war";
+  const index = buildRelationIndex(relations);
+  // Same objects relationFor returns, either argument order; self/missing pairs miss.
+  assert.equal(indexedRelationFor(index, 1, 0), relations[0]);
+  assert.equal(indexedRelationFor(index, 2, 0), relations[1]);
+  assert.equal(indexedRelationFor(index, 0, 0), undefined);
+  assert.equal(indexedRelationFor(index, 0, 3), undefined);
+  assert.equal(indexedRelationFor(index, 9, 0), undefined);
+  // Faction adjacency keeps sim.relations order per faction.
+  assert.deepEqual(index.byFaction.get(0), [relations[0], relations[1]]);
+  assert.deepEqual(index.byFaction.get(2), [relations[1], relations[2]]);
+  assert.equal(index.byFaction.get(99), undefined);
+  // War-enemy adjacency is ascending and derived from live relation objects:
+  // a later status flip is visible without rebuilding (statuses mutate in reviews).
+  assert.deepEqual(warEnemiesOf(index, 0), [2]);
+  assert.deepEqual(warEnemiesOf(index, 2), [0, 1]);
+  assert.deepEqual(warEnemiesOf(index, 99), []);
+  assert.ok(index.warPairs.has(relationPairKey(2, 0)));
+  assert.ok(!index.warPairs.has(relationPairKey(0, 1)));
+  relations[0].status = "war";
+  assert.deepEqual(warEnemiesOf(index, 0), [1, 2]);
+  // Ephemeral by design: a pushed pair (foundCivilization-style) is found only
+  // by a rebuilt index, while exported relationFor still finds it immediately.
+  relations.push(newRelation(0, 3, 2300));
+  assert.equal(indexedRelationFor(index, 0, 3), undefined);
+  const rebuilt = buildRelationIndex(relations);
+  assert.equal(indexedRelationFor(rebuilt, 3, 0), relations[3]);
+  assert.equal(relationFor({ relations }, 3, 0), relations[3]);
+  // Replacing the whole array (migration-style) rebuilds from the new objects.
+  const replaced = [newRelation(1, 2, 2400)];
+  const replacedIndex = buildRelationIndex(replaced);
+  assert.equal(indexedRelationFor(replacedIndex, 2, 1), replaced[0]);
+  assert.equal(indexedRelationFor(replacedIndex, 0, 1), undefined);
+
+  // The actual founding path: seeding a second civilization pushes its relations.
+  const sim = createSimulation(7);
+  const beforeFounding = buildRelationIndex(sim.relations);
+  assert.equal(indexedRelationFor(beforeFounding, 0, 1), undefined);
+  assert.ok(intervene(sim, "arcturus", "seed").ok);
+  assert.equal(indexedRelationFor(beforeFounding, 0, 1), undefined);
+  const afterFounding = buildRelationIndex(sim.relations);
+  assert.equal(
+    indexedRelationFor(afterFounding, 0, 1),
+    relationFor(sim, 0, 1),
+  );
+  assert.ok(relationFor(sim, 0, 1));
 });
