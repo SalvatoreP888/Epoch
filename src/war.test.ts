@@ -114,6 +114,9 @@ import {
   TROOP_TRANSPORT_FOOD_BUFFER_FRACTION,
   TROOP_TRANSPORT_FUEL_PER_YEAR,
   TROOP_TRANSPORT_METAL_PER_TROOP,
+  SALVAGE_EQUIPMENT_FRACTION,
+  SALVAGE_METAL_PER_HULL,
+  SALVAGE_RECOVERY_PER_YEAR,
 } from "./war";
 
 function portOf(star: Star) {
@@ -1173,6 +1176,264 @@ test("orbital battle inflicts mutual discrete hull losses and persistent defence
   assert.ok(weakResult.orbitalDamage >= 106 && weakResult.orbitalDamage <= 125);
   near(weakRival.defense, 125 - weakResult.orbitalDamage);
   assertMaterials(weak);
+});
+
+// --- Task 3 (galaxy depth): scavenging wrecks and equipment ---
+
+test("orbital battle losses scavenge hull metal into the target star pool", () => {
+  assert.equal(SALVAGE_METAL_PER_HULL, WARSHIP_METAL_COST * 0.4, "76 kt per hull");
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 1;
+  rival.defense = 100;
+  rival.salvageMetal = 0;
+  sim.research.completed.push("kinetic-fleets");
+  const consumedBefore = sim.ledger.consumed.metal;
+
+  const result = resolveOrbitalBattle(sim, rival, 0, 1);
+
+  assert.equal(result.attackerHullsLost, 1);
+  assert.equal(result.defenderHullsLost, 1);
+  near(result.attackerSalvageMetal, SALVAGE_METAL_PER_HULL);
+  near(result.defenderSalvageMetal, SALVAGE_METAL_PER_HULL);
+  near(rival.salvageMetal, 2 * SALVAGE_METAL_PER_HULL);
+  near(sim.ledger.consumed.metal, consumedBefore - 2 * SALVAGE_METAL_PER_HULL);
+  assertMaterials(sim);
+
+  // The early-return guard (same-faction attacker) credits nothing.
+  const poolBefore = rival.salvageMetal;
+  const guarded = resolveOrbitalBattle(sim, rival, rival.owner, 1);
+  assert.equal(guarded.attackerSalvageMetal, 0);
+  assert.equal(guarded.defenderSalvageMetal, 0);
+  near(rival.salvageMetal, poolBefore, 0);
+  assertMaterials(sim);
+});
+
+test("ground battle casualties scavenge equipment metal; starvation attrition does not", () => {
+  assert.equal(SALVAGE_EQUIPMENT_FRACTION, 0.25);
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = sim.factions.length - 1;
+  sol.population = 10;
+  sol.troops = 0.1;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  const consumedBefore = sim.ledger.consumed.metal;
+
+  resolveGroundBattle(sim, sol, 1);
+
+  const defenderLoss = 0.1 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR;
+  const invaderLoss = 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const expected =
+    (defenderLoss + invaderLoss) *
+    TROOP_EQUIPMENT_METAL_PER_UNIT *
+    SALVAGE_EQUIPMENT_FRACTION;
+  near(sol.salvageMetal, expected);
+  // Net metal consumed = invasion upkeep taken, minus the un-consumed salvage.
+  near(
+    sim.ledger.consumed.metal - consumedBefore,
+    0.1 * TROOP_METAL_PER_YEAR - expected,
+  );
+  assertMaterials(sim);
+
+  // Attrition-only fixture: no defenders (zero battle losses) and empty
+  // invasion supplies, so every invader death is starvation attrition,
+  // which scavenges nothing (nor do clamp/phantom excesses elsewhere).
+  const starved = createSimulation();
+  const home = starved.stars[0];
+  const foe = starved.stars[1];
+  assert.ok(intervene(starved, foe.id, "seed").ok);
+  const foeId = starved.factions.length - 1;
+  home.population = 10;
+  home.troops = 0;
+  home.salvageMetal = 5;
+  starved.ledger.initial.metal += 5;
+  home.invasion = { factionId: foeId, troops: 0.1, supplies: emptyCargo() };
+  const lostBefore = starved.troopsLost;
+
+  resolveGroundBattle(starved, home, 1);
+
+  near(starved.troopsLost - lostBefore, 0.1 * STARVED_TROOP_ATTRITION_PER_YEAR);
+  near(home.salvageMetal, 5, 0, "attrition deaths give no salvage");
+  assertMaterials(starved);
+});
+
+test("capture scavenges the destroyed stationed hulls into the pool for the new owner", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const invaderId = sim.factions.length - 1;
+  sol.population = 10;
+  sol.troops = 0.01;
+  sol.warships = 3;
+  sol.invasion = {
+    factionId: invaderId,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  const consumedBefore = sim.ledger.consumed.metal;
+
+  resolveGroundBattle(sim, sol, 1);
+
+  assert.equal(sol.owner, invaderId, "garrison collapsed and the world was captured");
+  assert.equal(sol.warships, 0, "stationed hulls cleared on capture");
+  // Battle salvage on this tick's casualties (0.01 defenders + 0.003 invaders)
+  // plus 40% of build metal for each of the 3 cleared stationed hulls.
+  const battleSalvage =
+    (0.01 + 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR) *
+    TROOP_EQUIPMENT_METAL_PER_UNIT *
+    SALVAGE_EQUIPMENT_FRACTION;
+  const captureSalvage = 3 * SALVAGE_METAL_PER_HULL;
+  near(sol.salvageMetal, battleSalvage + captureSalvage);
+  near(
+    sim.ledger.consumed.metal - consumedBefore,
+    0.1 * TROOP_METAL_PER_YEAR - (battleSalvage + captureSalvage),
+  );
+  assertMaterials(sim);
+});
+
+test("salvage pool recovers into the port at the yearly rate with totals invariant", () => {
+  assert.equal(SALVAGE_RECOVERY_PER_YEAR, 20);
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  for (const ship of sim.ships)
+    for (const r of RESOURCES) sim.ledger.consumed[r] += ship.cargo[r];
+  sim.ships = [];
+  sol.population = 0;
+  sol.troops = 0;
+  sol.defense = 125;
+  sol.salvageMetal = 50;
+  sim.ledger.initial.metal += 50;
+  const port = portOf(sol);
+  near(port.inventory.metal, 0, 0);
+  // Recovered metal lands in the port, then ordinary haulers may carry
+  // some of it onward within the same tick — so pin the recovery on the
+  // star's whole facility+hauler metal (production is silenced and the
+  // lab cannot spend metal, so this total only changes via recovery).
+  const metalInStar = () =>
+    sol.facilities.reduce((n, f) => n + f.inventory.metal, 0) +
+    sol.haulers.reduce((n, h) => n + h.cargo.metal, 0);
+
+  tick(sim, 0.5);
+  near(sol.salvageMetal, 40);
+  near(metalInStar(), SALVAGE_RECOVERY_PER_YEAR * 0.5);
+  assertMaterials(sim);
+
+  tick(sim, 1);
+  near(sol.salvageMetal, 20);
+  near(metalInStar(), 30);
+  assertMaterials(sim);
+
+  tick(sim, 2);
+  near(sol.salvageMetal, 0);
+  near(metalInStar(), 50, 1e-9);
+  assertMaterials(sim);
+
+  tick(sim, 1);
+  near(sol.salvageMetal, 0, 0);
+  near(metalInStar(), 50, 0, "an empty pool recovers nothing");
+  assertMaterials(sim);
+});
+
+test("supernova and seed interventions sink any salvage pool into consumed metal", () => {
+  const sim = createSimulation();
+  const target = sim.stars.find((s) => s.owner < 0)!;
+  target.salvageMetal = 25;
+  sim.ledger.initial.metal += 25;
+  const consumedBefore = sim.ledger.consumed.metal;
+  assert.ok(intervene(sim, target.id, "seed").ok);
+  near(target.salvageMetal, 0, 0);
+  near(sim.ledger.consumed.metal - consumedBefore, 25);
+  assertMaterials(sim);
+
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  sol.salvageMetal = 40;
+  sim.ledger.initial.metal += 40;
+  const consumedBeforeNova = sim.ledger.consumed.metal;
+  assert.ok(intervene(sim, sol.id, "supernova").ok);
+  near(sol.salvageMetal, 0, 0);
+  near(sim.ledger.consumed.metal - consumedBeforeNova, 40);
+  assertMaterials(sim);
+});
+
+test("colony founding sinks a pre-existing salvage pool (defensive, mirrors invasion sink)", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  moveNearSol(sim, neutral);
+  neutral.salvageMetal = 15;
+  sim.ledger.initial.metal += 15;
+  assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
+  const ship = sim.ships.at(-1)!;
+  // Zero the ship's cargo honestly and silence Sol so the only metal
+  // consumption during the arrival tick is the founding pool sink.
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += ship.cargo[r];
+    ship.cargo[r] = 0;
+  }
+  emptyStar(sim, sol);
+  const consumedBefore = sim.ledger.consumed.metal;
+  ship.totalYears = 0.1;
+
+  tick(sim, 0.1);
+
+  assert.equal(neutral.owner, 0, "colony founded");
+  near(neutral.salvageMetal, 0, 0);
+  near(sim.ledger.consumed.metal - consumedBefore, 15);
+  assertMaterials(sim);
+});
+
+test("salvage pool migration defaults missing, negative and non-finite values to zero", () => {
+  const source = createSimulation(7);
+  const legacy = JSON.parse(saveSimulation(source));
+  legacy.stars[0].salvageMetal = 33.5;
+  legacy.ledger.initial.metal += 33.5;
+  legacy.stars[1].salvageMetal = -5;
+  legacy.stars[2].salvageMetal = null;
+  delete legacy.stars[3].salvageMetal;
+
+  const loaded = loadSimulation(JSON.stringify(legacy))!;
+  assert.ok(loaded);
+  near(loaded.stars[0].salvageMetal, 33.5);
+  assert.equal(loaded.stars[1].salvageMetal, 0);
+  assert.equal(loaded.stars[2].salvageMetal, 0);
+  assert.equal(loaded.stars[3].salvageMetal, 0);
+  for (const star of loaded.stars)
+    assert.ok(
+      Number.isFinite(star.salvageMetal) && star.salvageMetal >= 0,
+      `${star.id} pool sanitized`,
+    );
+  assertMaterials(loaded);
+});
+
+test("a salvage pool survives a save and load roundtrip", () => {
+  const sim = createSimulation(7);
+  const sol = sim.stars[0];
+  sol.salvageMetal = 12.25;
+  sim.ledger.initial.metal += 12.25;
+  for (const s of sim.stars) syncWorlds(s);
+  const restored = loadSimulation(saveSimulation(sim))!;
+  near(restored.stars[0].salvageMetal, 12.25);
+  assertMaterials(restored);
 });
 
 test("a warship that suppresses an enemy orbit returns home instead of capturing or stationing", () => {
@@ -3081,6 +3342,35 @@ test("saveGame compacts an untouched survey star but keeps a war-touched one as 
     const reloaded = loadGame();
     assert.ok(reloaded.stars.some((s) => s.id === untouched.id), "compacted star reloads by id");
     assert.ok(reloaded.stars.some((s) => s.id === touched.id), "war-touched star reloads as an object");
+  } finally {
+    restore();
+  }
+});
+
+test("saveGame keeps a survey star carrying only a salvage pool as a full object", () => {
+  const storage = new Map<string, string>();
+  const restore = stubLocalStorage(storage);
+  try {
+    const sim = createSimulation(7);
+    const pooled = surveySystem(sim, lookupSurveySystem(sim.seed, "survey-14")!);
+    pooled.salvageMetal = 44;
+    sim.ledger.initial.metal += 44;
+
+    assert.ok(saveGame(sim));
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    assert.ok(
+      !saved.sim.stars.includes(pooled.id),
+      "a pool-carrying survey star must not compact to its id (pool would vanish on reload)",
+    );
+    const entry = saved.sim.stars.find(
+      (s: unknown) =>
+        typeof s === "object" && s !== null && (s as { id?: string }).id === pooled.id,
+    ) as { salvageMetal?: number } | undefined;
+    assert.ok(entry, "pool-carrying survey star saved as a full object");
+    assert.equal(entry.salvageMetal, 44);
+
+    const reloaded = loadGame();
+    near(reloaded.stars.find((s) => s.id === pooled.id)!.salvageMetal, 44);
   } finally {
     restore();
   }

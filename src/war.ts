@@ -72,6 +72,12 @@ export const DEFENSE_REPAIR_PER_YEAR = 5;
 export const WARSHIP_METAL_COST = 190;
 /** Fuel (kt) spent from the port stockpile to build one stationed warship hull. */
 export const WARSHIP_FUEL_COST = 90;
+/** Metal (kt) scavenged per destroyed warship hull: 40% of build metal (76 kt at 190). */
+export const SALVAGE_METAL_PER_HULL = WARSHIP_METAL_COST * 0.4;
+/** Fraction of a dead troop's equipment metal (kt) recovered as salvage. */
+export const SALVAGE_EQUIPMENT_FRACTION = 0.25;
+/** Salvage pool (kt) a port recovers into stock per year at its star. */
+export const SALVAGE_RECOVERY_PER_YEAR = 20;
 /** Strength contributed by one hull in an orbital battle, before the tech factor. */
 export const ORBITAL_HULL_STRENGTH = 100;
 /**
@@ -262,6 +268,24 @@ function consumeFrom(
   from[resource] = available - taken;
   sim.ledger.consumed[resource] += taken;
   return taken;
+}
+
+/**
+ * Add scavenged metal to a star's salvage pool, un-consuming exactly the
+ * added amount: the pooled metal was already recorded as consumed when
+ * the hull/equipment was built, so recovery re-enters the world totals
+ * through the pool without new production. The amount is deliberately
+ * not clamped to `ledger.consumed` — conservation is the identity
+ * (pool counted in totals, consumed lowered by the same amount), and
+ * recovery can never exceed 40%/25% of what the casualties embodied.
+ */
+function addSalvage(sim: Simulation, star: Star, amount: number): number {
+  const added = Math.max(0, finiteOrZero(amount));
+  if (added === 0) return 0;
+  star.salvageMetal =
+    (Number.isFinite(star.salvageMetal) ? Math.max(0, star.salvageMetal) : 0) + added;
+  sim.ledger.consumed.metal -= added;
+  return added;
 }
 
 /**
@@ -969,12 +993,18 @@ export interface OrbitalBattleResult {
   defenderHullsLost: number;
   /** Orbital-defence points actually destroyed (added damage past the hulls). */
   orbitalDamage: number;
+  /** Metal (kt) scavenged from destroyed attacker hulls into the target pool. */
+  attackerSalvageMetal: number;
+  /** Metal (kt) scavenged from destroyed defender hulls into the target pool. */
+  defenderSalvageMetal: number;
 }
 
 const noOrbitalBattle: OrbitalBattleResult = {
   attackerHullsLost: 0,
   defenderHullsLost: 0,
   orbitalDamage: 0,
+  attackerSalvageMetal: 0,
+  defenderSalvageMetal: 0,
 };
 
 /**
@@ -999,7 +1029,10 @@ const noOrbitalBattle: OrbitalBattleResult = {
  * hulls decrement
  * `target.warships`; the caller accounts for destroyed attacker hulls
  * (its ships and their cargo). Defence damage persists in
- * `target.defense` and is rebuilt only by metal spending.
+ * `target.defense` and is rebuilt only by metal spending. Every hull
+ * destroyed on either side salvages 40% of its build metal into the
+ * target star's pool (un-consumed in the ledger); the caller accounts
+ * for attacker hulls but must not re-credit their salvage.
  *
  * Counts exactly one battle: `relation.battles` and `sim.conflicts`
  * each rise by one per call with arriving hulls (once per arriving ship).
@@ -1052,6 +1085,12 @@ export function resolveOrbitalBattle(
   target.warships = defenderHulls - defenderHullsLost;
   target.defense = Math.max(0, pointsBefore - orbitalDamage);
 
+  // Wrecks from BOTH sides scavenge once, here at the battle star: 40%
+  // of each destroyed hull's build metal enters the pool (un-consumed).
+  const attackerSalvageMetal = attackerHullsLost * SALVAGE_METAL_PER_HULL;
+  const defenderSalvageMetal = defenderHullsLost * SALVAGE_METAL_PER_HULL;
+  addSalvage(sim, target, attackerSalvageMetal + defenderSalvageMetal);
+
   const relation = relationFor(sim, attackerFactionId, target.owner);
   if (relation) relation.battles++;
   sim.conflicts++;
@@ -1059,7 +1098,13 @@ export function resolveOrbitalBattle(
   addMilitarization(sim, attackerFactionId, MILITARIZATION_PER_ORBITAL_BATTLE);
   addMilitarization(sim, target.owner, MILITARIZATION_PER_ORBITAL_BATTLE);
 
-  return { attackerHullsLost, defenderHullsLost, orbitalDamage };
+  return {
+    attackerHullsLost,
+    defenderHullsLost,
+    orbitalDamage,
+    attackerSalvageMetal,
+    defenderSalvageMetal,
+  };
 }
 
 function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): void {
@@ -1085,9 +1130,12 @@ function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): v
  * invaders then become the new garrison (clamped to the remaining
  * population) and their remaining supplies enter the port. The former
  * owner's stationed hulls are destroyed in the collapse (`warships`
- * cleared to zero): hulls are bare counts whose build materials were
- * already recorded as consumed at build/dispatch time, so clearing the
- * count needs no ledger entry and invents no material.
+ * cleared to zero) and never transfer intact; 40% of each hull's build
+ * metal is salvaged into the star pool (un-consumed), where the new
+ * owner's port recovers it. Battle-loss casualties likewise salvage
+ * 25% of their equipment metal; starvation attrition, collateral
+ * civilians, clamp excesses and phantom capture excesses salvage
+ * nothing.
  * A star with no invasion is untouched.
  */
 export function resolveGroundBattle(
@@ -1169,6 +1217,17 @@ export function resolveGroundBattle(
     finiteOrZero(star.population) - defenderLoss - invaderLoss - collateral,
   );
   sim.troopsLost += defenderLoss + invaderLoss;
+  // Only battle-loss casualties scavenge equipment salvage (25% of each
+  // casualty's equipment metal, un-consumed). Starvation attrition above,
+  // collateral civilians, the clamp excesses and the phantom capture
+  // excess below recover nothing.
+  addSalvage(
+    sim,
+    star,
+    (defenderLoss + invaderLoss) *
+      TROOP_EQUIPMENT_METAL_PER_UNIT *
+      SALVAGE_EQUIPMENT_FRACTION,
+  );
   sim.civilianWarDeaths += collateral;
   if (defenderLoss + invaderLoss > 0) {
     // Sustained ground combat militarizes both armies in proportion to time in battle.
@@ -1186,11 +1245,11 @@ export function resolveGroundBattle(
     // Defender collapse: the survivors take the world as the new garrison,
     // clamped to the people actually left; phantom excess counts as lost.
     // The former owner's stationed hulls are destroyed with the collapse
-    // and never transfer intact (their build materials were consumed at
-    // build time, so no ledger entry is due for the cleared count).
+    // and never transfer intact; their salvage goes to the pool below.
     const supplies = invasion.supplies;
     const formerOwner = star.owner;
     const capturer = invasion.factionId;
+    const capturedHulls = stationedHulls(star);
     // A lost world is the deepest grievance there is; it outlives any truce.
     const relation = relationFor(sim, formerOwner, capturer);
     if (relation) {
@@ -1206,6 +1265,11 @@ export function resolveGroundBattle(
     addMilitarization(sim, formerOwner, MILITARIZATION_PER_CAPTURE);
     star.owner = capturer;
     star.warships = 0;
+    // Cleared stationed hulls scavenge 40% of build metal each into the
+    // pool, which stays on the star for its new owner (un-consumed). The
+    // invaders' leftover supplies are NOT salvage: settleInvasionSupplies
+    // below already transfers them as counted stock, so no double credit.
+    addSalvage(sim, star, capturedHulls * SALVAGE_METAL_PER_HULL);
     const capacity = Math.max(0, finiteOrZero(star.population));
     const stationed = Math.min(invaders, capacity);
     if (stationed < invaders) sim.troopsLost += invaders - stationed;

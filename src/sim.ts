@@ -81,6 +81,7 @@ import {
   repairOrbitalDefense,
   resolveGroundBattle,
   resolveOrbitalBattle,
+  SALVAGE_RECOVERY_PER_YEAR,
   STALEMATE_QUIET_REVIEWS_REQUIRED,
   STATIONED_WARSHIP_CAP,
   stationedHulls,
@@ -202,6 +203,8 @@ export interface Star {
   troops: number;
   /** Stationed warship hulls held in orbit at this system. */
   warships: number;
+  /** Scavenged wreck/equipment metal (kt) pooled at this system; recovered through its port. Counted in materialTotals, never in stocks. */
+  salvageMetal: number;
   /** Landed enemy force, present from Task 2 invasions; its troops count in population. */
   invasion?: Invasion;
   humanShare: number;
@@ -371,6 +374,9 @@ export function getInventory(star: Star): Cargo {
     for (const r of RESOURCES) c[r] += f.inventory[r];
   return c;
 }
+/** Salvage pool read sanitized (finite, >= 0): a corrupt pool counts as empty everywhere. */
+const sanitizedSalvageMetal = (star: Star): number =>
+  Number.isFinite(star.salvageMetal) ? Math.max(0, star.salvageMetal) : 0;
 export function materialTotals(sim: Simulation): Cargo {
   const c = emptyCargo();
   const add = (v: Cargo) =>
@@ -381,6 +387,9 @@ export function materialTotals(sim: Simulation): Cargo {
     star.facilities.forEach((f) => add(f.inventory));
     star.haulers.forEach((h) => add(h.cargo));
     if (star.invasion) add(star.invasion.supplies);
+    // Pooled salvage is real metal in the world (un-consumed at credit
+    // time), so it counts here — but never as a facility stock.
+    c.metal += sanitizedSalvageMetal(star);
   }
   sim.ships.forEach((s) => add(s.cargo));
   return c;
@@ -793,6 +802,7 @@ export function createUnclaimedSystem(seed: number, data: SurveySystem): Star {
     population: 0,
     troops: 0,
     warships: 0,
+    salvageMetal: 0,
     humanShare: 0,
     defense: 0,
     destroyed: false,
@@ -1076,6 +1086,7 @@ export function createSimulation(seed = 7): Simulation {
       population: home ? 8400 : 0,
       troops: 0,
       warships: 0,
+      salvageMetal: 0,
       humanShare: home ? 1 : 0,
       stocks: emptyCargo(),
       facilities: home ? facilities(id, true) : [],
@@ -2231,6 +2242,15 @@ function simulateWorld(
   // surplus above can reach port stockpiles for troop upkeep.
   startHauler(sim, star, farm, port, ["food"], 6000);
   startHauler(sim, star, port, lab, ["metal", "fuel", "food"], labTarget);
+  // Salvage recovery: wrecks pooled at this star are worked back into
+  // port metal at SALVAGE_RECOVERY_PER_YEAR. Pool and port both count in
+  // materialTotals, so the transfer needs no ledger entry.
+  const salvagePool = sanitizedSalvageMetal(star);
+  if (salvagePool > 0) {
+    const recovered = Math.min(salvagePool, SALVAGE_RECOVERY_PER_YEAR * dt);
+    star.salvageMetal = salvagePool - recovered;
+    port.inventory.metal += recovered;
+  }
   // Orbital defence is built works: it only grows by spending port metal.
   repairOrbitalDefense(sim, star, dt);
   star.stocks = getInventory(star);
@@ -2748,6 +2768,11 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
         sim.ledger.consumed[r] += target.invasion.supplies[r];
       delete target.invasion;
     }
+    // Defensive sink, mirroring the invasion-supplies sink above: an
+    // unclaimed star organically holds no pool, but never let one ride
+    // into the new colony unaccounted — it is lost, recorded as consumed.
+    sim.ledger.consumed.metal += sanitizedSalvageMetal(target);
+    target.salvageMetal = 0;
     const origin = sim.stars.find(({ id }) => id === ship.origin)!;
     const event = log(
       sim,
@@ -3965,6 +3990,10 @@ export function intervene(
     star.troops = 0;
     star.warships = 0;
     delete star.invasion;
+    // Defensive sink: an unclaimed star organically holds no pool, but a
+    // pre-existing one must not survive under the seeded facilities.
+    sim.ledger.consumed.metal += sanitizedSalvageMetal(star);
+    star.salvageMetal = 0;
     star.humanShare = 0;
     star.facilities = facilities(star.id, true);
     placeFacilities(star);
@@ -4018,6 +4047,9 @@ export function intervene(
       for (const r of RESOURCES) sim.ledger.consumed[r] += h.cargo[r];
     if (star.invasion)
       for (const r of RESOURCES) sim.ledger.consumed[r] += star.invasion.supplies[r];
+    // Any unrecovered salvage pool is lost with the system.
+    sim.ledger.consumed.metal += sanitizedSalvageMetal(star);
+    star.salvageMetal = 0;
     // Everyone on the lost worlds is accounted: soldiers apart, civilians apart.
     const soldiersLost = Math.min(
       Math.max(0, star.troops || 0),
@@ -4193,6 +4225,7 @@ export function migrateSimulation(value: unknown): Simulation | null {
     star.warships = Number.isFinite(star.warships)
       ? Math.max(0, Math.floor(star.warships))
       : 0;
+    star.salvageMetal = Number.isFinite(star.salvageMetal) ? Math.max(0, star.salvageMetal) : 0;
     if (star.invasion !== undefined) {
       const invasion = star.invasion;
       if (
