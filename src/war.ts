@@ -102,10 +102,12 @@ export const TROOP_EQUIPMENT_METAL_PER_UNIT = 100;
 export const TROOP_CIVILIAN_RESERVE = 0.01;
 /**
  * Years of upkeep the port stockpile must cover — for the existing garrison
- * and for any troops being raised — before the planner raises more. Kept
- * long on purpose: a stockpile-funded garrison far above a world's farm and
- * refinery output starves and churns equipment metal, so the planner only
- * fields forces the reserves can plausibly sustain.
+ * and for any troops being raised — before the planner raises more (15 years
+ * since the Task 2 scale-up; was 50). At this shorter horizon a garrison
+ * topped up to the bare supply limit burns roughly 1/15 of its stocks per
+ * year in upkeep, so the planner additionally holds ports to the
+ * colony-floor guard (`reserveFlooredAdditionalTroops`); ports under active
+ * invasion are exempt so defence equipping is never floor-blocked.
  */
 export const MOBILIZATION_SUPPLY_HORIZON_YEARS = 15;
 /** Garrison cap as a population fraction in peace (~2%; Task 2 scale-up, was ~1%). */
@@ -492,6 +494,52 @@ export function suppliedTroopLimit(sim: Simulation, star: Star): number {
     availableFuel / (TROOP_FUEL_PER_YEAR * horizon),
     availableMetal / (TROOP_EQUIPMENT_METAL_PER_UNIT + TROOP_METAL_PER_YEAR * horizon),
   ];
+  return Math.min(...limits);
+}
+
+/**
+ * Maximum ADDITIONAL troops the planner may raise at `star` while keeping
+ * port stocks at or above `floors` after equipment plus
+ * `MOBILIZATION_SUPPLY_HORIZON_YEARS` of upkeep for the existing garrison
+ * plus the new troops. Per resource: additional <= (stocks - floor -
+ * existing*upkeep*horizon) / (upkeep*horizon), with the metal denominator
+ * also carrying the one-off equipment cost per unit (as in
+ * `suppliedTroopLimit`). Floored at 0. Direct `equipTroops` calls do not use
+ * this helper — only the planner's stockpile guard does.
+ */
+export function reserveFlooredAdditionalTroops(
+  sim: Simulation,
+  star: Star,
+  floors: Partial<Record<"food" | "fuel" | "metal", number>>,
+): number {
+  void sim;
+  if (!star || star.destroyed || star.owner < 0) return 0;
+  const port = star.facilities.find((f) => f.kind === "port");
+  if (!port) return 0;
+  const horizon = MOBILIZATION_SUPPLY_HORIZON_YEARS;
+  const population = Math.max(0, finiteOrZero(star.population));
+  const existing = Math.min(population, Math.max(0, finiteOrZero(star.troops)));
+  const limits: number[] = [];
+  for (const r of ["food", "fuel"] as const) {
+    const upkeep = TROOP_SUPPLY_PER_YEAR[r] * horizon;
+    const available = Math.max(
+      0,
+      finiteOrZero(port.inventory[r])
+        - Math.max(0, finiteOrZero(floors[r]))
+        - existing * upkeep,
+    );
+    limits.push(available / upkeep);
+  }
+  const metalUpkeep = TROOP_SUPPLY_PER_YEAR.metal * horizon;
+  const availableMetal = Math.max(
+    0,
+    finiteOrZero(port.inventory.metal)
+      - Math.max(0, finiteOrZero(floors.metal))
+      - existing * metalUpkeep,
+  );
+  limits.push(
+    availableMetal / (TROOP_EQUIPMENT_METAL_PER_UNIT + metalUpkeep),
+  );
   return Math.min(...limits);
 }
 

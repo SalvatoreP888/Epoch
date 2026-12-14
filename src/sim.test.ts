@@ -169,8 +169,9 @@ function assertMaterials(sim: Simulation) {
   // little later (23 systems at the old 150y mark, 26 by 300y). Same property:
   // civilizations keep settling new systems over the long run.
   // Task 2 scale-up: bigger garrisons burn more port stock and colonies are
-  // founded by 2.0 settlers, so settlement runs slower (measured: 16 systems
-  // by year 3200, 24 by 3500, 34 by 4100). Final tick extended 300y -> 900y.
+  // founded by 2.0 settlers, so settlement runs slower (measured with the
+  // floor-corrected planner guard: 64 systems by year 4100). Final tick
+  // extended 300y -> 900y.
   tick(sim, 900, { autoPropulsion: true });
   assertMaterials(sim);
   assert.ok(

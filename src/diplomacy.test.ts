@@ -268,23 +268,24 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
   );
 
   // No timer truce: the old age/battles rule would have ended the war by the
-  // next review after the third battle. It instead fights on past the third
-  // battle and ends only when a side is exhausted.
+  // next review after the battle threshold. It instead fights on and ends
+  // only when a side is exhausted.
   // Galaxy-scaling mining tree (Task 1) shortened this timeline: lab
   // stockpile targets drain Terran ports, Ashen captures Terran colonies, and
   // Terran exhaustion forces the armistice at ~48 years (measured), where the
   // war previously persisted past 60 years with both sides fieldable.
-  // Task 2 scale-up measured timeline: the third battle lands at +46y with
-  // Terran troops at the fieldable floor; the war is still live at that
-  // review and the next (no battle-count rule), and exhaustion forces the
-  // armistice at +50y. Assertions below step in 2y reviews to that moment.
+  // Task 2 fix-round measured timeline (floor-corrected guard): battles reach
+  // 2 at +22y and Terran exhaustion alone would force the armistice at +48y
+  // with 2 battles — the war is live at the second battle and 4y past it (no
+  // battle-count rule); the drain below then forces the same exhaustion
+  // armistice from the Ashen side.
   const warSince = relation.sinceYear;
-  while (relation.status === "war" && relation.battles < 3) tick(sim, 2, observer);
-  assert.equal(relation.status, "war", "war persists at the third battle — no timer truce");
-  assert.ok(relation.battles >= 3, `battles=${relation.battles}`);
-  assert.ok(sim.year - warSince >= 24);
-  tick(sim, 2, observer);
-  assert.equal(relation.status, "war", "war persists past the third battle — no timer truce");
+  while (relation.status === "war" && relation.battles < 2) tick(sim, 2, observer);
+  assert.equal(relation.status, "war", "war persists at the second battle — no timer truce");
+  assert.ok(relation.battles >= 2, `battles=${relation.battles}`);
+  assert.ok(sim.year - warSince >= 20);
+  tick(sim, 4, observer);
+  assert.equal(relation.status, "war", "war persists past the second battle — no timer truce");
 
   // Exhaustion is the only way out: drain the Ashen side of troops, hulls,
   // ships, and every stocked/producing facility, then repeated two-year

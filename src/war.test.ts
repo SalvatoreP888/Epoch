@@ -54,6 +54,7 @@ import {
   MOBILIZATION_WAR_BASE_FRACTION,
   MIN_STAGING_POPULATION,
   nearestNeighbourSystems,
+  reserveFlooredAdditionalTroops,
   reviewWar,
   suppliedTroopLimit,
   TROOP_CIVILIAN_RESERVE,
@@ -1745,12 +1746,154 @@ test("the war planner leaves colony-ship supplies in the port when mobilizing", 
 
   // The planner equips only from the surplus above the colony floors, so the
   // port can still launch a colony ship afterwards. Without this guard the
-  // 15-year horizon equilibrium (troops burn ~1/15 of stocks per year) holds
-  // every port below the fuel floor forever and expansion stalls.
+  // 15-year horizon equilibrium (troops burn ~1/15 of stocks per year) would
+  // pin the stockpile equilibrium below the fuel floor and stall expansion.
   near(sol.troops, 0.5, 1e-9);
   assert.ok(port.inventory.metal >= 220, `metal reserve kept: ${port.inventory.metal}`);
   assert.ok(port.inventory.fuel >= 100, `fuel reserve kept: ${port.inventory.fuel}`);
   assert.ok(port.inventory.food >= 140, `food reserve kept: ${port.inventory.food}`);
+  assertMaterials(sim);
+});
+
+const COLONY_FLOORS = { food: 140, fuel: 100, metal: 220 };
+
+test("reserveFlooredAdditionalTroops deducts the existing garrison's horizon upkeep", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 100;
+  sol.troops = 0.4;
+  const port = portOf(sol);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  // Total bound 0.9 troops (existing 0.4 + additional 0.5) over the floors:
+  // food 140+0.9*1500, fuel 100+0.9*375, metal 220+0.4*750+0.5*850.
+  port.inventory.food = 1490;
+  port.inventory.fuel = 437.5;
+  port.inventory.metal = 945;
+  sim.ledger.initial.food += 1490;
+  sim.ledger.initial.fuel += 437.5;
+  sim.ledger.initial.metal += 945;
+
+  near(reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS), 0.5, 1e-9);
+
+  // Below the metal floor nothing additional is affordable.
+  port.inventory.metal = 100;
+  assert.equal(reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS), 0);
+});
+
+test("repeated planner reviews never equip past the floor-adjusted total bound", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  sol.population = 100;
+  sol.troops = 0.3;
+  const port = portOf(sol);
+  // Total bound 0.8 over the floors (existing 0.3 + additional 0.5):
+  // food 140+0.8*1500, fuel 100+0.8*375, metal 220+0.3*750+0.5*850.
+  port.inventory.food = 1340;
+  port.inventory.fuel = 400;
+  port.inventory.metal = 870;
+  sim.ledger.initial.food += 1340;
+  sim.ledger.initial.fuel += 400;
+  sim.ledger.initial.metal += 870;
+
+  let sawZeroAdditional = false;
+  for (let i = 0; i < 12; i++) {
+    const boundBefore = sol.troops + reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS);
+    if (reserveFlooredAdditionalTroops(sim, sol, COLONY_FLOORS) === 0) sawZeroAdditional = true;
+    const troopsBefore = sol.troops;
+    reviewWar(sim);
+    // Equipping never crosses the floors: total troops after the review stay
+    // within the floor-adjusted total bound computed before it. (Upkeep
+    // during the tick below may itself draw stocks under the floors once
+    // production is zero — that is starvation, not equipping.)
+    assert.ok(
+      sol.troops <= boundBefore + 1e-9,
+      `review ${i}: troops ${sol.troops} exceed floor-adjusted bound ${boundBefore}`,
+    );
+    if (sawZeroAdditional && i > 0) assert.ok(sol.troops <= troopsBefore + 1e-12, "no equipping once the guard binds");
+    tick(sim, 2);
+  }
+  assert.ok(sawZeroAdditional, "guard binds once upkeep draws stocks to the floors");
+  assert.ok(sol.troops < 0.8, "starved garrison shrinks below the initial bound with zero production");
+  assertMaterials(sim);
+});
+
+test("an invaded port equips defenders even at or below colony floors", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  sol.population = 100;
+  sol.troops = 0;
+  const port = portOf(sol);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  // Every stock below its colony floor (food 140 / fuel 100 / metal 220), so
+  // the guarded planner increment is zero; the bare supply limit is the
+  // food-bound 100/(100*15) = 0.0667.
+  port.inventory.food = 100;
+  port.inventory.fuel = 50;
+  port.inventory.metal = 150;
+  sim.ledger.initial.food += 100;
+  sim.ledger.initial.fuel += 50;
+  sim.ledger.initial.metal += 150;
+  sol.invasion = { factionId: rival.owner, troops: 0.05, supplies: emptyCargo() };
+
+  reviewWar(sim);
+
+  // Fix round 1: defence equipping is exempt from the colony-floor guard.
+  assert.ok(sol.troops > 0, "invaded port equips defenders despite below-floor stocks");
+  near(sol.troops, 100 / (TROOP_FOOD_PER_YEAR * MOBILIZATION_SUPPLY_HORIZON_YEARS), 1e-9);
+  assertMaterials(sim);
+});
+
+test("expansion resumes when production is below garrison upkeep (ticked colony regression)", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  moveNearSol(sim, neutral);
+  emptyStar(sim, sol);
+  sol.population = 50;
+  sol.troops = 0.3;
+  // Deliberately lean production: farm/mine/refinery at 30 (Sol richness
+  // ~0.66, habitability ~0.96 => ~19 ore/yr refined), far below the initial
+  // garrison's upkeep draw (food 30/yr, fuel 7.5/yr, metal 15/yr at 0.3).
+  sol.facilities.find((f) => f.kind === "farm")!.production = 30;
+  sol.facilities.find((f) => f.kind === "mine")!.production = 30;
+  sol.facilities.find((f) => f.kind === "refinery")!.production = 30;
+  const port = portOf(sol);
+  // Start below every colony floor (140/100/220): no launch is possible until
+  // the starved garrison shrinks to what production sustains and stocks
+  // re-accumulate above the floors.
+  port.inventory.food = 100;
+  port.inventory.fuel = 60;
+  port.inventory.metal = 180;
+  sim.ledger.initial.food += 100;
+  sim.ledger.initial.fuel += 60;
+  sim.ledger.initial.metal += 180;
+
+  let launched = false;
+  for (let t = 0; t <= 120 && !launched; t += 2) {
+    reviewWar(sim);
+    tick(sim, 2);
+    launched = dispatchShip(sim, sol.id, neutral.id, "colony").ok;
+  }
+
+  // Measured bound: dispatch succeeds at ~72y on this fixture (fuel is the
+  // last floor to cross); the stated bound is 120y of 2y reviews.
+  assert.ok(launched, "colony dispatch succeeds within 120y once upkeep falls to production");
   assertMaterials(sim);
 });
 

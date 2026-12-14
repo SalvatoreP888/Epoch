@@ -78,11 +78,9 @@ import {
   SUPPLY_ORIGIN_FOOD_RESERVE,
   SUPPLY_ORIGIN_FUEL_RESERVE,
   SUPPLY_ORIGIN_METAL_RESERVE,
-  MOBILIZATION_SUPPLY_HORIZON_YEARS,
-  TROOP_EQUIPMENT_METAL_PER_UNIT,
+  reserveFlooredAdditionalTroops,
   TROOP_FUEL_PER_YEAR,
   TROOP_FOOD_PER_YEAR,
-  TROOP_METAL_PER_YEAR,
   troopTransportCargo,
   TROOP_TRANSPORT_CAPACITY,
   WAR_REVIEW_INTERVAL_YEARS,
@@ -3054,22 +3052,22 @@ export function reviewWar(sim: Simulation) {
       );
       const wanted = cap - current;
       if (wanted > 1e-12) {
-        // Planner stockpile guard: mobilization spends only the surplus above
-        // a colony ship's supplies. Topping every port up to its 15-year
-        // supply limit would burn ~1/15 of stocks per year in upkeep and hold
-        // ports below the colony-launch floors (fuel 100 kt) forever,
-        // stalling expansion; direct equipTroops calls are unaffected.
-        const terminal = site.terminal;
-        const horizon = MOBILIZATION_SUPPLY_HORIZON_YEARS;
-        const surplusLimit = Math.min(
-          Math.max(0, terminal.inventory.food - shipSupplies.colony.food)
-            / (TROOP_FOOD_PER_YEAR * horizon),
-          Math.max(0, terminal.inventory.fuel - shipSupplies.colony.fuel)
-            / (TROOP_FUEL_PER_YEAR * horizon),
-          Math.max(0, terminal.inventory.metal - shipSupplies.colony.metal)
-            / (TROOP_EQUIPMENT_METAL_PER_UNIT + TROOP_METAL_PER_YEAR * horizon),
-        );
-        const affordable = Math.min(wanted, surplusLimit);
+        // Planner stockpile guard: equipping is capped so TOTAL troops stay
+        // within the floor-adjusted bound above a colony ship's supplies.
+        // Topping every port up to its bare 15-year supply limit would leave
+        // upkeep burning ~1/15 of stocks per year, pinning the equilibrium
+        // stockpile below the colony-launch floors (fuel 100 kt) and stalling
+        // expansion. Ports under active invasion are exempt — defence
+        // equipping is never floor-blocked — and direct equipTroops calls are
+        // unaffected. Frontier ports stay guarded: young frontier colonies
+        // are the usual launch origins, and exempting them (probed) pins
+        // their stocks below launch floors and stalls settlement.
+        const affordable = Boolean(star.invasion)
+          ? wanted
+          : Math.min(
+            wanted,
+            reserveFlooredAdditionalTroops(sim, star, shipSupplies.colony),
+          );
         if (affordable > 1e-12) equipTroops(sim, star, affordable);
       }
       if (

@@ -7,13 +7,13 @@ import { createSimulation, materialTotals, RESOURCES, tick } from "./sim";
  * loop: frontier pressure ignites first wars, mobilization fields garrisons,
  * invasions capture worlds, exhaustion truces grievance-driven reignitions
  * in time. Assertions carry generous margins around the measured values
- * (first war 2456, war in 100% of sampled reviews after it, 140 declarations,
- * 92 truces, 64 reignitions, 36 captures, peak troops 1.09, 111 orbital
- * conflicts, ~1e-6 material drift, ~3s local). Values recalibrated for the
- * galaxy-scaling mining tree (Task 1), which interleaves observer research
- * and boosts every mine galaxy-wide, then for the Task 2 population/army
- * scale-up (bigger colonies, garrisons and 12% war caps; assertions unchanged,
- * margins grew); Task 6 re-measures at year 40,000.
+ * (first war 2420, 208 declarations, 149 truces, 77 reignitions, 52 captures,
+ * peak troops 1.31, 274 orbital conflicts, ~1e-6 material drift, ~3s local).
+ * Values recalibrated for the galaxy-scaling mining tree (Task 1), which
+ * interleaves observer research and boosts every mine galaxy-wide, then for
+ * the Task 2 population/army scale-up with the floor-corrected planner guard
+ * (bigger colonies, garrisons and 12% war caps; assertions unchanged, margins
+ * grew); Task 6 re-measures at year 40,000.
  */
 test("seeded long run: wars ignite, recur after truces, fronts move, nothing is invented", () => {
   const sim = createSimulation(7);
@@ -96,7 +96,7 @@ test("seeded long run: wars ignite, recur after truces, fronts move, nothing is 
 
   // Fronts actually move and armies exist. troopsLost aggregates starvation
   // and battle losses alike; civilianWarDeaths isolates ground-battle
-  // collateral, so its threshold (measured 0.0855 on this seed after the
+  // collateral, so its threshold (measured 0.298 on this seed after the
   // Task 2 scale-up; 0.0029 after Task 1, 0.035 before it) proves real
   // fighting, not just hungry garrisons.
   assert.ok(captures >= 2, `captures=${captures}`);
