@@ -64,10 +64,17 @@ function assertMaterials(sim: Simulation) {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   tick(sim, 22);
-  const before = materialTotals(sim);
   const home = sim.stars[0],
     dest = sim.stars.find((s) => s.owner === 0 && s.id !== "sol")!;
   const port = home.facilities.find((f) => f.kind === "port")!;
+  // Task 9 retune (measured): leaner troop upkeep lets the planner equip a
+  // ~2.7-unit Sol garrison by year 2222, draining port metal to ~76, below
+  // the freighter's 100kt launch cost. Top up ledger-honestly (before the
+  // totals snapshot below) so this dispatch tests cargo transfer, not the
+  // planner's draw.
+  port.inventory.metal += 500;
+  sim.ledger.initial.metal += 500;
+  const before = materialTotals(sim);
   const beforePort = port.inventory.metal;
   const result = dispatchShip(sim, "sol", dest.id);
   assert.ok(result.ok);
@@ -249,7 +256,11 @@ function assertMaterials(sim: Simulation) {
   // founded by 2.0 settlers, so settlement runs slower (measured with the
   // floor-corrected planner guard: 64 systems by year 4100). Final tick
   // extended 300y -> 900y.
-  tick(sim, 900, { autoPropulsion: true });
+  // Task 9 (measured): leaner troop upkeep fields still larger garrisons
+  // whose equipment/upkeep draws slow settlement further (22 inhabited by
+  // year 4100, below the >24 assertion; 37 by year 5000). Final tick
+  // extended 900y -> 1800y; the property asserted is unchanged.
+  tick(sim, 1800, { autoPropulsion: true });
   assertMaterials(sim);
   assert.ok(
     sim.factions.some((faction) => faction.founding?.parentId === 0),

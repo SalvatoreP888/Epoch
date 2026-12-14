@@ -103,6 +103,15 @@ function firstTrade() {
   ashenLab.inventory.fuel = 60;
   ashenLab.inventory.food = 120;
   sim.ledger = { initial: materialTotals(sim), produced: emptyCargo(), consumed: emptyCargo() };
+  // Task 9 retune (measured): with leaner upkeep the war planner fields a
+  // ~5.8-unit Terran garrison within the first reviews and the frontier
+  // pair declares war before the first autonomy review can launch the
+  // exchange, draining Terran metal to zero. This fixture tests trade
+  // exchange mechanics, not war ignition, so hold the war review off
+  // (existing garrisons still eat upkeep every tick). MAX_SAFE_INTEGER
+  // (not Infinity) keeps the value save/restore-stable for the
+  // time-slice test below.
+  sim.nextWarReview = Number.MAX_SAFE_INTEGER;
   while (sim.year < 2260) {
     tick(sim, 12, observer);
     const ship = sim.ships.find(

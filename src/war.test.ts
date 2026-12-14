@@ -10,6 +10,7 @@ import {
   createSimulation,
   dispatchShip,
   emptyCargo,
+  FOOD_SATURATION_FRACTION,
   getStats,
   intervene,
   loadSimulation,
@@ -414,8 +415,9 @@ test("a collapsed garrison lets the invasion capture and station its survivors",
 
   sol.population = 10;
   sol.troops = 0.01;
-  // One year of invader upkeep (food 2, fuel 1, metal 2 at the Task 8 leaner
-  // rates; was 10 / 2.5 / 5) plus leftovers to capture.
+  // One year of invader upkeep at the Task 9 rates (food 0.5, fuel 0.5,
+  // metal 2 for 0.1 troops; Task 8 was 2 / 1 / 2, originally 10 / 2.5 / 5)
+  // plus leftovers to capture.
   sol.invasion = {
     factionId: invaderId,
     troops: 0.1,
@@ -433,9 +435,10 @@ test("a collapsed garrison lets the invasion capture and station its survivors",
   assert.equal(sol.invasion, undefined);
   const invaderLoss = 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
   near(sol.troops, 0.1 - invaderLoss);
-  // Upkeep is consumed first; only the leftovers (metal 2, food 1) enter the captured port.
-  near(portOf(sol).inventory.metal, portMetalBefore + 2);
-  near(portOf(sol).inventory.food, portFoodBefore + 1);
+  // Upkeep is consumed first; only the leftovers enter the captured port
+  // (Task 9: food 3-0.5=2.5 and metal 4-2=2; Task 8 left food 1).
+  near(portOf(sol).inventory.metal, portMetalBefore + (4 - 0.1 * TROOP_METAL_PER_YEAR));
+  near(portOf(sol).inventory.food, portFoodBefore + (3 - 0.1 * TROOP_FOOD_PER_YEAR));
   assert.ok(sol.troops <= sol.population);
   assertMaterials(sim);
 });
@@ -1691,8 +1694,13 @@ test("population saturates near farm carrying capacity, leaving a food surplus (
   sol.troops = 0;
   // Carrying capacity from the same rate the farm produces at this step:
   // (22 * habitability food/yr) / 0.00025 food per pop per year.
+  // Task 9: the saturation asymptote fell 0.9 -> 0.7 (FOOD_SATURATION_FRACTION
+  // in sim.ts), so the fixture now sits at 85% of the NEW asymptote
+  // (0.85 * 0.7 = 0.595 of capacity) to keep the same saturationFactor = 0.15
+  // this test has always isolated; at the old 0.85-of-capacity placement the
+  // population would now sit above the asymptote and never grow at all.
   const capacity = (farm.production * sol.habitability) / 0.00025;
-  sol.population = capacity * 0.85;
+  sol.population = capacity * 0.85 * FOOD_SATURATION_FRACTION;
   const startPop = sol.population;
   const foodBefore = farm.inventory.food + portOf(sol).inventory.food;
 
@@ -1713,6 +1721,48 @@ test("population saturates near farm carrying capacity, leaving a food surplus (
   assertMaterials(sim);
 });
 
+test("star at saturation equilibrium accumulates a farm food surplus (Task 9)", () => {
+  // Task 9 regression: with the old 0.9 saturation asymptote, population
+  // settles where food need (1.2 + pop*0.00025) equals farm output, leaving
+  // zero surplus for port stocks and starving every garrison. The asymptote
+  // is now 0.7 of carrying capacity, so a star parked exactly at the new
+  // equilibrium (pop = 0.7 * capacity) stops growing and the farm surplus
+  // (production - 1.2 - pop*0.00025 > 0) accumulates year after year.
+  assert.equal(FOOD_SATURATION_FRACTION, 0.7);
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  const farm = sol.facilities.find((f) => f.kind === "farm")!;
+  farm.production = 22; // Sol's developed farm rate; all other production stays 0
+  farm.inventory.food = 100000;
+  sim.ledger.initial.food += 100000;
+  sol.troops = 0;
+  const capacity = (farm.production * sol.habitability) / 0.00025;
+  sol.population = capacity * 0.7;
+  // All food on the star: farm + port + inert lab + in-flight haulers, so
+  // internal transfers cannot fake or hide accumulation.
+  const surplus = () =>
+    farm.inventory.food +
+    portOf(sol).inventory.food +
+    sol.facilities.find((f) => f.kind === "lab")!.inventory.food +
+    sol.haulers.reduce((acc, h) => acc + h.cargo.food, 0);
+
+  let prev = surplus();
+  for (let i = 0; i < 4; i++) {
+    tick(sim, 50);
+    const now = surplus();
+    assert.ok(now > prev, `food surplus strictly increases (${prev} -> ${now})`);
+    prev = now;
+  }
+  assert.ok(
+    sol.population <= capacity * 0.71,
+    `population pinned at the 0.7 asymptote (${sol.population} vs capacity ${capacity})`,
+  );
+  assertMaterials(sim);
+});
+
 test("scaled mobilization equips over 3x the troops on identical stocks (15y horizon, 100kt equipment)", () => {
   assert.equal(MOBILIZATION_SUPPLY_HORIZON_YEARS, 15);
   assert.equal(TROOP_EQUIPMENT_METAL_PER_UNIT, 100);
@@ -1728,8 +1778,9 @@ test("scaled mobilization equips over 3x the troops on identical stocks (15y hor
   }
   // Stocks unchanged. Under the Task 2 scaled math (100 food / 25 fuel /
   // 50 metal upkeep) these equipped exactly 0.3 units. Task 8 leaner upkeep
-  // (20 / 10 / 20) makes metal the binding constraint:
-  // food 450/300=1.5, fuel 112.5/150=0.75, metal 255/(100+20*15)=0.6375.
+  // (20 / 10 / 20) made metal the binding constraint; Task 9 upkeep
+  // (5 / 5 / 20) leaves metal binding at the same value:
+  // food 450/75=6.0, fuel 112.5/75=1.5, metal 255/(100+20*15)=0.6375.
   port.inventory.metal = 255;
   port.inventory.food = 450;
   port.inventory.fuel = 112.5;
@@ -1750,11 +1801,12 @@ test("scaled mobilization equips over 3x the troops on identical stocks (15y hor
   assertMaterials(sim);
 });
 
-test("leaner troop upkeep scales the food-bound supply limit ~5x (Task 8)", () => {
-  // Task 8: yearly upkeep per troop unit fell from 100 food / 25 fuel /
-  // 50 metal kt to 20 / 10 / 20 kt, so a food-bound port equips ~5x more.
-  assert.equal(TROOP_FOOD_PER_YEAR, 20);
-  assert.equal(TROOP_FUEL_PER_YEAR, 10);
+test("leaner troop upkeep scales the food-bound supply limit ~4x vs Task 8 math (Task 9)", () => {
+  // Task 9: yearly upkeep per troop unit fell again, from Task 8's
+  // 20 food / 10 fuel / 20 metal kt to 5 / 5 / 20 kt, so a food-bound port
+  // equips ~4x more than the Task 8 math allowed.
+  assert.equal(TROOP_FOOD_PER_YEAR, 5);
+  assert.equal(TROOP_FUEL_PER_YEAR, 5);
   assert.equal(TROOP_METAL_PER_YEAR, 20);
 
   const sim = createSimulation();
@@ -1766,9 +1818,10 @@ test("leaner troop upkeep scales the food-bound supply limit ~5x (Task 8)", () =
     sim.ledger.consumed[r] += port.inventory[r];
     port.inventory[r] = 0;
   }
-  // Food-bound fixture: 300 food supports 300/(20*15) = 1.0 troops now,
-  // where the old 100/yr upkeep allowed only 300/(100*15) = 0.2 (fuel and
-  // metal limits sit at 10, well clear of the food bound).
+  // Food-bound fixture: 300 food supports 300/(5*15) = 4.0 troops now,
+  // where the Task 8 20/yr upkeep allowed only 300/(20*15) = 1.0 (fuel
+  // limit 1500/(5*15) = 20 and metal limit 4000/(100+20*15) = 10 sit well
+  // clear of the food bound).
   port.inventory.food = 300;
   port.inventory.fuel = 1500;
   port.inventory.metal = 4000;
@@ -1776,11 +1829,12 @@ test("leaner troop upkeep scales the food-bound supply limit ~5x (Task 8)", () =
   sim.ledger.initial.fuel += 1500;
   sim.ledger.initial.metal += 4000;
 
-  const oldFoodBoundLimit = 300 / (100 * MOBILIZATION_SUPPLY_HORIZON_YEARS);
-  near(suppliedTroopLimit(sim, sol), 1.0, 1e-9);
+  const task8FoodBoundLimit = 300 / (20 * MOBILIZATION_SUPPLY_HORIZON_YEARS);
+  near(task8FoodBoundLimit, 1.0, 1e-9);
+  near(suppliedTroopLimit(sim, sol), 4.0, 1e-9);
   assert.ok(
-    suppliedTroopLimit(sim, sol) >= 4.5 * oldFoodBoundLimit,
-    `leaner-upkeep limit ${suppliedTroopLimit(sim, sol)} must scale ~5x the old food-bound ${oldFoodBoundLimit}`,
+    suppliedTroopLimit(sim, sol) >= 3.5 * task8FoodBoundLimit,
+    `Task 9 limit ${suppliedTroopLimit(sim, sol)} must scale ~4x the Task 8 food-bound ${task8FoodBoundLimit}`,
   );
   assertMaterials(sim);
 });
@@ -1837,10 +1891,12 @@ test("the war planner leaves colony-ship supplies in the port when mobilizing", 
     port.inventory[r] = 0;
   }
   // Colony floors (metal 220 / fuel 100 / food 140) plus exactly 0.5 units of
-  // scaled supply above them. Task 8 leaner upkeep (20 food / 10 fuel /
-  // 20 metal per year over the 15y horizon): food 140+0.5*300, fuel
-  // 100+0.5*150, metal 220+0.5*(100+20*15) (was 140+750 / 100+187.5 /
-  // 220+425 under the old 100/25/50 upkeep).
+  // scaled supply above them. Task 9 upkeep (5 food / 5 fuel / 20 metal per
+  // year over the 15y horizon) loosens the food/fuel bounds on these stocks
+  // to (290-140)/75=2.0 and (175-100)/75=1.0, but the metal bound
+  // (420-220)/(100+20*15)=0.5 still binds, so the planner still equips
+  // exactly 0.5 (Task 8's 20/10/20 math bound food/fuel/metal at
+  // 0.5/0.5/0.5 on the same stocks).
   port.inventory.food = 290;
   port.inventory.fuel = 175;
   port.inventory.metal = 420;
@@ -1876,9 +1932,12 @@ test("reserveFlooredAdditionalTroops deducts the existing garrison's horizon upk
     port.inventory[r] = 0;
   }
   // Total bound 0.9 troops (existing 0.4 + additional 0.5) over the floors.
-  // Task 8 leaner upkeep (20/10/20 over 15y): food 140+0.9*300, fuel
-  // 100+0.9*150, metal 220+0.4*300+0.5*400 (was 140+0.9*1500 / 100+0.9*375 /
-  // 220+0.4*750+0.5*850 under the old 100/25/50 upkeep).
+  // Task 9 upkeep (5/5/20 over 15y) loosens the food/fuel bounds on these
+  // stocks — food (410-140-0.4*75)/75=3.2 additional, fuel
+  // (235-100-0.4*75)/75=1.4 — but the metal bound
+  // (540-220-0.4*300)/(100+20*15)=0.5 still binds exactly as under Task 8's
+  // 20/10/20 math (food 140+0.9*300, fuel 100+0.9*150, metal
+  // 220+0.4*300+0.5*400).
   port.inventory.food = 410;
   port.inventory.fuel = 235;
   port.inventory.metal = 540;
@@ -1906,6 +1965,8 @@ test("repeated planner reviews never equip past the floor-adjusted total bound",
   // upkeep (food 140+0.8*1500, fuel 100+0.8*375, metal 220+0.3*750+0.5*850).
   // Task 8 leaner upkeep (20/10/20) raises the initial bound to 1.7; the
   // assertions below are bound-relative, so the fixture is unchanged.
+  // Task 9 (5/5/20) loosens only the food/fuel bounds further — the metal
+  // bound that sets the initial 1.7 total is unchanged, so this still holds.
   port.inventory.food = 1340;
   port.inventory.fuel = 400;
   port.inventory.metal = 870;
@@ -1951,9 +2012,10 @@ test("an invaded port equips defenders even at or below colony floors", () => {
     port.inventory[r] = 0;
   }
   // Every stock below its colony floor (food 140 / fuel 100 / metal 220), so
-  // the guarded planner increment is zero; the bare supply limit is the
-  // food-bound 100/(20*15) = 0.333 at Task 8 leaner upkeep (was
-  // 100/(100*15) = 0.0667 under the old 100/yr food upkeep).
+  // the guarded planner increment is zero. The bare supply limit was the
+  // food-bound 100/(20*15) = 0.333 at Task 8 leaner upkeep; Task 9's
+  // 5 food / 5 fuel upkeep loosens food to 100/75 = 1.333 and fuel to
+  // 50/75 = 0.667, so the metal bound 150/(100+20*15) = 0.375 now binds.
   port.inventory.food = 100;
   port.inventory.fuel = 50;
   port.inventory.metal = 150;
@@ -1965,8 +2027,15 @@ test("an invaded port equips defenders even at or below colony floors", () => {
   reviewWar(sim);
 
   // Fix round 1: defence equipping is exempt from the colony-floor guard.
+  // Task 9: the binding constraint on this fixture is now metal, not food.
   assert.ok(sol.troops > 0, "invaded port equips defenders despite below-floor stocks");
-  near(sol.troops, 100 / (TROOP_FOOD_PER_YEAR * MOBILIZATION_SUPPLY_HORIZON_YEARS), 1e-9);
+  near(
+    sol.troops,
+    150 /
+      (TROOP_EQUIPMENT_METAL_PER_UNIT +
+        TROOP_METAL_PER_YEAR * MOBILIZATION_SUPPLY_HORIZON_YEARS),
+    1e-9,
+  );
   assertMaterials(sim);
 });
 
@@ -1983,8 +2052,9 @@ test("expansion resumes when production is below garrison upkeep (ticked colony 
   // Deliberately lean production: farm/mine/refinery at 30 (Sol richness
   // ~0.66, habitability ~0.96 => ~19 ore/yr refined), below the initial
   // garrison's upkeep draw at the old rates (food 30/yr at 0.3); Task 8
-  // leaner upkeep draws food 6/yr, fuel 3/yr, metal 6/yr at 0.3, so stocks
-  // still ratchet up to the floors, just sooner.
+  // leaner upkeep drew food 6/yr, fuel 3/yr, metal 6/yr at 0.3, and Task 9
+  // draws food 1.5/yr, fuel 1.5/yr, metal 6/yr at 0.3, so stocks still
+  // ratchet up to the floors, sooner still.
   sol.facilities.find((f) => f.kind === "farm")!.production = 30;
   sol.facilities.find((f) => f.kind === "mine")!.production = 30;
   sol.facilities.find((f) => f.kind === "refinery")!.production = 30;

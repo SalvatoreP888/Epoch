@@ -99,6 +99,13 @@ test("sandbox founds alien empires and grants independence with distinct lineage
   assert.ok(relationFor(sim, 0, 1));
 
   tick(sim, 22, observer);
+  // Task 9 retune (measured): leaner troop upkeep lets the planner equip a
+  // ~2.7-unit Sol garrison by year 2222, draining port metal to ~21, below
+  // the freighter's 100kt launch cost. Top up ledger-honestly so this
+  // dispatch tests the independence diversion below, not the planner's draw.
+  const solFreightPort = sol.facilities.find((f) => f.kind === "port")!;
+  solFreightPort.inventory.metal += 500;
+  sim.ledger.initial.metal += 500;
   assert.ok(dispatchShip(sim, sol.id, colony.id, "freighter").ok);
   const freighter = sim.ships.at(-1)!;
   const manifest = { ...freighter.cargo };

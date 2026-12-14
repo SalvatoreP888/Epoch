@@ -1919,6 +1919,15 @@ function researchLabTarget(sim: Simulation) {
     food: 120,
   };
 }
+/**
+ * Fraction of farm carrying capacity (production / per-capita food term)
+ * at which adequate-food population growth fades to zero (Task 9; was 0.9).
+ * At 0.9 the equilibrium food need (1.2 base + 0.9*production) exceeded
+ * typical farm output, so surplus never reached the port and garrisons
+ * starved; at 0.7 the surplus (0.3*production - 1.2) stays positive.
+ */
+export const FOOD_SATURATION_FRACTION = 0.7;
+
 function simulateWorld(
   sim: Simulation,
   star: Star,
@@ -2050,8 +2059,10 @@ function simulateWorld(
   // Task 8 food saturation: carrying capacity from this step's farm output
   // rate (reusing the produced amount, not a second formula) over the
   // per-population food term (base 1.2/yr term ignored), so adequate-food
-  // growth fades to zero at 90% of capacity and ~10% of farm output keeps
-  // flowing to the port instead of being eaten by ever-more civilians.
+  // growth fades to zero at FOOD_SATURATION_FRACTION of capacity. Task 9
+  // lowered that fraction 0.9 -> 0.7: at 0.9 the equilibrium need
+  // (1.2 + 0.9*production) exceeded typical farm output, leaving no surplus
+  // for the port; at 0.7 the surplus (0.3*production - 1.2) stays positive.
   // Zero production means zero capacity and zero growth (no division by 0);
   // the starvation branch below is unchanged.
   const foodProductionRate = dt > 0 ? farmFoodProduced / dt : 0;
@@ -2061,7 +2072,7 @@ function simulateWorld(
     foodCapacity > 0
       ? Math.min(
           1,
-          Math.max(0, 1 - star.population / (foodCapacity * 0.9)),
+          Math.max(0, 1 - star.population / (foodCapacity * FOOD_SATURATION_FRACTION)),
         )
       : 0;
   // Task 2 scale-up: adequate food grows 0.003/yr and starvation falls
