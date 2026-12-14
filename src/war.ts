@@ -96,8 +96,8 @@ export const TROOP_TRANSPORT_FUEL_PER_YEAR = 5;
 
 /** War planner cadence: reviewWar runs this often inside the tick loop, independent of the 12-year autonomy review. */
 export const WAR_REVIEW_INTERVAL_YEARS = 2;
-/** Equipment metal (kt) spent from the port per 1.0 troop-units raised by the planner (in addition to yearly upkeep). */
-export const TROOP_EQUIPMENT_METAL_PER_UNIT = 200;
+/** Equipment metal (kt) spent from the port per 1.0 troop-units raised by the planner (in addition to yearly upkeep). Task 2 scale-up: 100 (was 200). */
+export const TROOP_EQUIPMENT_METAL_PER_UNIT = 100;
 /** Civilians (population units) always left behind when raising troops: a settlement is never fully emptied into its garrison. */
 export const TROOP_CIVILIAN_RESERVE = 0.01;
 /**
@@ -107,13 +107,13 @@ export const TROOP_CIVILIAN_RESERVE = 0.01;
  * refinery output starves and churns equipment metal, so the planner only
  * fields forces the reserves can plausibly sustain.
  */
-export const MOBILIZATION_SUPPLY_HORIZON_YEARS = 50;
-/** Garrison cap as a population fraction in peace (~1%). */
-export const MOBILIZATION_PEACE_FRACTION = 0.01;
-/** Garrison cap fraction at war for a faction with zero militarization. */
-export const MOBILIZATION_WAR_BASE_FRACTION = 0.02;
-/** Hard garrison cap fraction at war, reached at militarization 1. */
-export const MOBILIZATION_MAX_FRACTION = 0.08;
+export const MOBILIZATION_SUPPLY_HORIZON_YEARS = 15;
+/** Garrison cap as a population fraction in peace (~2%; Task 2 scale-up, was ~1%). */
+export const MOBILIZATION_PEACE_FRACTION = 0.02;
+/** Garrison cap fraction at war for a faction with zero militarization (Task 2: 3%, was 2%). */
+export const MOBILIZATION_WAR_BASE_FRACTION = 0.03;
+/** Hard garrison cap fraction at war, reached at militarization 1 (Task 2: 12%, was 8%). */
+export const MOBILIZATION_MAX_FRACTION = 0.12;
 /** Neighbourhood size used to decide whether a system is on a frontier. */
 export const FRONTIER_NEIGHBOUR_COUNT = 5;
 /** Port metal (kt) kept in reserve above a warship hull's cost before the planner builds another hull. */
@@ -132,11 +132,12 @@ export const HOME_DEFENCE_RESERVE_FRACTION = 0.5;
 export const MIN_HOME_DEFENCE_RESERVE = 0.01;
 /**
  * Population floor for an invasion staging port: the planner never embarks a
- * settlement below the population it needs to crew a colony vessel (0.2
- * settlers + the 0.01 settlement reserve), so tiny colonies are not
- * cannibalized wave by wave into permanent viability collapse.
+ * settlement below the population it needs to crew a colony vessel (2.0
+ * settlers + the 0.01 settlement reserve; Task 2 scale-up, was 0.21), so
+ * tiny colonies are not cannibalized wave by wave into permanent viability
+ * collapse.
  */
-export const MIN_STAGING_POPULATION = 0.21;
+export const MIN_STAGING_POPULATION = 2.01;
 /** Port food (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */
 export const SUPPLY_ORIGIN_FOOD_RESERVE = 100;
 /** Port fuel (kt) kept in reserve above a freighter's load before the planner sends it as a supply convoy. */

@@ -52,6 +52,7 @@ import {
   MOBILIZATION_PEACE_FRACTION,
   MOBILIZATION_SUPPLY_HORIZON_YEARS,
   MOBILIZATION_WAR_BASE_FRACTION,
+  MIN_STAGING_POPULATION,
   nearestNeighbourSystems,
   reviewWar,
   suppliedTroopLimit,
@@ -713,7 +714,8 @@ test("friendly landing transfers exact survivors, troops and remaining cargo to 
   const enRouteFood = 0.08 * TROOP_FOOD_PER_YEAR * 0.1;
   near(neutral.troops, 0.08);
   // Population grows for the 0.1-year step (farm well stocked), then the ship's people arrive.
-  near(neutral.population, 5 * Math.exp(0.0007 * 0.1) + 0.08 + 0.0004);
+  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007).
+  near(neutral.population, 5 * Math.exp(0.003 * 0.1) + 0.08 + 0.0004);
   const port = portOf(neutral);
   near(port.inventory.food, launchedCargo.food - enRouteFood);
   near(port.inventory.fuel, launchedCargo.fuel);
@@ -820,7 +822,8 @@ test("enemy landing creates and strengthens an invasion without changing ownersh
   near(rival.invasion!.supplies.food, firstCargo.food - 0.1 * TROOP_FOOD_PER_YEAR * 0.1 + secondCargo.food - 0.05 * TROOP_FOOD_PER_YEAR * 0.1);
   near(rival.invasion!.supplies.fuel, firstCargo.fuel + secondCargo.fuel);
   near(rival.invasion!.supplies.metal, firstCargo.metal + secondCargo.metal);
-  near(rival.population, 10 * Math.exp(0.0007 * 0.1) + 0.1 + 0.0004 + 0.05 + 0.0004);
+  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007).
+  near(rival.population, 10 * Math.exp(0.003 * 0.1) + 0.1 + 0.0004 + 0.05 + 0.0004);
   near(rival.troops, 0);
   for (const r of RESOURCES) near(portOf(rival).inventory[r], rivalPortBefore[r]);
   assert.equal(sim.ships.includes(first), false);
@@ -1545,6 +1548,212 @@ test("reviewWar mobilizes to the peace cap and higher war caps on the frontier",
   assertMaterials(war);
 });
 
+// --- Task 2: population and army scale-up ---
+
+test("colony ships carry 2.0 settlers (8.0 with generation-ships) and deduct them from the origin", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  moveNearSol(sim, neutral);
+  sol.population = 20;
+  sol.troops = 0;
+  stockPort(sim, sol, { food: 10000, fuel: 10000, metal: 10000 });
+
+  assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
+  const ship = sim.ships.at(-1)!;
+  assert.equal(ship.kind, "colony");
+  // Task 2 scale-up: base colony passengers are 2.0 (was 0.2); ship.population
+  // is exactly the passengers and launch deducts it from the origin.
+  near(ship.population, 2.0, 1e-9);
+  near(sol.population, 18, 1e-9);
+
+  // Generation ships (Terran research) carry 8.0 (was 0.8).
+  const secondNeutral = sim.stars.find((s) => s.owner < 0 && s !== neutral)!;
+  moveNearSol(sim, secondNeutral);
+  sim.research.completed.push("generation-ships");
+  assert.ok(dispatchShip(sim, sol.id, secondNeutral.id, "colony").ok);
+  const generationShip = sim.ships.at(-1)!;
+  near(generationShip.population, 8.0, 1e-9);
+  near(sol.population, 10, 1e-9);
+  assertMaterials(sim);
+});
+
+test("a 2.0-population origin cannot send a 2.0 colony ship and strand the settlement below its reserve", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  moveNearSol(sim, neutral);
+  sol.population = 2.0;
+  sol.troops = 0;
+  stockPort(sim, sol, { food: 10000, fuel: 10000, metal: 10000 });
+  const shipsBefore = sim.ships.length;
+
+  // Task 2: passengers are 2.0, so the origin needs >= 2.0 + 0.01 reserve.
+  const refused = dispatchShip(sim, sol.id, neutral.id, "colony");
+  assert.equal(refused.ok, false, refused.message);
+  assert.equal(sim.ships.length, shipsBefore);
+  near(sol.population, 2.0, 0);
+
+  // Exactly at the floor it launches and leaves precisely the reserve behind.
+  sol.population = 2.01;
+  assert.ok(dispatchShip(sim, sol.id, neutral.id, "colony").ok);
+  near(sim.ships.at(-1)!.population, 2.0, 1e-9);
+  near(sol.population, 0.01, 1e-9);
+  assertMaterials(sim);
+});
+
+test("adequate-food growth is 0.003/yr and starvation decline is -0.003/yr", () => {
+  const grown = createSimulation();
+  grown.nextAutonomy = Infinity;
+  grown.nextWarReview = Infinity;
+  const sol = grown.stars[0];
+  emptyStar(grown, sol);
+  sol.population = 5;
+  sol.troops = 0;
+  const farm = sol.facilities.find((f) => f.kind === "farm")!;
+  farm.inventory.food = 100000;
+  grown.ledger.initial.food += 100000;
+
+  tick(grown, 100);
+
+  // Task 2 scale-up: adequate-food growth is now 0.003/yr (was 0.0007) — over
+  // 100 years the increment is more than 3x the old increment.
+  near(sol.population, 5 * Math.exp(0.003 * 100), 1e-6);
+  assert.ok(
+    sol.population - 5 > 3 * (5 * Math.exp(0.0007 * 100) - 5),
+    "100y adequate-food growth increment exceeds 3x the old rate's increment",
+  );
+  assertMaterials(grown);
+
+  const starving = createSimulation();
+  starving.nextAutonomy = Infinity;
+  starving.nextWarReview = Infinity;
+  const hungry = starving.stars[0];
+  emptyStar(starving, hungry);
+  hungry.population = 5;
+  hungry.troops = 0;
+
+  tick(starving, 10);
+
+  // Task 2 scale-up: starvation decline is now -0.003/yr (was -0.006).
+  near(hungry.population, 5 * Math.exp(-0.003 * 10), 1e-6);
+  assertMaterials(starving);
+});
+
+test("scaled mobilization equips over 3x the troops on identical stocks (15y horizon, 100kt equipment)", () => {
+  assert.equal(MOBILIZATION_SUPPLY_HORIZON_YEARS, 15);
+  assert.equal(TROOP_EQUIPMENT_METAL_PER_UNIT, 100);
+
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.population = 10;
+  sol.troops = 0;
+  const port = portOf(sol);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  // Stocks that equip exactly 0.3 units under the scaled math:
+  // metal 0.3*(100 + 50*15)=255, food 0.3*100*15=450, fuel 0.3*25*15=112.5.
+  port.inventory.metal = 255;
+  port.inventory.food = 450;
+  port.inventory.fuel = 112.5;
+  sim.ledger.initial.metal += 255;
+  sim.ledger.initial.food += 450;
+  sim.ledger.initial.fuel += 112.5;
+
+  // The old math (200kt equipment, 50y horizon) equips only 0.09 on these stocks.
+  const oldLimit = Math.min(450 / (100 * 50), 112.5 / (25 * 50), 255 / (200 + 50 * 50));
+  near(oldLimit, 0.09, 1e-9);
+  assert.ok(
+    suppliedTroopLimit(sim, sol) >= 3 * oldLimit,
+    `scaled supply limit ${suppliedTroopLimit(sim, sol)} must be >=3x the old ${oldLimit}`,
+  );
+  near(suppliedTroopLimit(sim, sol), 0.3, 1e-9);
+  assert.ok(equipTroops(sim, sol, 0.5).ok);
+  near(sol.troops, 0.3, 1e-9);
+  assertMaterials(sim);
+});
+
+test("mobilization caps scale to 2% peace and 12% frontier war at militarization 1", () => {
+  assert.equal(MOBILIZATION_PEACE_FRACTION, 0.02);
+  assert.equal(MOBILIZATION_WAR_BASE_FRACTION, 0.03);
+  assert.equal(MOBILIZATION_MAX_FRACTION, 0.12);
+  // Derived floor: a staging port must retain a viable colony (2.0 settlers + 0.01 reserve).
+  assert.equal(MIN_STAGING_POPULATION, 2.01);
+
+  const peace = createSimulation();
+  peace.nextAutonomy = Infinity;
+  assert.equal(garrisonCapFraction(peace, peace.factions[0], peace.stars[0]), 0.02);
+
+  const makeWar = (militarization: number, frontier: boolean) => {
+    const sim = createSimulation();
+    sim.nextAutonomy = Infinity;
+    const sol = sim.stars[0];
+    const rival = sim.stars[1];
+    if (frontier) moveNearSol(sim, rival);
+    else {
+      rival.x = sol.x + 100;
+      rival.y = sol.y;
+    }
+    assert.ok(intervene(sim, rival.id, "seed").ok);
+    const relation = relationFor(sim, 0, rival.owner)!;
+    relation.status = "war";
+    relation.sinceYear = sim.year;
+    sim.factions[0].militarization = militarization;
+    return { sim, sol };
+  };
+
+  const maxed = makeWar(1, true);
+  near(garrisonCapFraction(maxed.sim, maxed.sim.factions[0], maxed.sol), 0.12, 1e-9);
+  const base = makeWar(0, true);
+  near(garrisonCapFraction(base.sim, base.sim.factions[0], base.sol), 0.03, 1e-9);
+  // Rear world of a belligerent: a quarter of the way from peace to the war
+  // cap (unchanged interpolation semantics, new endpoints).
+  const rear = makeWar(1, false);
+  near(garrisonCapFraction(rear.sim, rear.sim.factions[0], rear.sol), 0.02 + (0.12 - 0.02) * 0.25, 1e-9);
+});
+
+test("the war planner leaves colony-ship supplies in the port when mobilizing", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  sol.population = 100;
+  sol.troops = 0;
+  const port = portOf(sol);
+  for (const r of RESOURCES) {
+    sim.ledger.consumed[r] += port.inventory[r];
+    port.inventory[r] = 0;
+  }
+  // Colony floors (metal 220 / fuel 100 / food 140) plus exactly 0.5 units of
+  // scaled supply above them: food 140+750, fuel 100+187.5, metal 220+425.
+  port.inventory.food = 890;
+  port.inventory.fuel = 287.5;
+  port.inventory.metal = 645;
+  sim.ledger.initial.food += 890;
+  sim.ledger.initial.fuel += 287.5;
+  sim.ledger.initial.metal += 645;
+  // Direct equipping (no planner reserve) would raise ~0.593 on these stocks.
+  assert.ok(suppliedTroopLimit(sim, sol) > 0.5);
+
+  reviewWar(sim);
+
+  // The planner equips only from the surplus above the colony floors, so the
+  // port can still launch a colony ship afterwards. Without this guard the
+  // 15-year horizon equilibrium (troops burn ~1/15 of stocks per year) holds
+  // every port below the fuel floor forever and expansion stalls.
+  near(sol.troops, 0.5, 1e-9);
+  assert.ok(port.inventory.metal >= 220, `metal reserve kept: ${port.inventory.metal}`);
+  assert.ok(port.inventory.fuel >= 100, `fuel reserve kept: ${port.inventory.fuel}`);
+  assert.ok(port.inventory.food >= 140, `food reserve kept: ${port.inventory.food}`);
+  assertMaterials(sim);
+});
+
 test("the invasion planner never embarks a settlement below colony-viable population", () => {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
@@ -1555,7 +1764,8 @@ test("the invasion planner never embarks a settlement below colony-viable popula
   const relation = relationFor(sim, 0, rival.owner)!;
   relation.status = "war";
   relation.sinceYear = sim.year;
-  // A tiny colony garrison: embarking waves would drain it under 0.21 people.
+  // A tiny colony garrison: embarking waves would drain it under 2.01 people
+  // (Task 2 scale-up: 2.0 settlers + 0.01 reserve; was 0.21).
   sol.population = 0.2;
   sol.troops = 0.05;
   stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });

@@ -67,13 +67,27 @@ function firstTrade() {
   assert.ok(dispatchShip(sim, ashen.id, secondPort.id, "colony").ok);
   for (const ship of sim.ships) ship.progress = 1 - 0.05 / ship.totalYears;
   tick(sim, 0.1);
-  port(terran).inventory.food = 550;
+  // Task 2 scale-up: scaled mobilization (15y horizon, 2%/12% caps) fields
+  // far larger garrisons, and lab stockpile hauls drain the rest, so the
+  // fixture surpluses are retuned (measured) to keep reciprocal differences
+  // alive until the first exchange launches at the second autonomy review
+  // and the partner can still pay on arrival a voyage later. The seeded
+  // Ashen garrison is stood down and its lab pre-stocked at the default
+  // target so one-time drains do not starve the exchange floors.
+  port(terran).inventory.food = 438;
+  port(terran).inventory.fuel = 800;
   // Deep reciprocal surpluses: with real garrisons eating port stocks every
   // tick (and colony launches to fund), merely adequate stockpiles are gone
   // before the first exchange can launch. Terran metal for Ashen food.
-  port(terran).inventory.metal = 2600;
+  port(terran).inventory.metal = 2500;
+  ashen.troops = 0;
   port(ashen).inventory.food = 3000;
-  port(ashen).inventory.metal = 1200;
+  port(ashen).inventory.fuel = 160;
+  port(ashen).inventory.metal = 300;
+  const ashenLab = ashen.facilities.find((facility) => facility.kind === "lab")!;
+  ashenLab.inventory.metal = 120;
+  ashenLab.inventory.fuel = 60;
+  ashenLab.inventory.food = 120;
   sim.ledger = { initial: materialTotals(sim), produced: emptyCargo(), consumed: emptyCargo() };
   while (sim.year < 2260) {
     tick(sim, 12, observer);
@@ -255,18 +269,22 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
 
   // No timer truce: the old age/battles rule would have ended the war by the
   // next review after the third battle. It instead fights on past the third
-  // battle (a fourth follows) and ends only when a side is exhausted.
+  // battle and ends only when a side is exhausted.
   // Galaxy-scaling mining tree (Task 1) shortened this timeline: lab
   // stockpile targets drain Terran ports, Ashen captures Terran colonies, and
   // Terran exhaustion forces the armistice at ~48 years (measured), where the
   // war previously persisted past 60 years with both sides fieldable.
+  // Task 2 scale-up measured timeline: the third battle lands at +46y with
+  // Terran troops at the fieldable floor; the war is still live at that
+  // review and the next (no battle-count rule), and exhaustion forces the
+  // armistice at +50y. Assertions below step in 2y reviews to that moment.
   const warSince = relation.sinceYear;
-  while (relation.status === "war" && relation.battles < 3) tick(sim, 12, observer);
-  assert.equal(relation.status, "war");
+  while (relation.status === "war" && relation.battles < 3) tick(sim, 2, observer);
+  assert.equal(relation.status, "war", "war persists at the third battle — no timer truce");
   assert.ok(relation.battles >= 3, `battles=${relation.battles}`);
-  tick(sim, 12, observer);
-  assert.equal(relation.status, "war", "war persists past the third battle — no timer truce");
   assert.ok(sim.year - warSince >= 24);
+  tick(sim, 2, observer);
+  assert.equal(relation.status, "war", "war persists past the third battle — no timer truce");
 
   // Exhaustion is the only way out: drain the Ashen side of troops, hulls,
   // ships, and every stocked/producing facility, then repeated two-year

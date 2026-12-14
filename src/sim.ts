@@ -78,8 +78,11 @@ import {
   SUPPLY_ORIGIN_FOOD_RESERVE,
   SUPPLY_ORIGIN_FUEL_RESERVE,
   SUPPLY_ORIGIN_METAL_RESERVE,
+  MOBILIZATION_SUPPLY_HORIZON_YEARS,
+  TROOP_EQUIPMENT_METAL_PER_UNIT,
   TROOP_FUEL_PER_YEAR,
   TROOP_FOOD_PER_YEAR,
+  TROOP_METAL_PER_YEAR,
   troopTransportCargo,
   TROOP_TRANSPORT_CAPACITY,
   WAR_REVIEW_INTERVAL_YEARS,
@@ -1132,9 +1135,11 @@ const populationReserve = 0.01;
 
 function passengersFor(sim: Simulation, owner: number, kind: ShipKind) {
   if (kind !== "colony") return crossingCrew;
+  // Task 2 scale-up: 2.0M settlers per colony ship (8.0M on generation
+  // ships); was 0.2 / 0.8. Dispatch still reserves 0.01 at the origin.
   return owner === 0 && sim.research.completed.includes("generation-ships")
-    ? 0.8
-    : 0.2;
+    ? 8.0
+    : 2.0;
 }
 
 function operatingPort(star: Star | undefined) {
@@ -1866,8 +1871,10 @@ function simulateWorld(
     (complete("closed-cycle") ? 0.7 : 1);
   const ate = consume(sim, farm.inventory, "food", foodNeeded);
   const adequate = ate + 1e-8 >= foodNeeded;
+  // Task 2 scale-up: adequate food grows 0.003/yr and starvation falls
+  // 0.003/yr (was +0.0007 / -0.006); the posthuman x2 is unchanged.
   star.population *= Math.exp(
-    (adequate ? 0.0007 : -0.006) * dt * (complete("posthuman") ? 2 : 1),
+    (adequate ? 0.003 : -0.003) * dt * (complete("posthuman") ? 2 : 1),
   );
   // Stationed troops then draw their own food/fuel/metal from the port;
   // any shortfall starves soldiers out of both troops and population.
@@ -3046,7 +3053,25 @@ export function reviewWar(sim: Simulation) {
         Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
       );
       const wanted = cap - current;
-      if (wanted > 1e-12) equipTroops(sim, star, wanted);
+      if (wanted > 1e-12) {
+        // Planner stockpile guard: mobilization spends only the surplus above
+        // a colony ship's supplies. Topping every port up to its 15-year
+        // supply limit would burn ~1/15 of stocks per year in upkeep and hold
+        // ports below the colony-launch floors (fuel 100 kt) forever,
+        // stalling expansion; direct equipTroops calls are unaffected.
+        const terminal = site.terminal;
+        const horizon = MOBILIZATION_SUPPLY_HORIZON_YEARS;
+        const surplusLimit = Math.min(
+          Math.max(0, terminal.inventory.food - shipSupplies.colony.food)
+            / (TROOP_FOOD_PER_YEAR * horizon),
+          Math.max(0, terminal.inventory.fuel - shipSupplies.colony.fuel)
+            / (TROOP_FUEL_PER_YEAR * horizon),
+          Math.max(0, terminal.inventory.metal - shipSupplies.colony.metal)
+            / (TROOP_EQUIPMENT_METAL_PER_UNIT + TROOP_METAL_PER_YEAR * horizon),
+        );
+        const affordable = Math.min(wanted, surplusLimit);
+        if (affordable > 1e-12) equipTroops(sim, star, affordable);
+      }
       if (
         factionThreatened
         && isFrontierStar(sim, star)

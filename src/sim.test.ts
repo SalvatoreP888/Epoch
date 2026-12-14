@@ -93,7 +93,8 @@ function assertMaterials(sim: Simulation) {
   ship.totalYears = 0.1;
   tick(sim, 0.1);
   assert.equal(neutral.owner, 0);
-  assert.equal(neutral.population, 0.2);
+  // Task 2 scale-up: colony ships now land 2.0 settlers (was 0.2).
+  assert.equal(neutral.population, 2.0);
   assertMaterials(sim);
   // A colony already claimed by the same faction accepts the arriving settlers.
   const target = sim.stars.find((s) => s.owner < 0)!;
@@ -104,10 +105,12 @@ function assertMaterials(sim: Simulation) {
   first.totalYears = following.totalYears = 0.1;
   tick(sim, 0.1);
   assert.ok(!sim.ships.includes(following));
-  assert.equal(target.population, 0.4);
+  // Task 2 scale-up: two colony ships land 2.0 settlers each (was 0.4 total).
+  assert.equal(target.population, 4.0);
   assertMaterials(sim);
-  // Too-small settlements cannot duplicate inhabitants to crew a new vessel.
-  neutral.population = 0.2;
+  // Too-small settlements cannot duplicate inhabitants to crew a new vessel
+  // (Task 2: the floor is now 2.0 passengers + 0.01 reserve, so 2.0 refuses).
+  neutral.population = 2.0;
   const other = sim.stars.find((s) => s.owner < 0)!;
   assert.equal(dispatchShip(sim, neutral.id, other.id, "colony").ok, false);
 }
@@ -165,7 +168,10 @@ function assertMaterials(sim: Simulation) {
   // techs and lab stockpiles claim more port metal, so settlement runs a
   // little later (23 systems at the old 150y mark, 26 by 300y). Same property:
   // civilizations keep settling new systems over the long run.
-  tick(sim, 300, { autoPropulsion: true });
+  // Task 2 scale-up: bigger garrisons burn more port stock and colonies are
+  // founded by 2.0 settlers, so settlement runs slower (measured: 16 systems
+  // by year 3200, 24 by 3500, 34 by 4100). Final tick extended 300y -> 900y.
+  tick(sim, 900, { autoPropulsion: true });
   assertMaterials(sim);
   assert.ok(
     sim.factions.some((faction) => faction.founding?.parentId === 0),
