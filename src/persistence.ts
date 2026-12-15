@@ -24,6 +24,8 @@ function saveStar(star: Star, seed: number): Star | string {
     star.population ||
     star.troops ||
     star.warships ||
+    star.fleetHealth ||
+    star.fortifications ||
     star.salvageMetal ||
     star.invasion ||
     star.defense ||

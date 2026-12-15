@@ -68,6 +68,30 @@ export const DEFENSE_METAL_PER_POINT = 2;
 /** Maximum orbital-defence points one world can repair/build per year. */
 export const DEFENSE_REPAIR_PER_YEAR = 5;
 
+/**
+ * Task 11 constants. The colony metal floor (220 kt, the metal a colony
+ * ship carries) is the reserve fleet repair and fortification building
+ * never spend below. Fleet repair costs 1 kt per health point, up to
+ * `FLEET_REPAIR_PER_YEAR` points/yr. Ground fortifications cap at 200
+ * points, build at `FORTIFICATION_BUILD_PER_YEAR` points/yr for
+ * `DEFENSE_METAL_PER_POINT` kt each, multiply defender effectiveness by
+ * `(1 + fortifications / FORTIFICATION_CAP)`, and erode under siege by
+ * `FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR` points per pre-battle
+ * invader troop-unit per year. Harsh terrain adds
+ * `(1 - habitability) * TERRAIN_DEFENDER_BONUS` to the defender
+ * multiplier, multiplicatively with the fortification factor.
+ */
+export const COLONY_METAL_FLOOR = 220;
+export const FLEET_REPAIR_PER_YEAR = 20;
+export const FORTIFICATION_CAP = 200;
+export const FORTIFICATION_BUILD_PER_YEAR = 5;
+export const TERRAIN_DEFENDER_BONUS = 0.5;
+export const FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR = 0.5;
+/** Survivor-damage scale for a surviving orbital attacker (health points at even odds). */
+export const ORBITAL_SURVIVOR_DAMAGE_MAX = 60;
+/** A surviving attacker always keeps at least this much hull health. */
+export const ORBITAL_SURVIVOR_MIN_HEALTH = 5;
+
 /** Metal (kt) spent from the port stockpile to build one stationed warship hull. */
 export const WARSHIP_METAL_COST = 190;
 /** Fuel (kt) spent from the port stockpile to build one stationed warship hull. */
@@ -948,6 +972,65 @@ export function stationedHulls(star: Star): number {
 }
 
 /**
+ * Total health points of the stationed fleet (100 per full hull), read
+ * lazily and clamped into the invariant range
+ * `[(hulls-1)*100, hulls*100]`: missing/non-finite values and values
+ * at/above the top read as a full fleet, an under-floor positive value
+ * clamps up to the floor (e.g. a damaged hull stationing into a
+ * damaged fleet), and a consistent damaged fleet reads as-is. The one
+ * extra rule: zero with hulls present reads full — zero is the
+ * creation default every untracked `warships` assignment starts from,
+ * and a genuine zero-health fleet has zero hulls, so the count wins.
+ * Pure read: mutating nothing, so round-trip equality is untouched.
+ */
+export function stationedFleetHealth(star: Star): number {
+  if (!star) return 0;
+  const hulls = stationedHulls(star);
+  if (hulls <= 0) return 0;
+  const raw = star.fleetHealth;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return hulls * 100;
+  if (raw >= hulls * 100) return hulls * 100;
+  return Math.max(raw, (hulls - 1) * 100);
+}
+
+/**
+ * Materialize `fleetHealth` from the lazy read so the stored fields
+ * satisfy the invariant `((hulls-1)*100, hulls*100]` (or 0 with no
+ * hulls). Called at mutation sites after both fields are adjusted;
+ * consistent states are unchanged by it.
+ */
+export function syncFleetHealth(star: Star): number {
+  if (!star) return 0;
+  star.warships = stationedHulls(star);
+  star.fleetHealth = stationedFleetHealth(star);
+  return star.fleetHealth;
+}
+
+/** Sanitized ground-fortification points: finite, clamped to `[0, FORTIFICATION_CAP]`. */
+export function sanitizedFortifications(star: Star): number {
+  if (!star) return 0;
+  const raw = star.fortifications;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+  return Math.min(FORTIFICATION_CAP, Math.max(0, raw));
+}
+
+/**
+ * Ground-defender effectiveness multiplier: harsh terrain
+ * (`1 + (1 - habitability) * TERRAIN_DEFENDER_BONUS`, up to +50% on a
+ * lifeless world) times the fortification factor
+ * `(1 + fortifications / FORTIFICATION_CAP)`, up to x2 at the cap.
+ * Multiplicative by construction; both factors are 1 on a mild,
+ * unfortified world.
+ */
+export function groundDefenderMultiplier(star: Star): number {
+  if (!star) return 1;
+  const habitability = Math.min(1, Math.max(0, finiteOrZero(star.habitability)));
+  const terrainFactor = 1 + (1 - habitability) * TERRAIN_DEFENDER_BONUS;
+  const fortFactor = 1 + sanitizedFortifications(star) / FORTIFICATION_CAP;
+  return terrainFactor * fortFactor;
+}
+
+/**
  * Build one warship hull in orbit, paid for from the port stockpile:
  * exactly `WARSHIP_METAL_COST` metal and `WARSHIP_FUEL_COST` fuel leave
  * the port (recorded in the ledger) and `star.warships` grows by one.
@@ -970,7 +1053,10 @@ export function buildWarship(sim: Simulation, star: Star): ActionResult {
     };
   consumeFrom(sim, port.inventory, "metal", WARSHIP_METAL_COST);
   consumeFrom(sim, port.inventory, "fuel", WARSHIP_FUEL_COST);
+  const healthBefore = stationedFleetHealth(star);
   star.warships = stationedHulls(star) + 1;
+  star.fleetHealth = healthBefore + 100;
+  syncFleetHealth(star);
   return {
     ok: true,
     message: `Built one warship hull in orbit at ${star.name} (${star.warships} stationed).`,
@@ -1005,7 +1091,7 @@ export function requiredEscortsForInvasion(
   const defensePoints = Math.max(0, finiteOrZero(target.defense));
   if (defenderHulls <= 0 && defensePoints <= ORBITAL_BLOCKADE_THRESHOLD) return 0;
   const requiredPower =
-    defenderHulls * ORBITAL_HULL_STRENGTH * warshipTechFactor(sim, target.owner) +
+    stationedFleetHealth(target) * warshipTechFactor(sim, target.owner) +
     defensePoints;
   const attackerHullPower = ORBITAL_HULL_STRENGTH * warshipTechFactor(sim, attackerFactionId);
   const required = Math.ceil(requiredPower / attackerHullPower) + 1;
@@ -1036,6 +1122,8 @@ export interface OrbitalBattleResult {
   attackerSalvageMetal: number;
   /** Metal (kt) scavenged from destroyed defender hulls into the target pool. */
   defenderSalvageMetal: number;
+  /** Attacker hull health after the battle (0 when destroyed; the arriving health when no battle ran). */
+  attackerHealthAfter: number;
 }
 
 const noOrbitalBattle: OrbitalBattleResult = {
@@ -1044,6 +1132,7 @@ const noOrbitalBattle: OrbitalBattleResult = {
   orbitalDamage: 0,
   attackerSalvageMetal: 0,
   defenderSalvageMetal: 0,
+  attackerHealthAfter: 100,
 };
 
 /**
@@ -1055,23 +1144,34 @@ const noOrbitalBattle: OrbitalBattleResult = {
  * Strengths: each hull contributes `ORBITAL_HULL_STRENGTH` (100) times
  * its owner's tech factor (Terran kinetic fleets 2.2, otherwise 1.25).
  * The attacker power is rolled once with the seeded stream
- * (`0.85 + rnd() * 0.5`, the original battle roll); defender power is
- * its hulls' strength plus its current defence points.
+ * (`0.85 + rnd() * 0.5`, the original battle roll) and scaled by
+ * `arrivingHealth / 100` (default 100, i.e. unscaled); defender power
+ * is the stationed fleet's total health (`stationedFleetHealth`, 100
+ * per full hull) times the defender factor plus its current defence
+ * points.
  *
- * Attrition is mutual and discrete in whole hulls: attacker damage
- * destroys defender hulls at `100 * defenderFactor` damage each, and
- * only once every defender hull is destroyed does any remaining
- * overflow damage destroy orbital points one-for-one (floored at zero
- * defence) — while hulls survive, the remainder is discarded (partial
- * damage to the next hull is not tracked); defender damage destroys
- * attacker hulls at `100 * attackerFactor` each. Destroyed defender
- * hulls decrement
- * `target.warships`; the caller accounts for destroyed attacker hulls
- * (its ships and their cargo). Defence damage persists in
- * `target.defense` and is rebuilt only by metal spending. Every hull
- * destroyed on either side salvages 40% of its build metal into the
- * target star's pool (un-consumed in the ledger); the caller accounts
- * for attacker hulls but must not re-credit their salvage.
+ * Defender damage is dealt in health points:
+ * `damage = attackerPower / defenderFactor`. Hulls lost are
+ * `before - ceil(max(0, healthBefore - damage) / 100)`, damage past
+ * the fleet's total health overflows to orbital points at the same
+ * rate (`excess * defenderFactor`) only once every hull is gone, and
+ * the surviving fleet's remaining health persists in
+ * `target.fleetHealth` with `target.warships` set to the surviving
+ * hull count. For a full-health fleet this is arithmetically the old
+ * whole-hull formula (`floor(attackerPower / (100 * defenderFactor))`
+ * hulls, overflow `attackerPower - hulls * 100 * defenderFactor`):
+ * the new remainder that used to be discarded now stays as damaged
+ * health instead. Defender damage destroys attacker hulls at
+ * `100 * attackerFactor` each; a surviving attacker (production
+ * calls arrive one ship at a time) takes
+ * `(defenderPower / max(1, attackerPower + defenderPower)) * 60`
+ * health damage capped so at least 5 health remains, reported as
+ * `attackerHealthAfter` (0 when destroyed) for the caller to persist
+ * on the ship. Defence damage persists in `target.defense` and is
+ * rebuilt only by metal spending. Every hull destroyed on either
+ * side salvages 40% of its build metal into the target star's pool
+ * (un-consumed in the ledger); the caller accounts for attacker
+ * hulls but must not re-credit their salvage.
  *
  * Counts exactly one battle: `relation.battles` and `sim.conflicts`
  * each rise by one per call with arriving hulls (once per arriving ship).
@@ -1081,8 +1181,13 @@ export function resolveOrbitalBattle(
   target: Star,
   attackerFactionId: number,
   arrivingWarships: number,
+  arrivingHealth: number = 100,
 ): OrbitalBattleResult {
   const arriving = Math.floor(Math.max(0, finiteOrZero(arrivingWarships)));
+  const healthArriving =
+    typeof arrivingHealth === "number" && Number.isFinite(arrivingHealth)
+      ? Math.min(100, Math.max(0, arrivingHealth))
+      : 100;
   if (
     !target ||
     target.destroyed ||
@@ -1092,36 +1197,58 @@ export function resolveOrbitalBattle(
     attackerFactionId < 0 ||
     arriving <= 0
   )
-    return { ...noOrbitalBattle };
+    return { ...noOrbitalBattle, attackerHealthAfter: healthArriving };
 
   const attackerFactor = warshipTechFactor(sim, attackerFactionId);
   const defenderFactor = warshipTechFactor(sim, target.owner);
   const defenderHulls = stationedHulls(target);
+  const healthBefore = stationedFleetHealth(target);
   const pointsBefore = Math.max(0, finiteOrZero(target.defense));
 
   const attackerRoll = 0.85 + seededDraw(sim) * 0.5;
-  const attackerPower = arriving * ORBITAL_HULL_STRENGTH * attackerFactor * attackerRoll;
-  const defenderPower =
-    defenderHulls * ORBITAL_HULL_STRENGTH * defenderFactor + pointsBefore;
+  const attackerPower =
+    arriving *
+    ORBITAL_HULL_STRENGTH *
+    attackerFactor *
+    attackerRoll *
+    (healthArriving / 100);
+  const defenderPower = healthBefore * defenderFactor + pointsBefore;
 
-  const hullDamageThreshold = ORBITAL_HULL_STRENGTH * defenderFactor;
-  const defenderHullsLost = Math.min(
-    defenderHulls,
-    Math.floor(attackerPower / hullDamageThreshold),
-  );
+  // Damage in defender health points; surviving hulls are the ceil of
+  // what remains. At full health this reproduces the old discrete
+  // hull-loss and overflow amounts exactly (see the doc comment).
+  const damageToDefenders =
+    defenderFactor > 0 ? attackerPower / defenderFactor : 0;
+  const afterHealth = Math.max(0, healthBefore - damageToDefenders);
+  const afterHulls =
+    afterHealth <= 0 ? 0 : Math.ceil(afterHealth / ORBITAL_HULL_STRENGTH);
+  const defenderHullsLost = Math.max(0, defenderHulls - afterHulls);
   // Overflow reaches the orbital guns only once all defender hulls are
-  // destroyed; while any survive, the remainder is discarded.
-  const overflowDamage =
-    defenderHullsLost < defenderHulls
+  // destroyed; while any survive, the remainder stays as fleet damage.
+  const excessDamage = Math.max(0, damageToDefenders - healthBefore);
+  const orbitalDamage =
+    afterHulls > 0
       ? 0
-      : attackerPower - defenderHullsLost * hullDamageThreshold;
-  const orbitalDamage = Math.min(pointsBefore, Math.max(0, overflowDamage));
+      : Math.min(pointsBefore, Math.max(0, excessDamage * defenderFactor));
   const attackerHullsLost = Math.min(
     arriving,
     Math.floor(defenderPower / (ORBITAL_HULL_STRENGTH * attackerFactor)),
   );
+  const attackerHealthAfter =
+    attackerHullsLost >= arriving
+      ? 0
+      : healthArriving -
+        Math.min(
+          (defenderPower / Math.max(1, attackerPower + defenderPower)) *
+            ORBITAL_SURVIVOR_DAMAGE_MAX,
+          Math.max(0, healthArriving - ORBITAL_SURVIVOR_MIN_HEALTH),
+        );
 
-  target.warships = defenderHulls - defenderHullsLost;
+  target.warships = afterHulls;
+  target.fleetHealth =
+    afterHulls === 0
+      ? 0
+      : Math.min(afterHulls * ORBITAL_HULL_STRENGTH, afterHealth);
   target.defense = Math.max(0, pointsBefore - orbitalDamage);
 
   // Wrecks from BOTH sides scavenge once, here at the battle star: 40%
@@ -1143,8 +1270,27 @@ export function resolveOrbitalBattle(
     orbitalDamage,
     attackerSalvageMetal,
     defenderSalvageMetal,
+    attackerHealthAfter,
   };
 }
+
+/** Per-call ground-battle outcome (this tick only; whole-siege totals live on `Invasion`). */
+export interface GroundBattleSummary {
+  defenderLoss: number;
+  invaderLoss: number;
+  collateral: number;
+  /** Equipment salvage (kt) credited this tick from battle casualties. */
+  salvageMetal: number;
+  durationYears: number;
+}
+
+const noGroundBattle = (durationYears: number): GroundBattleSummary => ({
+  defenderLoss: 0,
+  invaderLoss: 0,
+  collateral: 0,
+  salvageMetal: 0,
+  durationYears,
+});
 
 function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): void {
   const port = star.facilities.find((f) => f.kind === "port");
@@ -1174,17 +1320,27 @@ function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): v
  * owner's port recovers it. Battle-loss casualties likewise salvage
  * 25% of their equipment metal; starvation attrition, collateral
  * civilians, clamp excesses and phantom capture excesses salvage
- * nothing.
+ * nothing. Defender effectiveness is multiplied by
+ * `groundDefenderMultiplier` (terrain times fortifications), so
+ * invader battle losses scale with it while defender losses do not.
+ * Fortifications erode by `invadersPreBattle *
+ * FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR * dt` each battle tick
+ * (pre-battle invaders = after upkeep, before losses) and are halved
+ * (floored) by a capture. Battle losses, collateral and equipment
+ * salvage accumulate into the invasion's whole-siege totals
+ * (`casualtiesTaken`, `defenderLossesDealt`, `collateralTaken`,
+ * `salvageRecovered`), cleared when the invasion deletes. Returns
+ * this call's summary; early exits return zeroes.
  * A star with no invasion is untouched.
  */
 export function resolveGroundBattle(
   sim: Simulation,
   star: Star,
   dt: number,
-): void {
-  if (!Number.isFinite(dt) || dt <= 0) return;
+): GroundBattleSummary {
+  if (!Number.isFinite(dt) || dt <= 0) return noGroundBattle(0);
   const invasion = star.invasion;
-  if (!invasion || star.destroyed) return;
+  if (!invasion || star.destroyed) return noGroundBattle(dt);
   clampGarrison(sim, star);
   let invaders = Math.max(0, finiteOrZero(invasion.troops));
   if (
@@ -1194,7 +1350,7 @@ export function resolveGroundBattle(
   ) {
     settleInvasionSupplies(sim, star, invasion.supplies);
     delete star.invasion;
-    return;
+    return noGroundBattle(dt);
   }
   if (invasion.factionId === star.owner || invaders <= 0) {
     // A same-faction invasion is already home (or there is nobody left to
@@ -1202,7 +1358,7 @@ export function resolveGroundBattle(
     // the invasion clears, exactly like a destroyed invasion's leftovers.
     settleInvasionSupplies(sim, star, invasion.supplies);
     delete star.invasion;
-    return;
+    return noGroundBattle(dt);
   }
 
   // Invader upkeep draws only on the invasion's own landed supplies.
@@ -1226,10 +1382,11 @@ export function resolveGroundBattle(
     if (invaders <= 0) {
       settleInvasionSupplies(sim, star, invasion.supplies);
       delete star.invasion;
-      return;
+      return noGroundBattle(dt);
     }
   }
 
+  const invadersPreBattle = invaders;
   const defenders = star.troops;
   const defenderLoss = Math.min(
     defenders,
@@ -1237,7 +1394,10 @@ export function resolveGroundBattle(
   );
   const invaderLoss = Math.min(
     invaders,
-    defenders * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * dt,
+    defenders *
+      GROUND_INVADER_LOSS_PER_DEFENDER_YEAR *
+      dt *
+      groundDefenderMultiplier(star),
   );
   const civilians = Math.max(
     0,
@@ -1260,13 +1420,35 @@ export function resolveGroundBattle(
   // casualty's equipment metal, un-consumed). Starvation attrition above,
   // collateral civilians, the clamp excesses and the phantom capture
   // excess below recover nothing.
-  addSalvage(
+  const salvageMetal = addSalvage(
     sim,
     star,
     (defenderLoss + invaderLoss) *
       TROOP_EQUIPMENT_METAL_PER_UNIT *
       SALVAGE_EQUIPMENT_FRACTION,
   );
+  // Whole-siege totals for the capture report (battle losses only).
+  invasion.casualtiesTaken =
+    Math.max(0, finiteOrZero(invasion.casualtiesTaken)) + invaderLoss;
+  invasion.defenderLossesDealt =
+    Math.max(0, finiteOrZero(invasion.defenderLossesDealt)) + defenderLoss;
+  invasion.collateralTaken =
+    Math.max(0, finiteOrZero(invasion.collateralTaken)) + collateral;
+  invasion.salvageRecovered =
+    Math.max(0, finiteOrZero(invasion.salvageRecovered)) + salvageMetal;
+  // Siege erosion: the landed force grinds the works down every battle tick.
+  star.fortifications = Math.max(
+    0,
+    sanitizedFortifications(star) -
+      invadersPreBattle * FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR * dt,
+  );
+  const summary: GroundBattleSummary = {
+    defenderLoss,
+    invaderLoss,
+    collateral,
+    salvageMetal,
+    durationYears: dt,
+  };
   sim.civilianWarDeaths += collateral;
   if (defenderLoss + invaderLoss > 0) {
     // Sustained ground combat militarizes both armies in proportion to time in battle.
@@ -1278,7 +1460,7 @@ export function resolveGroundBattle(
     // The invasion was destroyed or starved out; its leftover supplies stay on-world.
     settleInvasionSupplies(sim, star, invasion.supplies);
     delete star.invasion;
-    return;
+    return summary;
   }
   if (star.troops <= 0) {
     // Defender collapse: the survivors take the world as the new garrison,
@@ -1304,6 +1486,9 @@ export function resolveGroundBattle(
     addMilitarization(sim, formerOwner, MILITARIZATION_PER_CAPTURE);
     star.owner = capturer;
     star.warships = 0;
+    star.fleetHealth = 0;
+    // The works that survived the siege pass to the new owner, halved.
+    star.fortifications = Math.floor(sanitizedFortifications(star) / 2);
     // Cleared stationed hulls scavenge 40% of build metal each into the
     // pool, which stays on the star for its new owner (un-consumed). The
     // invaders' leftover supplies are NOT salvage: settleInvasionSupplies
@@ -1316,4 +1501,5 @@ export function resolveGroundBattle(
     delete star.invasion;
     settleInvasionSupplies(sim, star, supplies);
   }
+  return summary;
 }

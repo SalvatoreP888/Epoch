@@ -34,7 +34,7 @@ import FlightProfile, { VesselMark } from "./FlightProfile";
 import StellarPortrait from "./StellarPortrait";
 import { eta, playbackEta } from "../observatory/time";
 import { tradeLegNames } from "../diplomacy";
-import { clampedGarrisonTroops, stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
+import { clampedGarrisonTroops, sanitizedFortifications, stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
 
 interface Props {
   sim: Simulation;
@@ -666,6 +666,11 @@ export default function AtlasInspector({
                           "Space defence",
                           `${Math.round(star.defense)} strength`,
                         )}
+                        {sanitizedFortifications(star) > 0 &&
+                          dataRow(
+                            "Fortifications",
+                            `${Math.round(sanitizedFortifications(star))} points`,
+                          )}
                         {garrison > 0 &&
                           dataRow(
                             "Soldier supplies",

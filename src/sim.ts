@@ -48,11 +48,16 @@ import {
   BORDER_PRESSURE_PER_REVIEW,
   buildWarship,
   clampedGarrisonTroops,
+  COLONY_METAL_FLOOR,
   consumeMilitarySupplies,
   consumeTransportSupplies,
   equipTroops,
+  DEFENSE_METAL_PER_POINT,
   EXHAUSTION_REVIEWS_REQUIRED,
   EXHAUSTION_TRUCE_YEARS,
+  FLEET_REPAIR_PER_YEAR,
+  FORTIFICATION_BUILD_PER_YEAR,
+  FORTIFICATION_CAP,
   factionMilitarization,
   fieldableForce,
   type FieldableForce,
@@ -79,6 +84,9 @@ import {
   RIVALRY_MILITARIZATION_EASE_THRESHOLD,
   repairOrbitalDefense,
   requiredEscortsForInvasion,
+  sanitizedFortifications,
+  stationedFleetHealth,
+  syncFleetHealth,
   resolveGroundBattle,
   resolveOrbitalBattle,
   SALVAGE_RECOVERY_PER_YEAR,
@@ -187,6 +195,16 @@ export interface Invasion {
   factionId: number;
   troops: number;
   supplies: Cargo;
+  /** Whole-siege invader battle losses since landing (battle-loss block only). */
+  casualtiesTaken?: number;
+  /** Whole-siege defender battle losses since landing (battle-loss block only). */
+  defenderLossesDealt?: number;
+  /** Whole-siege collateral civilian deaths since landing. */
+  collateralTaken?: number;
+  /** Whole-siege equipment salvage (kt) credited since landing. */
+  salvageRecovered?: number;
+  /** Sim year of the first landing that opened this siege. */
+  landedYear?: number;
 }
 export interface Star {
   id: string;
@@ -203,6 +221,8 @@ export interface Star {
   troops: number;
   /** Stationed warship hulls held in orbit at this system. */
   warships: number;
+  /** Total health points of the stationed hulls (100 per full hull); see stationedFleetHealth. */
+  fleetHealth: number;
   /** Scavenged wreck/equipment metal (kt) pooled at this system; recovered through its port. Counted in materialTotals, never in stocks. */
   salvageMetal: number;
   /** Landed enemy force, present from Task 2 invasions; its troops count in population. */
@@ -215,6 +235,8 @@ export interface Star {
   habitability: number;
   /** Built orbital-defence points. Only metal spending changes them; never free growth. */
   defense: number;
+  /** Ground fortification points (cap 200). Built with port metal; eroded by sieges, halved by capture. */
+  fortifications: number;
   destroyed: boolean;
   worlds: World[];
   receipts: CargoReceipt[];
@@ -802,9 +824,11 @@ export function createUnclaimedSystem(seed: number, data: SurveySystem): Star {
     population: 0,
     troops: 0,
     warships: 0,
+    fleetHealth: 0,
     salvageMetal: 0,
     humanShare: 0,
     defense: 0,
+    fortifications: 0,
     destroyed: false,
     facilities: [],
     haulers: [],
@@ -1086,6 +1110,7 @@ export function createSimulation(seed = 7): Simulation {
       population: home ? 8400 : 0,
       troops: 0,
       warships: 0,
+      fleetHealth: 0,
       salvageMetal: 0,
       humanShare: home ? 1 : 0,
       stocks: emptyCargo(),
@@ -1094,6 +1119,7 @@ export function createSimulation(seed = 7): Simulation {
       richness: 0.65 + rnd(sim) * 1.2,
       habitability: i === 0 ? 0.96 : 0.12 + rnd(sim) * 0.85,
       defense: home ? 125 : 0,
+      fortifications: 0,
       destroyed: false,
       worlds: [],
       receipts: [],
@@ -1402,12 +1428,22 @@ function dispatch(
         message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - available)} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
   }
-  if (useStationedHull) origin.warships = stationedHulls(origin) - 1;
+  let dispatchedHullHealth = 100;
+  if (useStationedHull) {
+    // The best hull leaves: 100 health points leave the stationed pool
+    // (a lone damaged hull takes its damage with it aboard the ship).
+    const healthBefore = stationedFleetHealth(origin);
+    dispatchedHullHealth = Math.min(100, healthBefore);
+    origin.warships = stationedHulls(origin) - 1;
+    origin.fleetHealth = Math.max(0, healthBefore - 100);
+    syncFleetHealth(origin);
+  }
   const ship = launchVessel(sim, origin, destination, port, {
     kind,
     cargo: requirements,
     population: passengers,
   });
+  if (kind === "warship" && useStationedHull) ship.health = dispatchedHullHealth;
   if (kind === "warship" && relation) {
     rememberPorts(relation, origin, destination);
     if (relation.status !== "war")
@@ -2251,8 +2287,56 @@ function simulateWorld(
     star.salvageMetal = salvagePool - recovered;
     port.inventory.metal += recovered;
   }
+  // Fleet repair (Task 11): damaged stationed hulls are patched at
+  // 1 kt of port metal per health point, up to FLEET_REPAIR_PER_YEAR
+  // points/yr, spending only metal above the colony floor. The lazy
+  // health read means untracked full fleets correctly skip this.
+  const fleetHulls = stationedHulls(star);
+  if (fleetHulls > 0) {
+    const health = stationedFleetHealth(star);
+    const missing = fleetHulls * 100 - health;
+    if (missing > 0) {
+      const metalNow = Number.isFinite(port.inventory.metal)
+        ? Math.max(0, port.inventory.metal)
+        : 0;
+      const aboveFloor = Math.max(0, metalNow - COLONY_METAL_FLOOR);
+      const wanted = Math.min(missing, FLEET_REPAIR_PER_YEAR * dt);
+      const paid = consume(
+        sim,
+        port.inventory,
+        "metal",
+        Math.min(wanted, aboveFloor),
+      );
+      if (paid > 0) star.fleetHealth = health + paid;
+    }
+  }
   // Orbital defence is built works: it only grows by spending port metal.
   repairOrbitalDefense(sim, star, dt);
+  // Ground fortifications (Task 11): built beside orbital defence at
+  // DEFENSE_METAL_PER_POINT kt/point, up to the cap at
+  // FORTIFICATION_BUILD_PER_YEAR points/yr, only from port metal above
+  // the colony floor. Every owned port world above the floor builds.
+  {
+    const current = sanitizedFortifications(star);
+    if (current < FORTIFICATION_CAP) {
+      const metalNow = Number.isFinite(port.inventory.metal)
+        ? Math.max(0, port.inventory.metal)
+        : 0;
+      const aboveFloor = Math.max(0, metalNow - COLONY_METAL_FLOOR);
+      const wantedPoints = Math.min(
+        FORTIFICATION_CAP - current,
+        FORTIFICATION_BUILD_PER_YEAR * dt,
+      );
+      const paid = consume(
+        sim,
+        port.inventory,
+        "metal",
+        Math.min(wantedPoints * DEFENSE_METAL_PER_POINT, aboveFloor),
+      );
+      if (paid > 0)
+        star.fortifications = current + paid / DEFENSE_METAL_PER_POINT;
+    }
+  }
   star.stocks = getInventory(star);
 }
 export type CrossingOutcome = "arrived" | "lost";
@@ -2593,7 +2677,16 @@ function arriveTroopTransport(
   const landing = Math.min(embarked, capacity);
   if (landing < embarked) sim.troopsLost += embarked - landing;
   if (!target.invasion)
-    target.invasion = { factionId: ship.owner, troops: 0, supplies: emptyCargo() };
+    target.invasion = {
+      factionId: ship.owner,
+      troops: 0,
+      supplies: emptyCargo(),
+      casualtiesTaken: 0,
+      defenderLossesDealt: 0,
+      collateralTaken: 0,
+      salvageRecovered: 0,
+      landedYear: sim.year,
+    };
   target.invasion.troops = existing + landing;
   for (const r of RESOURCES)
     target.invasion.supplies[r] += Math.max(
@@ -2663,13 +2756,19 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     // hull cannot dock or station at a hostile world either, so it
     // fights, then redirects home; transports arriving later (including
     // later in this same tick) meet whatever defence remains.
-    const battle = resolveOrbitalBattle(sim, target, ship.owner, 1);
+    const battle = resolveOrbitalBattle(sim, target, ship.owner, 1, ship.health);
+    if (battle.attackerHullsLost === 0) ship.health = battle.attackerHealthAfter;
     const orbitalLosses = `${battle.defenderHullsLost} defender hulls and ${Math.round(battle.orbitalDamage)} orbital-defence points destroyed`;
+    const battleReport = `Battle report: attacker hulls lost: ${battle.attackerHullsLost}; defender hulls lost: ${battle.defenderHullsLost}; defence damage: ${Math.round(battle.orbitalDamage)}; salvage credited: ${Math.round(battle.attackerSalvageMetal + battle.defenderSalvageMetal)} kt.`;
+    const survivorHealth =
+      battle.attackerHullsLost === 0
+        ? ` Attacker ship health: ${Math.round(battle.attackerHealthAfter)}%.`
+        : "";
     if (battle.attackerHullsLost > 0) {
       log(
         sim,
         "conflict",
-        `${ship.name} was destroyed in the battle of ${target.name} (${orbitalLosses}). The defenders held.`,
+        `${ship.name} was destroyed in the battle of ${target.name} (${orbitalLosses}). The defenders held. ${battleReport}`,
         target.id,
         "engagement",
       );
@@ -2680,7 +2779,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       log(
         sim,
         "conflict",
-        `${ship.name} survived the battle of ${target.name} (${orbitalLosses}) but was lost without a friendly terminal.`,
+        `${ship.name} survived the battle of ${target.name} (${orbitalLosses}) but was lost without a friendly terminal. ${battleReport}${survivorHealth}`,
         target.id,
         "engagement",
       );
@@ -2696,8 +2795,8 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       sim,
       "conflict",
       suppressed
-        ? `${ship.name} suppressed the defences of ${target.name} in orbit (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world.`
-        : `${ship.name} fought at ${target.name} (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world.`,
+        ? `${ship.name} suppressed the defences of ${target.name} in orbit (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world. ${battleReport}${survivorHealth}`
+        : `${ship.name} fought at ${target.name} (${orbitalLosses}) and is returning to ${home.name}. The defenders still hold the world. ${battleReport}${survivorHealth}`,
       target.id,
       "engagement",
     );
@@ -2763,6 +2862,8 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     target.defense = 15;
     target.troops = 0;
     target.warships = 0;
+    target.fleetHealth = 0;
+    target.fortifications = 0;
     if (target.invasion) {
       for (const r of RESOURCES)
         sim.ledger.consumed[r] += target.invasion.supplies[r];
@@ -2815,8 +2916,18 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     receivePassengers(target, ship);
     // A surviving warship stations in orbit instead of vanishing into
     // its crew. Build-and-launch hulls unload their cargo above; hulls
-    // dispatched from station arrive empty-handed by construction.
-    if (ship.kind === "warship") target.warships = stationedHulls(target) + 1;
+    // dispatched from station arrive empty-handed by construction. A
+    // damaged hull joins the stationed fleet damaged.
+    if (ship.kind === "warship") {
+      const healthBefore = stationedFleetHealth(target);
+      const arrivingHullHealth =
+        typeof ship.health === "number" && Number.isFinite(ship.health)
+          ? Math.min(100, Math.max(0, ship.health))
+          : 100;
+      target.warships = stationedHulls(target) + 1;
+      target.fleetHealth = healthBefore + arrivingHullHealth;
+      syncFleetHealth(target);
+    }
     target.stocks = getInventory(target);
     syncWorlds(target);
     if (ship.kind === "freighter")
@@ -3862,16 +3973,42 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
       const ownerBefore = star.owner;
       const troopsLostBefore = sim.troopsLost;
       const civilianDeathsBefore = sim.civilianWarDeaths;
-      resolveGroundBattle(sim, star, dt);
+      // Snapshot the whole-siege totals before this tick's battle: a
+      // capture deletes the invasion, so the report must add the
+      // returned per-tick summary to these pre-tick values.
+      const siegeBefore = star.invasion
+        ? {
+            casualtiesTaken: Number.isFinite(star.invasion.casualtiesTaken)
+              ? Math.max(0, star.invasion.casualtiesTaken!)
+              : 0,
+            defenderLossesDealt: Number.isFinite(star.invasion.defenderLossesDealt)
+              ? Math.max(0, star.invasion.defenderLossesDealt!)
+              : 0,
+            collateralTaken: Number.isFinite(star.invasion.collateralTaken)
+              ? Math.max(0, star.invasion.collateralTaken!)
+              : 0,
+            salvageRecovered: Number.isFinite(star.invasion.salvageRecovered)
+              ? Math.max(0, star.invasion.salvageRecovered!)
+              : 0,
+            landedYear: Number.isFinite(star.invasion.landedYear)
+              ? star.invasion.landedYear!
+              : undefined,
+          }
+        : undefined;
+      const summary = resolveGroundBattle(sim, star, dt);
       if (star.owner !== ownerBefore && ownerBefore >= 0) {
         // Ownership only changes hands on a garrison collapse inside
         // resolveGroundBattle; chronicling it here keeps the numbers of
         // the final assault (this tick's losses) next to the capture.
         const countLabel = (value: number) => Number(Math.max(0, value).toFixed(2));
+        const siegeYears =
+          siegeBefore?.landedYear !== undefined
+            ? Math.max(0, sim.year - siegeBefore.landedYear)
+            : 0;
         log(
           sim,
           "conflict",
-          `${sim.factions[star.owner].name} captured ${star.name} from ${sim.factions[ownerBefore].name}. The surviving invaders (${countLabel(star.troops)} troops) now garrison the world; the final assault cost ${countLabel(sim.troopsLost - troopsLostBefore)} troops and ${countLabel(sim.civilianWarDeaths - civilianDeathsBefore)} civilians.`,
+          `${sim.factions[star.owner].name} captured ${star.name} from ${sim.factions[ownerBefore].name}. The surviving invaders (${countLabel(star.troops)} troops) now garrison the world; the final assault cost ${countLabel(sim.troopsLost - troopsLostBefore)} troops and ${countLabel(sim.civilianWarDeaths - civilianDeathsBefore)} civilians. Siege totals: invader losses ${countLabel((siegeBefore?.casualtiesTaken ?? 0) + summary.invaderLoss)}; defender losses ${countLabel((siegeBefore?.defenderLossesDealt ?? 0) + summary.defenderLoss)}; civilians ${countLabel((siegeBefore?.collateralTaken ?? 0) + summary.collateral)}; salvage ${countLabel((siegeBefore?.salvageRecovered ?? 0) + summary.salvageMetal)} kt; siege ${countLabel(siegeYears)} years.`,
           star.id,
           "engagement",
         );
@@ -4003,6 +4140,8 @@ export function intervene(
     star.population = 150;
     star.troops = 0;
     star.warships = 0;
+    star.fleetHealth = 0;
+    star.fortifications = 0;
     delete star.invasion;
     // Defensive sink: an unclaimed star organically holds no pool, but a
     // pre-existing one must not survive under the seeded facilities.
@@ -4083,6 +4222,8 @@ export function intervene(
     star.owner = -1;
     star.troops = 0;
     star.warships = 0;
+    star.fleetHealth = 0;
+    star.fortifications = 0;
     delete star.invasion;
     star.population = 0;
     star.humanShare = 0;
@@ -4239,6 +4380,14 @@ export function migrateSimulation(value: unknown): Simulation | null {
     star.warships = Number.isFinite(star.warships)
       ? Math.max(0, Math.floor(star.warships))
       : 0;
+    // Fleet health (Task 11): missing defaults to full hulls, finite
+    // values clamp into [0, warships*100] preserving damaged fleets.
+    star.fleetHealth = Number.isFinite(star.fleetHealth)
+      ? Math.min(star.warships * 100, Math.max(0, star.fleetHealth))
+      : star.warships * 100;
+    star.fortifications = Number.isFinite(star.fortifications)
+      ? Math.max(0, star.fortifications)
+      : 0;
     star.salvageMetal = Number.isFinite(star.salvageMetal) ? Math.max(0, star.salvageMetal) : 0;
     if (star.invasion !== undefined) {
       const invasion = star.invasion;
@@ -4255,6 +4404,21 @@ export function migrateSimulation(value: unknown): Simulation | null {
           invasion.troops,
           Math.max(0, population - star.troops),
         );
+        // Siege totals (Task 11): sanitize only when present, so older
+        // saves keep their optional shape; readers default missing to 0.
+        for (const field of [
+          "casualtiesTaken",
+          "defenderLossesDealt",
+          "collateralTaken",
+          "salvageRecovered",
+        ] as const) {
+          if (invasion[field] !== undefined)
+            invasion[field] = Number.isFinite(invasion[field])
+              ? Math.max(0, invasion[field]!)
+              : 0;
+        }
+        if (invasion.landedYear !== undefined && !Number.isFinite(invasion.landedYear))
+          delete invasion.landedYear;
         for (const r of RESOURCES)
           invasion.supplies[r] = Number.isFinite(invasion.supplies[r])
             ? Math.max(0, invasion.supplies[r])

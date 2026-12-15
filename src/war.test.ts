@@ -3,6 +3,7 @@ import { test } from "node:test";
 import React from "react";
 import { renderToString } from "react-dom/server";
 import WarRoomCard from "./observatory/WarRoom";
+import AtlasInspector from "./atlas/AtlasInspector";
 import {
   BARREN_ORE_PER_AU_PER_YEAR,
   barrenOrePerYear,
@@ -120,6 +121,16 @@ import {
   SALVAGE_EQUIPMENT_FRACTION,
   SALVAGE_METAL_PER_HULL,
   SALVAGE_RECOVERY_PER_YEAR,
+  stationedFleetHealth,
+  syncFleetHealth,
+  FLEET_REPAIR_PER_YEAR,
+  FORTIFICATION_CAP,
+  FORTIFICATION_BUILD_PER_YEAR,
+  COLONY_METAL_FLOOR,
+  groundDefenderMultiplier,
+  sanitizedFortifications,
+  TERRAIN_DEFENDER_BONUS,
+  FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR,
 } from "./war";
 
 function portOf(star: Star) {
@@ -403,7 +414,9 @@ test("ground battle is a no-op without an invasion and deterministic when one is
 
   resolveGroundBattle(sim, sol, 1);
 
-  const invaderLoss = 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  // Task 11 terrain: Sol (habitability 0.96) multiplies invader losses by 1.02.
+  const invaderLoss =
+    0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   const defenderLoss = 0.1 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR;
   const collateral = (invaderLoss + defenderLoss) * GROUND_COLLATERAL_FRACTION;
   near(sol.troops, 0.1 - defenderLoss);
@@ -446,7 +459,8 @@ test("a collapsed garrison lets the invasion capture and station its survivors",
 
   assert.equal(sol.owner, invaderId);
   assert.equal(sol.invasion, undefined);
-  const invaderLoss = 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const invaderLoss =
+    0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   near(sol.troops, 0.1 - invaderLoss);
   // Upkeep is consumed first; only the leftovers enter the captured port
   // (Task 9: food 3-0.5=2.5 and metal 4-2=2; Task 8 left food 1).
@@ -907,7 +921,8 @@ test("an unsupplied invasion attrites before battle losses are struck", () => {
   const attrition = 0.1 * STARVED_TROOP_ATTRITION_PER_YEAR;
   const invadersFed = 0.1 - attrition;
   const defenderLoss = invadersFed * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR;
-  const invaderLoss = 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const invaderLoss =
+    0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   const collateral = (defenderLoss + invaderLoss) * GROUND_COLLATERAL_FRACTION;
   near(sol.invasion!.troops, invadersFed - invaderLoss);
   near(sol.troops, 0.1 - defenderLoss);
@@ -981,7 +996,8 @@ test("capture clamps surviving invaders to the remaining population", () => {
   resolveGroundBattle(sim, sol, 1);
 
   const defenderLoss = 0.01;
-  const invaderLoss = 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const invaderLoss =
+    0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   const remainingInvaders = 0.1 - invaderLoss;
   const populationLeft = 0.05 - defenderLoss - invaderLoss;
   assert.equal(sol.owner, invaderId);
@@ -1235,7 +1251,8 @@ test("ground battle casualties scavenge equipment metal; starvation attrition do
   resolveGroundBattle(sim, sol, 1);
 
   const defenderLoss = 0.1 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR;
-  const invaderLoss = 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const invaderLoss =
+    0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   const expected =
     (defenderLoss + invaderLoss) *
     TROOP_EQUIPMENT_METAL_PER_UNIT *
@@ -1296,7 +1313,8 @@ test("capture scavenges the destroyed stationed hulls into the pool for the new 
   // Battle salvage on this tick's casualties (0.01 defenders + 0.003 invaders)
   // plus 40% of build metal for each of the 3 cleared stationed hulls.
   const battleSalvage =
-    (0.01 + 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR) *
+    (0.01 +
+      0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol)) *
     TROOP_EQUIPMENT_METAL_PER_UNIT *
     SALVAGE_EQUIPMENT_FRACTION;
   const captureSalvage = 3 * SALVAGE_METAL_PER_HULL;
@@ -1634,9 +1652,17 @@ test("blockade turns back reinforcements to an existing beachhead", () => {
   assert.equal(rival.owner, 1);
   assert.equal(rival.invasion?.factionId, 0);
   // One ground-battle step ran first (fully supplied, so only battle losses:
-  // invaders lose 0.05 defenders * 0.3 * 0.1yr = 0.0015, plus upkeep), then
-  // the blockade turned the transport back without reinforcing anything.
-  near(rival.invasion!.troops, 0.05 - 0.05 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * 0.1);
+  // invaders lose 0.05 defenders * 0.3 * 0.1yr times the Task 11 terrain
+  // multiplier of the seeded rival, plus upkeep), then the blockade turned
+  // the transport back without reinforcing anything.
+  near(
+    rival.invasion!.troops,
+    0.05 -
+      0.05 *
+        GROUND_INVADER_LOSS_PER_DEFENDER_YEAR *
+        0.1 *
+        groundDefenderMultiplier(rival),
+  );
   near(rival.invasion!.supplies.food, 1000 - 0.05 * TROOP_FOOD_PER_YEAR * 0.1);
   near(rival.invasion!.supplies.fuel, 1000 - 0.05 * TROOP_FUEL_PER_YEAR * 0.1);
   near(rival.invasion!.supplies.metal, 1000 - 0.05 * TROOP_METAL_PER_YEAR * 0.1);
@@ -1648,7 +1674,10 @@ test("blockade turns back reinforcements to an existing beachhead", () => {
   near(ship.cargo.fuel, launchedCargo.fuel, 0);
   near(
     sim.troopsLost,
-    0.05 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * 0.1 +
+    0.05 *
+      GROUND_INVADER_LOSS_PER_DEFENDER_YEAR *
+      0.1 *
+      groundDefenderMultiplier(rival) +
       0.05 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR * 0.1,
   );
   assertMaterials(sim);
@@ -1698,7 +1727,8 @@ test("ground capture destroys the former owner's stationed hulls", () => {
   assert.equal(sol.owner, invaderId, "garrison collapse captures the world");
   assert.equal(sol.warships, 0, "former owner's stationed hulls do not transfer intact");
   assert.equal(sol.invasion, undefined);
-  const invaderLoss = 0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR;
+  const invaderLoss =
+    0.01 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR * groundDefenderMultiplier(sol);
   near(sol.troops, 0.1 - invaderLoss);
   assert.ok(sol.troops > 0, "survivors garrison the captured world");
   assertMaterials(sim);
@@ -4597,4 +4627,660 @@ test("neighbour-cached garrison/frontier variants match the public helpers", () 
     ),
     garrisonCapFraction(invaded.sim, invaded.sim.factions[0], invaded.sol),
   );
+});
+
+// --- Task 11: damaged fleets, battle reports, fortifications, terrain ---
+
+/** Replica of war.ts seededDraw on a cloned rng value (predicts the attacker roll). */
+function predictedRoll(rng: number): number {
+  let t = rng + 0x6d2b79f5;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+function orbitalFixture() {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  return { sim, rival, defenderId: rival.owner };
+}
+
+test("fleet health tracks build, damaged dispatch, friendly stationing and capture", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  assert.equal(FLEET_REPAIR_PER_YEAR, 20);
+  assert.equal(sol.fleetHealth, 0);
+  assert.equal(stationedFleetHealth(sol), 0);
+
+  stockPort(sim, sol, { metal: 1000, fuel: 500 });
+  assert.ok(buildWarship(sim, sol).ok);
+  assert.equal(sol.warships, 1);
+  assert.equal(sol.fleetHealth, 100);
+  assert.equal(stationedFleetHealth(sol), 100);
+
+  // Untracked direct assignment: the stored 100 is already at the
+  // 2-hull invariant floor, so the lazy read keeps it (spec clamp).
+  sol.warships = 2;
+  assert.equal(stationedFleetHealth(sol), 100);
+  // A consistent damaged fleet reads its damaged health.
+  sol.fleetHealth = 150;
+  assert.equal(stationedFleetHealth(sol), 150);
+  assert.equal(syncFleetHealth(sol), 150);
+
+  // Dispatching a stationed hull removes 100 health points from the pool.
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 1);
+  assert.equal(sol.fleetHealth, 50, "150 - 100 dispatched");
+  const ship = sim.ships.at(-1)!;
+  assert.equal(ship.kind, "warship");
+  near(ship.health, 100, 0, "the full hull is the one dispatched");
+
+  // Dispatching the lone damaged hull carries its damage aboard.
+  sol.fleetHealth = 50;
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  assert.equal(sol.warships, 0);
+  assert.equal(sol.fleetHealth, 0);
+  near(sim.ships.at(-1)!.health, 50, 0);
+
+  // Capture clears both hulls and health.
+  const cap = createSimulation();
+  const capSol = cap.stars[0];
+  const capRival = cap.stars[1];
+  assert.ok(intervene(cap, capRival.id, "seed").ok);
+  capSol.population = 10;
+  capSol.troops = 0.01;
+  capSol.warships = 2;
+  capSol.fleetHealth = 150;
+  capSol.invasion = {
+    factionId: capRival.owner,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  cap.ledger.initial.metal += 1000;
+  cap.ledger.initial.fuel += 1000;
+  cap.ledger.initial.food += 1000;
+  resolveGroundBattle(cap, capSol, 1);
+  assert.equal(capSol.owner, capRival.owner);
+  assert.equal(capSol.warships, 0);
+  assert.equal(capSol.fleetHealth, 0);
+});
+
+test("full-health orbital battle matches the pre-damage formula exactly", () => {
+  const { sim, rival } = orbitalFixture();
+  rival.warships = 2;
+  rival.fleetHealth = 200;
+  rival.defense = 80;
+  sim.research.completed.push("kinetic-fleets"); // attacker factor 2.2, defender 1.25
+  const roll = predictedRoll(sim.rng);
+  const attackerPower = 1 * 100 * 2.2 * (0.85 + roll * 0.5);
+  const defenderFactor = 1.25;
+  const oldHullsLost = Math.min(2, Math.floor(attackerPower / (100 * defenderFactor)));
+  const oldOverflow =
+    oldHullsLost < 2 ? 0 : attackerPower - oldHullsLost * 100 * defenderFactor;
+  const oldOrbitalDamage = Math.min(80, Math.max(0, oldOverflow));
+  const oldAttackerLost = Math.min(
+    1,
+    Math.floor((2 * 100 * defenderFactor + 80) / (100 * 2.2)),
+  );
+  const result = resolveOrbitalBattle(sim, rival, 0, 1);
+  assert.equal(result.defenderHullsLost, oldHullsLost);
+  assert.equal(result.attackerHullsLost, oldAttackerLost);
+  near(result.orbitalDamage, oldOrbitalDamage, 1e-9);
+  near(rival.defense, 80 - oldOrbitalDamage, 1e-9);
+  assert.equal(stationedHulls(rival), 2 - oldHullsLost);
+  if (oldHullsLost < 2) {
+    const expectedHealth = 200 - attackerPower / defenderFactor;
+    near(rival.fleetHealth, expectedHealth, 1e-9, "remainder damage persists as fleet health");
+  } else {
+    assert.equal(rival.fleetHealth, 0);
+  }
+  assertMaterials(sim);
+});
+
+test("damaged defender fleet loses hulls on accumulated health and keeps the remainder", () => {
+  const { sim, rival } = orbitalFixture();
+  rival.warships = 3;
+  rival.fleetHealth = 250; // two full hulls + one at half health
+  rival.defense = 0;
+  const roll = predictedRoll(sim.rng);
+  const attackerPower = 100 * 1.25 * (0.85 + roll * 0.5);
+  const damage = attackerPower / 1.25;
+  const expectedAfterHealth = Math.max(0, 250 - damage);
+  const expectedHulls = expectedAfterHealth === 0 ? 0 : Math.ceil(expectedAfterHealth / 100);
+  const result = resolveOrbitalBattle(sim, rival, 0, 1);
+  assert.equal(result.defenderHullsLost, 3 - expectedHulls);
+  assert.equal(stationedHulls(rival), expectedHulls);
+  near(rival.fleetHealth, expectedHulls === 0 ? 0 : expectedAfterHealth, 1e-9);
+  assert.equal(result.orbitalDamage, 0, "no defence damage while hulls survive");
+  // Defender power uses damaged health: fewer attacker losses than a full 3-hull fleet.
+  assert.ok(result.attackerHullsLost <= Math.floor((250 * 1.25) / (100 * 1.25)));
+  assertMaterials(sim);
+});
+
+test("damaged attacker fights weaker, survivors keep capped damage, destroyed ships report zero", () => {
+  // Survivor against gun-only defence: defenderPower 100 < attacker threshold 125.
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 0;
+  rival.fleetHealth = 0;
+  rival.defense = 100;
+  const roll = predictedRoll(sim.rng);
+  const baseRollFactor = 0.85 + roll * 0.5;
+  const fullPower = 100 * 1.25 * baseRollFactor;
+  const halfPower = fullPower * 0.5;
+  const expectedDamage = Math.min(
+    (100 / Math.max(1, halfPower + 100)) * 60,
+    Math.max(0, 50 - 5),
+  );
+  const result = resolveOrbitalBattle(sim, rival, 0, 1, 50);
+  assert.equal(result.attackerHullsLost, 0);
+  near(result.attackerHealthAfter, 50 - expectedDamage, 1e-9);
+  assert.ok(result.attackerHealthAfter >= 5 && result.attackerHealthAfter < 50);
+  near(result.orbitalDamage, Math.min(100, halfPower), 1e-9, "power scaled by arriving health");
+  assertMaterials(sim);
+
+  // Default arriving health is the historical full-strength 100.
+  const full = createSimulation();
+  const fullRival = full.stars[1];
+  assert.ok(intervene(full, fullRival.id, "seed").ok);
+  fullRival.warships = 0;
+  fullRival.defense = 100;
+  const fullResult = resolveOrbitalBattle(full, fullRival, 0, 1);
+  const fullDamage = Math.min((100 / Math.max(1, fullPower + 100)) * 60, 95);
+  near(fullResult.attackerHealthAfter, 100 - fullDamage, 1e-9);
+
+  // Destroyed attacker reports zero health.
+  const dead = createSimulation();
+  const deadRival = dead.stars[1];
+  assert.ok(intervene(dead, deadRival.id, "seed").ok);
+  deadRival.warships = 0;
+  deadRival.defense = 125;
+  const deadResult = resolveOrbitalBattle(dead, deadRival, 0, 1, 80);
+  assert.equal(deadResult.attackerHullsLost, 1);
+  assert.equal(deadResult.attackerHealthAfter, 0);
+});
+
+test("production arrival passes ship health, persists it in transit and stations damaged hulls damaged", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 0;
+  rival.fleetHealth = 0;
+  rival.defense = 100;
+  stockPort(sim, sol, { metal: 100000, fuel: 100000 });
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const ship = sim.ships.at(-1)!;
+  ship.health = 40;
+  ship.totalYears = 0.1;
+  const roll = predictedRoll(sim.rng);
+  const power = 100 * 1.25 * (0.85 + roll * 0.5) * 0.4;
+  const damage = Math.min((100 / Math.max(1, power + 100)) * 60, 35);
+  tick(sim, 0.1);
+  assert.ok(sim.ships.includes(ship), "surviving damaged attacker redirects home");
+  near(ship.health, 40 - damage, 1e-9);
+  assert.ok(ship.health >= 5 && ship.health < 40);
+
+  // A damaged ship arriving at a friendly world stations with its damage.
+  const home = createSimulation();
+  home.nextAutonomy = Infinity;
+  home.nextWarReview = Infinity;
+  const homeSol = home.stars[0];
+  const homeRival = home.stars[1];
+  moveNearSol(home, homeRival);
+  assert.ok(intervene(home, homeRival.id, "seed").ok);
+  homeRival.warships = 0;
+  homeRival.fleetHealth = 0;
+  homeSol.warships = 1;
+  homeSol.fleetHealth = 100;
+  assert.ok(dispatchShip(home, homeSol.id, homeRival.id, "warship").ok);
+  const friendly = home.ships.at(-1)!;
+  friendly.health = 37;
+  friendly.totalYears = 0.1;
+  homeRival.owner = 0; // captured while crossing (existing fixture pattern)
+  tick(home, 0.1);
+  assert.equal(home.ships.includes(friendly), false);
+  assert.equal(homeRival.warships, 1);
+  assert.equal(homeRival.fleetHealth, 37);
+  assertMaterials(home);
+});
+
+test("sync clamps fleet health into the invariant range and damaged stationing clamps up", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  sol.warships = 2;
+  sol.fleetHealth = 50;
+  near(syncFleetHealth(sol), 100, 0, "under-floor positive health clamps up to (hulls-1)*100");
+  sol.fleetHealth = 250;
+  near(syncFleetHealth(sol), 200, 0, "over-full health clamps down to hulls*100");
+  sol.fleetHealth = 150;
+  near(syncFleetHealth(sol), 150, 0, "consistent damaged health is unchanged");
+
+  // A 37-health hull joining a 150-health 2-hull fleet pools to 187,
+  // which the sync clamp raises to the 3-hull floor of 200.
+  const home = createSimulation();
+  home.nextAutonomy = Infinity;
+  home.nextWarReview = Infinity;
+  const homeSol = home.stars[0];
+  const homeRival = home.stars[1];
+  moveNearSol(home, homeRival);
+  assert.ok(intervene(home, homeRival.id, "seed").ok);
+  homeRival.warships = 2;
+  homeRival.fleetHealth = 150;
+  homeSol.warships = 1;
+  homeSol.fleetHealth = 100;
+  assert.ok(dispatchShip(home, homeSol.id, homeRival.id, "warship").ok);
+  const ship = home.ships.at(-1)!;
+  ship.health = 37;
+  ship.totalYears = 0.1;
+  homeRival.owner = 0;
+  tick(home, 0.1);
+  assert.equal(homeRival.warships, 3);
+  near(homeRival.fleetHealth, 200, 0);
+  assertMaterials(home);
+});
+
+test("fleet repair spends metal above the colony floor at the yearly rate and never below it", () => {
+  assert.equal(COLONY_METAL_FLOOR, 220);
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  emptyStar(sim, sol);
+  sol.warships = 1;
+  sol.fleetHealth = 40;
+  sol.defense = 125; // at cap: no orbital-repair spend muddies the ledger delta
+  sol.fortifications = FORTIFICATION_CAP; // at cap: no fortification spend either
+  stockPort(sim, sol, { metal: 1000 });
+  const consumedBefore = sim.ledger.consumed.metal;
+  tick(sim, 1);
+  near(sol.fleetHealth, 40 + FLEET_REPAIR_PER_YEAR, 1e-9);
+  near(sim.ledger.consumed.metal - consumedBefore, FLEET_REPAIR_PER_YEAR, 1e-9);
+  assertMaterials(sim);
+
+  const poor = createSimulation();
+  poor.nextAutonomy = Infinity;
+  poor.nextWarReview = Infinity;
+  const poorSol = poor.stars[0];
+  emptyStar(poor, poorSol);
+  poorSol.warships = 1;
+  poorSol.fleetHealth = 40;
+  poorSol.defense = 125;
+  poorSol.fortifications = FORTIFICATION_CAP;
+  stockPort(poor, poorSol, { metal: COLONY_METAL_FLOOR }); // exactly at the floor: no repair
+  tick(poor, 1);
+  near(poorSol.fleetHealth, 40, 0);
+  assertMaterials(poor);
+});
+
+test("orbital arrival log reports hull losses, defence damage, salvage and survivor health", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  rival.warships = 1;
+  rival.fleetHealth = 100;
+  rival.defense = 100;
+  sim.research.completed.push("kinetic-fleets");
+  stockPort(sim, sol, { metal: 100000, fuel: 100000 });
+  assert.ok(dispatchShip(sim, sol.id, rival.id, "warship").ok);
+  const ship = sim.ships.at(-1)!;
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+  const message = sim.events
+    .map((e) => e.message)
+    .find((m) => m.includes(ship.name) && m.includes("battle of"));
+  assert.ok(message, `orbital report logged: ${sim.events[0]?.message}`);
+  assert.ok(message!.includes("attacker hulls lost:"), message);
+  assert.ok(message!.includes("defender hulls lost:"), message);
+  assert.ok(message!.includes("defence damage:"), message);
+  assert.ok(message!.includes("salvage credited:"), message);
+  const salvage = /salvage credited: ([\d.]+) kt/.exec(message!);
+  assert.ok(salvage, message);
+  // Both hulls fall in this fixture (existing Task-3 numbers): 2 x 76 kt.
+  near(Number(salvage![1]), 2 * SALVAGE_METAL_PER_HULL, 0);
+  if (sim.ships.includes(ship)) {
+    const health = /attacker ship health: ([\d.]+)%/.exec(message!);
+    assert.ok(health, message);
+    near(Number(health![1]), Math.round(ship.health), 0);
+  }
+  assertMaterials(sim);
+});
+
+function groundFixture(habitability: number, fortifications: number) {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  sol.habitability = habitability;
+  sol.fortifications = fortifications;
+  sol.population = 30;
+  sol.troops = 0.1;
+  sol.invasion = {
+    factionId: rival.owner,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+    landedYear: sim.year,
+  };
+  sim.ledger.initial.metal += 1000;
+  sim.ledger.initial.fuel += 1000;
+  sim.ledger.initial.food += 1000;
+  return { sim, sol, rival };
+}
+
+test("ground battle returns a per-tick summary and accumulates invasion siege totals", () => {
+  const { sim, sol } = groundFixture(1, 0);
+  const summary = resolveGroundBattle(sim, sol, 1);
+  near(summary.defenderLoss, 0.1 * GROUND_DEFENDER_LOSS_PER_INVADER_YEAR, 1e-9);
+  near(summary.invaderLoss, 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR, 1e-9);
+  near(
+    summary.collateral,
+    (summary.defenderLoss + summary.invaderLoss) * GROUND_COLLATERAL_FRACTION,
+    1e-9,
+  );
+  near(summary.durationYears, 1, 0);
+  near(sol.invasion!.casualtiesTaken!, summary.invaderLoss, 1e-9);
+  near(sol.invasion!.defenderLossesDealt!, summary.defenderLoss, 1e-9);
+  near(sol.invasion!.collateralTaken!, summary.collateral, 1e-9);
+  near(
+    sol.invasion!.salvageRecovered!,
+    (summary.defenderLoss + summary.invaderLoss) *
+      TROOP_EQUIPMENT_METAL_PER_UNIT *
+      SALVAGE_EQUIPMENT_FRACTION,
+    1e-9,
+  );
+  assert.equal(sol.invasion!.landedYear, sim.year);
+  assertMaterials(sim);
+});
+
+test("enemy landing stamps landedYear and zeroed siege totals on the new invasion", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const { rival, ship } = launchEnemyTransport(sim, 0.1);
+  emptyStar(sim, rival);
+  rival.population = 10;
+  rival.troops = 0;
+  rival.defense = 0;
+  rival.warships = 0;
+  rival.fleetHealth = 0;
+  rival.facilities.find((f) => f.kind === "farm")!.inventory.food = 1000;
+  sim.ledger.initial.food += 1000;
+  ship.totalYears = 0.1;
+  tick(sim, 0.1);
+  assert.equal(rival.invasion?.factionId, 0);
+  near(rival.invasion!.landedYear!, sim.year, 1e-9);
+  near(rival.invasion!.casualtiesTaken!, 0, 0);
+  near(rival.invasion!.defenderLossesDealt!, 0, 0);
+  assertMaterials(sim);
+});
+
+test("tick capture log reports whole-siege invader and defender losses, civilians, salvage and duration", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  emptyStar(sim, sol);
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 }); // garrison supplied: losses are battle losses
+  sol.population = 10;
+  sol.troops = 0.1;
+  sol.fortifications = FORTIFICATION_CAP; // capped: no fortification building muddies the tick
+  sol.invasion = {
+    factionId: rival.owner,
+    troops: 1.0,
+    supplies: { ore: 0, metal: 100000, fuel: 100000, food: 100000, science: 0 },
+    landedYear: sim.year - 5,
+    casualtiesTaken: 0.2,
+    defenderLossesDealt: 0.3,
+    collateralTaken: 0.1,
+    salvageRecovered: 7,
+  };
+  sim.ledger.initial.metal += 100000;
+  sim.ledger.initial.fuel += 100000;
+  sim.ledger.initial.food += 100000;
+  tick(sim, 1);
+  assert.equal(sol.owner, rival.owner, "garrison collapsed inside the tick");
+  const message = sim.events
+    .map((e) => e.message)
+    .find((m) => m.includes("captured") && m.includes(sol.name));
+  assert.ok(message, `capture logged: ${sim.events[0]?.message}`);
+  assert.ok(message!.includes("invader losses"), message);
+  assert.ok(message!.includes("defender losses"), message);
+  assert.ok(message!.includes("civilians"), message);
+  assert.ok(message!.includes("salvage"), message);
+  assert.ok(/siege ([\d.]+) years/.test(message!), message);
+  const years = Number(/siege ([\d.]+) years/.exec(message!)![1]);
+  assert.ok(years >= 5, `duration includes the pre-fixture siege: ${message}`);
+  const invaderLosses = Number(/invader losses ([\d.]+)/.exec(message!)![1]);
+  assert.ok(invaderLosses > 0.2, `siege total grows past the snapshot: ${message}`);
+  const defenderLosses = Number(/defender losses ([\d.]+)/.exec(message!)![1]);
+  assert.ok(defenderLosses > 0.3, `defender siege total grows too: ${message}`);
+  assertMaterials(sim);
+});
+
+test("fortifications build from metal above the floor, stop at the floor and cap out", () => {
+  assert.equal(FORTIFICATION_CAP, 200);
+  assert.equal(FORTIFICATION_BUILD_PER_YEAR, 5);
+  const rich = createSimulation();
+  rich.nextAutonomy = Infinity;
+  rich.nextWarReview = Infinity;
+  const richSol = rich.stars[0];
+  emptyStar(rich, richSol);
+  richSol.defense = 125;
+  richSol.fortifications = 0;
+  stockPort(rich, richSol, { metal: 1000 });
+  const consumedBefore = rich.ledger.consumed.metal;
+  tick(rich, 1);
+  near(richSol.fortifications, FORTIFICATION_BUILD_PER_YEAR, 1e-9);
+  near(
+    rich.ledger.consumed.metal - consumedBefore,
+    FORTIFICATION_BUILD_PER_YEAR * DEFENSE_METAL_PER_POINT,
+    1e-9,
+  );
+  assertMaterials(rich);
+
+  const poor = createSimulation();
+  poor.nextAutonomy = Infinity;
+  poor.nextWarReview = Infinity;
+  const poorSol = poor.stars[0];
+  emptyStar(poor, poorSol);
+  poorSol.defense = 125;
+  poorSol.fortifications = 0;
+  stockPort(poor, poorSol, { metal: COLONY_METAL_FLOOR });
+  tick(poor, 1);
+  near(poorSol.fortifications, 0, 0, "no building at the metal floor");
+  assertMaterials(poor);
+
+  const capped = createSimulation();
+  capped.nextAutonomy = Infinity;
+  capped.nextWarReview = Infinity;
+  const cappedSol = capped.stars[0];
+  emptyStar(capped, cappedSol);
+  cappedSol.defense = 125;
+  cappedSol.fortifications = 198;
+  stockPort(capped, cappedSol, { metal: 1000 });
+  tick(capped, 1);
+  near(cappedSol.fortifications, FORTIFICATION_CAP, 0);
+  assertMaterials(capped);
+});
+
+test("siege damages fortifications, capture halves the survivors, and defenders hit harder", () => {
+  assert.equal(FORTIFICATION_SIEGE_DAMAGE_PER_INVADER_YEAR, 0.5);
+  // Siege damage without capture: fort 100, invaders 10 over 1y -> -5 points.
+  const siege = createSimulation();
+  const siegeSol = siege.stars[0];
+  const siegeRival = siege.stars[1];
+  assert.ok(intervene(siege, siegeRival.id, "seed").ok);
+  siegeSol.habitability = 1;
+  siegeSol.fortifications = 100;
+  siegeSol.population = 30;
+  siegeSol.troops = 10;
+  siegeSol.invasion = {
+    factionId: siegeRival.owner,
+    troops: 10,
+    supplies: { ore: 0, metal: 100000, fuel: 100000, food: 100000, science: 0 },
+  };
+  siege.ledger.initial.metal += 100000;
+  siege.ledger.initial.fuel += 100000;
+  siege.ledger.initial.food += 100000;
+  resolveGroundBattle(siege, siegeSol, 1);
+  assert.equal(siegeSol.owner, 0, "garrison still holds");
+  near(siegeSol.fortifications, 100 - 10 * 0.5 * 1, 1e-9);
+  assertMaterials(siege);
+
+  // Capture halves what siege damage left: 101 - 0.05 -> floor(100.95 / 2) = 50.
+  const cap = createSimulation();
+  const capSol = cap.stars[0];
+  const capRival = cap.stars[1];
+  assert.ok(intervene(cap, capRival.id, "seed").ok);
+  capSol.habitability = 1;
+  capSol.fortifications = 101;
+  capSol.population = 10;
+  capSol.troops = 0.01;
+  capSol.invasion = {
+    factionId: capRival.owner,
+    troops: 0.1,
+    supplies: { ore: 0, metal: 1000, fuel: 1000, food: 1000, science: 0 },
+  };
+  cap.ledger.initial.metal += 1000;
+  cap.ledger.initial.fuel += 1000;
+  cap.ledger.initial.food += 1000;
+  resolveGroundBattle(cap, capSol, 1);
+  assert.equal(capSol.owner, capRival.owner);
+  near(capSol.fortifications, 50, 0);
+  near(sanitizedFortifications(capSol), 50, 0);
+  assertMaterials(cap);
+
+  // Comparative loss rates: fortified defenders inflict exactly the multiplier more.
+  const plain = groundFixture(1, 0);
+  const plainSummary = resolveGroundBattle(plain.sim, plain.sol, 1);
+  const walled = groundFixture(1, FORTIFICATION_CAP);
+  const walledSummary = resolveGroundBattle(walled.sim, walled.sol, 1);
+  near(walledSummary.invaderLoss / plainSummary.invaderLoss, 2, 1e-9);
+  near(walledSummary.defenderLoss, plainSummary.defenderLoss, 1e-9);
+  assert.equal(sanitizedFortifications(plain.sol), 0);
+});
+
+test("harsh terrain strengthens defenders multiplicatively with fortifications", () => {
+  assert.equal(TERRAIN_DEFENDER_BONUS, 0.5);
+  const mild = groundFixture(1, 0);
+  const mildSummary = resolveGroundBattle(mild.sim, mild.sol, 1);
+  const harsh = groundFixture(0, 0);
+  const harshSummary = resolveGroundBattle(harsh.sim, harsh.sol, 1);
+  near(mildSummary.invaderLoss, 0.1 * GROUND_INVADER_LOSS_PER_DEFENDER_YEAR, 1e-9);
+  near(harshSummary.invaderLoss, mildSummary.invaderLoss * 1.5, 1e-9);
+  near(harshSummary.defenderLoss, mildSummary.defenderLoss, 1e-9);
+  // Combined multiplier is the product, not the sum.
+  const harshWalled = groundFixture(0, FORTIFICATION_CAP);
+  near(groundDefenderMultiplier(harshWalled.sol), (1 + 0.5) * (1 + 200 / 200), 1e-9);
+  const combinedSummary = resolveGroundBattle(harshWalled.sim, harshWalled.sol, 1);
+  near(combinedSummary.invaderLoss, mildSummary.invaderLoss * 3, 1e-9);
+  assertMaterials(harshWalled.sim);
+});
+
+test("fleet health and fortifications migrate, default and persist; seed, supernova and founding clear them", () => {
+  const source = createSimulation(7);
+  const legacy = JSON.parse(saveSimulation(source));
+  legacy.stars[0].warships = 2;
+  delete legacy.stars[0].fleetHealth;
+  delete legacy.stars[0].fortifications;
+  legacy.stars[1].warships = 2;
+  legacy.stars[1].fleetHealth = 150;
+  legacy.stars[1].fortifications = 37;
+  legacy.stars[2].warships = 2;
+  legacy.stars[2].fleetHealth = -50;
+  legacy.stars[2].fortifications = -3;
+  legacy.stars[3].warships = 2;
+  legacy.stars[3].fleetHealth = 999;
+  const loaded = loadSimulation(JSON.stringify(legacy))!;
+  assert.ok(loaded);
+  near(loaded.stars[0].fleetHealth, 200, 0, "missing health defaults to full hulls");
+  near(loaded.stars[0].fortifications, 0, 0, "missing fortifications default to zero");
+  near(loaded.stars[1].fleetHealth, 150, 0, "damaged health survives migration");
+  near(loaded.stars[1].fortifications, 37, 0);
+  near(loaded.stars[2].fleetHealth, 0, 0, "negative health clamps to zero");
+  near(loaded.stars[2].fortifications, 0, 0, "negative fortifications clamp to zero");
+  near(loaded.stars[3].fleetHealth, 200, 0, "over-full health clamps to the hulls");
+  assertMaterials(loaded);
+
+  // Damaged values round-trip through save/load.
+  const sim = createSimulation(7);
+  const sol = sim.stars[0];
+  sol.warships = 2;
+  sol.fleetHealth = 150;
+  sol.fortifications = 37;
+  for (const s of sim.stars) syncWorlds(s);
+  const restored = loadSimulation(saveSimulation(sim))!;
+  const restoredSol = restored.stars[0];
+  near(restoredSol.fleetHealth, 150, 0);
+  near(restoredSol.fortifications, 37, 0);
+  assertMaterials(restored);
+
+  // Creation defaults.
+  const fresh = createSimulation();
+  for (const star of fresh.stars) {
+    assert.equal(star.fleetHealth, 0, `${star.id} creation fleet health`);
+    assert.equal(star.fortifications, 0, `${star.id} creation fortifications`);
+  }
+
+  // Seed and supernova clear both fields with the hulls.
+  const target = fresh.stars.find((s) => s.owner < 0)!;
+  target.warships = 5;
+  target.fleetHealth = 500;
+  target.fortifications = 80;
+  assert.ok(intervene(fresh, target.id, "seed").ok);
+  assert.equal(target.warships, 0);
+  assert.equal(target.fleetHealth, 0);
+  assert.equal(target.fortifications, 0);
+  target.warships = 5;
+  target.fleetHealth = 500;
+  target.fortifications = 80;
+  assert.ok(intervene(fresh, target.id, "supernova").ok);
+  assert.equal(target.fleetHealth, 0);
+  assert.equal(target.fortifications, 0);
+});
+
+test("inspector defence section shows fortifications only when built", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const render = () =>
+    renderToString(
+      React.createElement(AtlasInspector, {
+        sim,
+        star: sol,
+        nav: { level: "system", starId: sol.id, worldIndex: 0, zoom: 1, scaleLabel: "" },
+        inspected: null,
+        speed: 1,
+        followId: null,
+        shipViewActive: false,
+        onInspectShip: () => {},
+        onFollow: () => {},
+        onClose: () => {},
+        onClear: () => {},
+        onNavigate: () => {},
+        onInspect: () => {},
+        onOverview: () => {},
+      }),
+    ).replace(/<!-- -->/g, "");
+  sol.fortifications = 0;
+  assert.ok(!render().includes("Fortifications"), "no row without fortifications");
+  sol.fortifications = 37;
+  const html = render();
+  assert.ok(html.includes("Fortifications"), "defence section lists fortifications");
+  assert.ok(html.includes("37"), `points shown: ${html.slice(0, 400)}`);
 });
