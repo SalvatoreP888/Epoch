@@ -1,8 +1,32 @@
 import { useMemo, useRef, useState } from "react";
 import { Swords } from "lucide-react";
+import type { FactionRelation } from "../diplomacy";
 import type { Simulation, Stats } from "../sim";
 import { formatTonnes, formatTroopsDisplay } from "../persistence";
 import { frontlinePairs } from "../war";
+
+const countFormat = new Intl.NumberFormat();
+
+function summarizeWarRoom(sim: Simulation) {
+  const owned: string[] = [];
+  for (const star of sim.stars) {
+    if (star.owner >= 0 && !star.destroyed)
+      owned.push(`${star.id}:${star.owner}`);
+  }
+  const wars: FactionRelation[] = [];
+  const warKeys: string[] = [];
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    wars.push(relation);
+    warKeys.push(
+      `${relation.factions[0]}-${relation.factions[1]}:${relation.sinceYear}`,
+    );
+  }
+  return {
+    signature: `${owned.join(",")}|${warKeys.join(",")}`,
+    wars,
+  };
+}
 
 /**
  * Live war dashboard card. All numbers already exist in the sim state;
@@ -23,23 +47,15 @@ export default function WarRoomCard({
 
   // App mutates the sim in place, so the signature must be rebuilt on every
   // render (never memoised on the sim reference) for the card to stay live.
-  const signature = `${sim.stars
-    .filter((star) => star.owner >= 0 && !star.destroyed)
-    .map((star) => `${star.id}:${star.owner}`)
-    .join(",")}|${sim.relations
-    .filter((relation) => relation.status === "war")
-    .map(
-      (relation) =>
-        `${relation.factions[0]}-${relation.factions[1]}:${relation.sinceYear}`,
-    )
-    .join(",")}`;
-
-  const wars = sim.relations.filter((relation) => relation.status === "war");
+  // The collapsed pill only needs the war count, so the full signature scan
+  // is skipped while it is closed.
+  const summary = open ? summarizeWarRoom(sim) : null;
+  const signature = summary ? summary.signature : "";
   const frontCount = useMemo(
-    () => frontlinePairs(sim).length,
+    () => (open ? frontlinePairs(sim).length : 0),
     // signature captures every input frontlinePairs depends on
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [signature],
+    [open, signature],
   );
 
   const pillRef = useRef<HTMLButtonElement>(null);
@@ -56,6 +72,9 @@ export default function WarRoomCard({
   const everAtWar = stats.conflicts > 0 || stats.troopsLost > 0;
 
   if (!open) {
+    let warCount = 0;
+    for (const relation of sim.relations)
+      if (relation.status === "war") warCount++;
     return (
       <button
         type="button"
@@ -72,12 +91,14 @@ export default function WarRoomCard({
       >
         <Swords size={14} aria-hidden="true" />
         <span>War room</span>
-        <b data-war={wars.length > 0}>
-          {wars.length > 0 ? `${wars.length} fighting` : "peaceful"}
+        <b data-war={warCount > 0}>
+          {warCount > 0 ? `${warCount} fighting` : "peaceful"}
         </b>
       </button>
     );
   }
+
+  const wars = summary!.wars;
 
   return (
     <section
@@ -119,11 +140,11 @@ export default function WarRoomCard({
         </div>
         <div>
           <dt>Warships</dt>
-          <dd>{stats.warships.toLocaleString()}</dd>
+          <dd>{countFormat.format(stats.warships)}</dd>
         </div>
         <div>
           <dt>Battles so far</dt>
-          <dd>{stats.conflicts.toLocaleString()}</dd>
+          <dd>{countFormat.format(stats.conflicts)}</dd>
         </div>
         <div>
           <dt>Soldiers lost</dt>
@@ -135,7 +156,7 @@ export default function WarRoomCard({
         </div>
         <div>
           <dt>Worlds broken down</dt>
-          <dd>{stats.barrenWorldsConsumed.toLocaleString()}</dd>
+          <dd>{countFormat.format(stats.barrenWorldsConsumed)}</dd>
         </div>
         <div>
           <dt>Barren ore mined (kt)</dt>

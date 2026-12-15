@@ -6,6 +6,7 @@ import {
   SIMULATION_VERSION,
 } from "./sim";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
+import type { FactionRelation } from "./diplomacy";
 import type { Simulation, Star } from "./sim";
 const KEY = "epoch-galaxy-v1";
 // An untouched catalog system is fully described by its seed and designation.
@@ -110,26 +111,42 @@ export function saveGame(sim: Simulation) {
     // consumed === true or mantleLeft !== undefined) keeps its worlds array
     // as-is — regenerated worlds would lose that state. The size impact is
     // tiny (a handful of numbers per affected star).
-    const strippedStars = sim.stars.map((star) => ({
-      ...star,
-      receipts: [],
-      worlds: (star.worlds || []).some(
+    const stars = sim.stars.map((star) => {
+      const keepWorlds = (star.worlds || []).some(
         (w) => w.consumed === true || w.mantleLeft !== undefined,
-      )
-        ? star.worlds
-        : [],
-    }));
-    const stars = strippedStars.map((star) => saveStar(star, sim.seed));
+      );
+      const stripped = {
+        ...star,
+        receipts: [],
+        worlds: keepWorlds ? star.worlds : [],
+      };
+      return saveStar(stripped, sim.seed);
+    });
     const relations = sim.relations.map((relation) => {
-      const stripped = { ...relation };
-      if (stripped.latest) {
-        stripped.latestId = stripped.latest.id;
-        delete stripped.latest;
-      }
-      if (stripped.lastChange) {
-        stripped.lastChangeId = stripped.lastChange.id;
-        delete stripped.lastChange;
-      }
+      const stripped: FactionRelation = {
+        factions: relation.factions,
+        status: relation.status,
+        sinceYear: relation.sinceYear,
+        pressure: relation.pressure,
+        grievance: relation.grievance,
+        stalemateReviews: relation.stalemateReviews,
+        exchanges: relation.exchanges,
+        battles: relation.battles,
+        quietReviews: relation.quietReviews,
+      };
+      if (relation.battlesAtReview !== undefined)
+        stripped.battlesAtReview = relation.battlesAtReview;
+      if (relation.ports !== undefined) stripped.ports = relation.ports;
+      if (relation.lastIncident !== undefined)
+        stripped.lastIncident = relation.lastIncident;
+      if (relation.lastExchangeYear !== undefined)
+        stripped.lastExchangeYear = relation.lastExchangeYear;
+      if (relation.latest) stripped.latestId = relation.latest.id;
+      else if (relation.latestId !== undefined)
+        stripped.latestId = relation.latestId;
+      if (relation.lastChange) stripped.lastChangeId = relation.lastChange.id;
+      else if (relation.lastChangeId !== undefined)
+        stripped.lastChangeId = relation.lastChangeId;
       return stripped;
     });
     localStorage.setItem(

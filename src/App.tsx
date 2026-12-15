@@ -80,11 +80,35 @@ import {
 } from "./persistence";
 
 const numberFormat = new Intl.NumberFormat("en-US");
+const lightYearsDecimalFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 2,
+});
+const lightYearsWholeFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 1,
+});
+const yearsDecimalFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 1,
+});
+const yearsWholeFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 0,
+});
+const speedFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 2,
+});
 function lightYears(value: number) {
   return value >= 1000
     ? `${numberFormat.format(Math.round(value))} ly`
-    : `${value.toLocaleString("en-US", { maximumFractionDigits: value < 10 ? 2 : 1 })} ly`;
+    : `${(value < 10 ? lightYearsDecimalFormat : lightYearsWholeFormat).format(value)} ly`;
 }
+
+type IdleCapableWindow = {
+  requestIdleCallback?: (
+    callback: () => void,
+    options?: { timeout?: number },
+  ) => number;
+  cancelIdleCallback?: (handle: number) => void;
+};
+type PendingAutosave = { handle: number; idle: boolean };
 
 type Tool = "observe" | Intervention;
 type Modal = "help" | "settings" | "system" | "dispatch" | null;
@@ -138,10 +162,26 @@ export default function App() {
   // Once-only autosave-failure warning latch: set when the toast shows,
   // cleared by the next successful save (autosave or manual).
   const autosaveWarnedRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const pendingAutosaveRef = useRef<PendingAutosave | null>(null);
   const [, render] = useState(0);
   const [view, setView] = useState<View>("Galaxy");
   const [selectedId, setSelectedId] = useState("sol");
   const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const cancelPendingAutosave = () => {
+    const pending = pendingAutosaveRef.current;
+    if (!pending) return;
+    pendingAutosaveRef.current = null;
+    if (pending.idle) {
+      (window as unknown as IdleCapableWindow).cancelIdleCallback?.(
+        pending.handle,
+      );
+    } else {
+      window.clearTimeout(pending.handle);
+    }
+  };
   const [speed, setSpeed] = useState(10);
   const [sandbox, setSandbox] = useState(false);
   const [compact, setCompact] = useState(
@@ -232,12 +272,17 @@ export default function App() {
   // the selected star's world shares here, before presentAtlas/getWorlds
   // read them for the inspector (Task 8 render-order fix).
   syncWorlds(selected);
-  const atlas = presentAtlas(sim, selected);
-  const stats = getStats(sim);
-  const worlds = getWorlds(sim, selected);
-  const selectedWorld = worlds[exploration.worldIndex] || worlds[0];
   const band = exploration.galaxyBand ?? "galaxy";
   const showDetail = exploration.level !== "galaxy" || !!inspected;
+  const atlas =
+    showDetail || view === "Logistics"
+      ? presentAtlas(sim, selected)
+      : { sim, star: selected };
+  const warRoomVisible = view === "Galaxy" && !viewedShip && tool === "observe";
+  const stats =
+    warRoomVisible || modal === "settings" ? getStats(sim) : null;
+  const worlds = getWorlds(sim, selected);
+  const selectedWorld = worlds[exploration.worldIndex] || worlds[0];
   const currentStop = exploration.level === "galaxy" ? band : exploration.level;
   let centerRegion = selected.regionName;
   if (
@@ -304,6 +349,7 @@ export default function App() {
     const entry = lookupSurveySystem(current.seed, id);
     if (!entry) return;
     const star = surveySystem(current, entry);
+    dirtyRef.current = true;
     render((n) => n + 1);
     return star;
   }
@@ -522,8 +568,11 @@ export default function App() {
       if (now <= last) return;
       const dt = Math.min((now - last) / 1000, 0.5);
       last = now;
-      tick(simRef.current, dt * speed * SIM_YEARS_PER_SECOND, options);
-      if (now - lastHud >= 140) {
+      const current = simRef.current;
+      const yearBefore = current.year;
+      tick(current, dt * speed * SIM_YEARS_PER_SECOND, options);
+      if (current.year !== yearBefore) dirtyRef.current = true;
+      if (now - lastHud >= 140 && !document.hidden) {
         lastHud = now;
         render((n) => n + 1);
       }
@@ -532,6 +581,10 @@ export default function App() {
       advance(now);
       frame = requestAnimationFrame(animate);
     };
+    const onVisibility = () => {
+      if (!document.hidden) lastHud = -Infinity;
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     frame = requestAnimationFrame(animate);
     const background = window.setInterval(() => {
       if (document.hidden) advance(performance.now());
@@ -539,11 +592,13 @@ export default function App() {
     return () => {
       cancelAnimationFrame(frame);
       clearInterval(background);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [paused, speed, sandbox]);
   useEffect(() => {
-    const id = window.setInterval(() => {
+    const runAutoSave = () => {
       if (saveGame(simRef.current)) {
+        dirtyRef.current = false;
         autosaveWarnedRef.current = false;
         return;
       }
@@ -553,8 +608,47 @@ export default function App() {
           "Could not save: browser storage is full — your progress since the last successful save may be lost on reload.",
         );
       }
+    };
+    const idleSave = () => {
+      pendingAutosaveRef.current = null;
+      if (pausedRef.current || !dirtyRef.current) return;
+      runAutoSave();
+    };
+    const flush = () => {
+      if (!dirtyRef.current) return;
+      cancelPendingAutosave();
+      runAutoSave();
+    };
+    const id = window.setInterval(() => {
+      if (
+        pausedRef.current ||
+        !dirtyRef.current ||
+        pendingAutosaveRef.current
+      )
+        return;
+      const idleWindow = window as unknown as IdleCapableWindow;
+      if (typeof idleWindow.requestIdleCallback === "function") {
+        const handle = idleWindow.requestIdleCallback(idleSave, {
+          timeout: 2000,
+        });
+        pendingAutosaveRef.current = { handle, idle: true };
+      } else {
+        const handle = window.setTimeout(idleSave, 0);
+        pendingAutosaveRef.current = { handle, idle: false };
+      }
     }, 15000);
-    return () => clearInterval(id);
+    const onVisibility = () => {
+      if (document.hidden) flush();
+    };
+    const onPageHide = () => flush();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      clearInterval(id);
+      cancelPendingAutosave();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
   }, []);
   useEffect(() => {
     if (!toast) return;
@@ -603,7 +697,10 @@ export default function App() {
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
   }, [modal, sheetOpen, mapMenu, toolsOpen, shipViewId, view, tool]);
-  const force = () => render((n) => n + 1);
+  const force = () => {
+    dirtyRef.current = true;
+    render((n) => n + 1);
+  };
   const chooseStar = (id: string) => {
     setShipViewId(null);
     setFollowId(null);
@@ -638,9 +735,12 @@ export default function App() {
     force();
   };
   const save = () => {
+    cancelPendingAutosave();
     const saved = saveGame(sim);
-    if (saved) autosaveWarnedRef.current = false;
-    else autosaveWarnedRef.current = true;
+    if (saved) {
+      dirtyRef.current = false;
+      autosaveWarnedRef.current = false;
+    } else autosaveWarnedRef.current = true;
     notice(
       saved
         ? "Universe saved. You can return to this moment."
@@ -672,19 +772,24 @@ export default function App() {
     setInspected(null);
     setMobileInspector(false);
     setModal(null);
+    cancelPendingAutosave();
     saveGame(next);
+    dirtyRef.current = false;
     notice(`A new universe is born. Seed ${next.seed}.`);
   };
-  const localShips = sim.ships.filter(
-    (s) => s.origin === selected.id || s.destination === selected.id,
-  );
+  const localShips =
+    modal === "system"
+      ? sim.ships.filter(
+          (s) => s.origin === selected.id || s.destination === selected.id,
+        )
+      : [];
   const canApplyToolHere =
     (tool === "seed" && selected.owner < 0 && !selected.destroyed) ||
     (tool === "independence" &&
       selected.owner >= 0 &&
       !sim.factions.some((faction) => faction.home === selectedId));
   const yearsLabel = (n: number) =>
-    `${n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 1 : 0 })} yr`;
+    `${(n < 10 ? yearsDecimalFormat : yearsWholeFormat).format(n)} yr`;
   const origin = sim.stars.find((s) => s.id === shipOrigin);
   const destinations =
     modal === "dispatch"
@@ -832,7 +937,8 @@ export default function App() {
                 onIntervene={godAction}
               />
               <div className="obs-map-hud" ref={hudRef}>
-                {viewedShip ? (
+                {view === "Galaxy" &&
+                  (viewedShip ? (
                   <>
                     <div
                       className="obs-chart-heading obs-ship-heading"
@@ -926,8 +1032,9 @@ export default function App() {
                       navigate("galaxy");
                     }}
                   />
-                )}
-                {!viewedShip &&
+                ))}
+                {view === "Galaxy" &&
+                  !viewedShip &&
                   exploration.level === "galaxy" &&
                   band !== "galaxy" && (
                     <SectorLocator
@@ -1047,15 +1154,11 @@ export default function App() {
                       <span>{sim.events[0].message}</span>
                     </button>
                   )}
-                {!viewedShip && tool === "observe" && (
+                {warRoomVisible && stats && (
                   <WarRoomCard sim={sim} stats={stats} />
                 )}
-                {!compact && (
-                  <div
-                    className="obs-floating-deck"
-                    data-atlas-obstacle
-                    hidden={!desktopDeck}
-                  >
+                {!compact && desktopDeck && view === "Galaxy" && (
+                  <div className="obs-floating-deck" data-atlas-obstacle>
                     {detailPanel}
                   </div>
                 )}
@@ -1304,23 +1407,23 @@ export default function App() {
                 </div>
                 <div>
                   <span>Galactic population</span>
-                  <b>{formatPopulation(stats.population)}</b>
+                  <b>{formatPopulation(stats!.population)}</b>
                 </div>
                 <div>
                   <span>Troops under arms</span>
-                  <b>{formatPopulation(stats.troops)}</b>
+                  <b>{formatPopulation(stats!.troops)}</b>
                 </div>
                 <div>
                   <span>Warships</span>
-                  <b>{stats.warships}</b>
+                  <b>{stats!.warships}</b>
                 </div>
                 <div>
                   <span>Troops lost</span>
-                  <b>{formatPopulation(stats.troopsLost)}</b>
+                  <b>{formatPopulation(stats!.troopsLost)}</b>
                 </div>
                 <div>
                   <span>Civilian war deaths</span>
-                  <b>{formatPopulation(stats.civilianWarDeaths)}</b>
+                  <b>{formatPopulation(stats!.civilianWarDeaths)}</b>
                 </div>
                 <button className="outline-button" onClick={save}>
                   <Save size={15} />
@@ -1572,10 +1675,12 @@ export default function App() {
                   </b>
                 </div>
                 <span>
-                  {shipSpeed(
-                    sim,
-                    sim.stars.find((s) => s.id === shipOrigin)?.owner,
-                  ).toLocaleString("en-US", { maximumFractionDigits: 2 })}{" "}
+                  {speedFormat.format(
+                    shipSpeed(
+                      sim,
+                      sim.stars.find((s) => s.id === shipOrigin)?.owner,
+                    ),
+                  )}{" "}
                   ly/yr
                   <br />
                   <small>current propulsion</small>

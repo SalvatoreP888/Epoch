@@ -16,6 +16,10 @@ import type { Faction, Simulation } from "../sim";
 
 const crests = [Globe2, ChevronsUp, Aperture, Leaf];
 const relationOrder = { war: 0, rivalry: 1, accord: 2, truce: 3, neutral: 4 };
+const sinceYearFormat = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 1,
+  useGrouping: false,
+});
 
 function FactionCrest({ faction }: { faction: Faction }) {
   const Mark = faction.lineage === "alien" ? Aperture : crests[faction.id % crests.length];
@@ -75,15 +79,20 @@ export function FactionList({
   sim,
   onSelect,
   selectedId,
+  presence: presenceProp,
+  alive: aliveProp,
 }: {
   sim: Simulation;
   onSelect: (id: number) => void;
   selectedId?: number;
+  presence?: FactionPresence;
+  alive?: Faction[];
 }) {
-  const presence = factionPresence(sim);
+  const presence = presenceProp ?? factionPresence(sim);
+  const alive = aliveProp ?? aliveFactions(sim, presence);
   return (
     <div className="obs-roster">
-      {aliveFactions(sim, presence).map((faction) => {
+      {alive.map((faction) => {
         const count = presence.systems.get(faction.id) ?? 0;
         return (
           <button
@@ -121,16 +130,19 @@ export default function Civilizations({
   onLocate: (starId: string) => void;
   onMap: () => void;
 }) {
-  const faction =
-    sim.factions.find((f) => f.id === selectedId) ?? sim.factions[0];
+  const starById = new Map<string, Simulation["stars"][number]>();
+  for (const star of sim.stars) starById.set(star.id, star);
+  const factionById = new Map<number, Faction>();
+  for (const entry of sim.factions) factionById.set(entry.id, entry);
+  const faction = factionById.get(selectedId) ?? sim.factions[0];
   const systems = sim.stars.filter(
     (star) => star.owner === faction.id && !star.destroyed,
   );
-  const home = sim.stars.find((star) => star.id === faction.home);
+  const home = starById.get(faction.home);
   const founding = faction.founding;
-  const parent = founding?.parentId === undefined ? undefined : sim.factions[founding.parentId];
+  const parent = founding?.parentId === undefined ? undefined : factionById.get(founding.parentId);
   const originId = home?.settlement?.originId;
-  const source = originId && sim.stars.find((star) => star.id === originId);
+  const source = originId ? starById.get(originId) : undefined;
   const military = factionMilitaryTotals(sim, faction.id);
   const population = systems.reduce((total, star) => total + star.population, 0);
   const humans = systems.reduce((total, star) => total + star.population * star.humanShare, 0);
@@ -138,8 +150,9 @@ export default function Civilizations({
     .filter((relation) => relation.factions.includes(faction.id))
     .sort((a, b) => relationOrder[a.status] - relationOrder[b.status]);
   const presence = factionPresence(sim);
-  const aliveCount = aliveFactions(sim, presence).length;
-  const extinctCount = extinctFactionCount(sim, presence);
+  const alive = aliveFactions(sim, presence);
+  const aliveCount = alive.length;
+  const extinctCount = sim.factions.length - aliveCount;
   return (
     <section className="obs-records">
       <div className="obs-page-heading">
@@ -155,7 +168,13 @@ export default function Civilizations({
         </div>
       </div>
       <div className="obs-directory">
-        <FactionList sim={sim} selectedId={faction.id} onSelect={onSelect} />
+        <FactionList
+          sim={sim}
+          selectedId={faction.id}
+          onSelect={onSelect}
+          presence={presence}
+          alive={alive}
+        />
         <article
           className="obs-profile"
           style={{ "--faction": faction.color } as CSSProperties}
@@ -198,9 +217,7 @@ export default function Civilizations({
             </div>
             <div>
               <dt>Ships flying now</dt>
-              <dd>
-                {sim.ships.filter((ship) => ship.owner === faction.id).length}
-              </dd>
+              <dd>{presence.ships.get(faction.id) ?? 0}</dd>
             </div>
             <div>
               <dt>War readiness</dt>
@@ -248,9 +265,8 @@ export default function Civilizations({
                 const otherId = relation.factions.find(
                   (id) => id !== faction.id,
                 );
-                const counterpart = sim.factions.find(
-                  ({ id }) => id === otherId,
-                );
+                const counterpart =
+                  otherId === undefined ? undefined : factionById.get(otherId);
                 if (!counterpart) return null;
                 const change = relation.lastChange ?? relation.latest;
                 const locations = new Set([
@@ -275,13 +291,7 @@ export default function Civilizations({
                       <p>{relation.latest.message}</p>
                     )}
                     <p className="obs-relation-facts">
-                      <span>
-                        Since{" "}
-                        {relation.sinceYear.toLocaleString("en-US", {
-                          maximumFractionDigits: 1,
-                          useGrouping: false,
-                        })}
-                      </span>
+                      <span>Since {sinceYearFormat.format(relation.sinceYear)}</span>
                       <span>
                         {relation.exchanges} completed{" "}
                         {relation.exchanges === 1 ? "exchange" : "exchanges"}
@@ -298,7 +308,8 @@ export default function Civilizations({
                     </p>
                     <div className="obs-relation-locations">
                       {[...locations].map((id) => {
-                        const system = sim.stars.find((star) => star.id === id);
+                        const system =
+                          id === undefined ? undefined : starById.get(id);
                         if (!system) return null;
                         return (
                           <button
