@@ -11,6 +11,7 @@ import {
   createSimulation,
   civilianFoodNeedPerYear,
   dispatchShip,
+  distanceLY,
   emptyCargo,
   farmFoodRatePerYear,
   FOOD_SATURATION_FRACTION,
@@ -22,6 +23,7 @@ import {
   mineRegenPerYear,
   miningTier,
   nextMiningTech,
+  PortDistanceTable,
   surveySystem,
   readyWarship,
   refineryRatesPerYear,
@@ -29,6 +31,7 @@ import {
   sustainableTroopLimit,
   tick,
   travelYears,
+  yearsFrom,
   RESOURCES,
   SIMULATION_VERSION,
   type Resource,
@@ -5367,4 +5370,237 @@ test("inspector defence section shows fortifications only when built", () => {
   const html = render();
   assert.ok(html.includes("Fortifications"), "defence section lists fortifications");
   assert.ok(html.includes("37"), `points shown: ${html.slice(0, 400)}`);
+});
+
+// --- Performance pass Task 3: spatial + planner caches ---
+
+test("nearestNeighbourSystems cache invalidates on position, destroyed, id and membership changes", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const nearStar = sim.stars[1];
+  const farStar = sim.stars[2];
+  const deadStar = sim.stars[3];
+  sol.x = 0;
+  sol.y = 0;
+  nearStar.x = 0.02;
+  nearStar.y = 0;
+  farStar.x = 0.1;
+  farStar.y = 0;
+  deadStar.x = 0.01;
+  deadStar.y = 0;
+  deadStar.destroyed = true;
+  for (let i = 4; i < sim.stars.length; i++) {
+    sim.stars[i].x = 100 + i * 10;
+    sim.stars[i].y = 100;
+  }
+  const reference = (star: Star, count: number) =>
+    sim.stars
+      .filter((other) => other.id !== star.id && !other.destroyed)
+      .map((other) => ({ other, distance: distanceLY(star, other) }))
+      .sort(
+        (a, b) =>
+          a.distance - b.distance || a.other.id.localeCompare(b.other.id),
+      )
+      .slice(0, count)
+      .map(({ other }) => other.id);
+  const check = (label: string) => {
+    assert.deepEqual(
+      nearestNeighbourSystems(sim, sol, 4).map((star) => star.id),
+      reference(sol, 4),
+      label,
+    );
+  };
+
+  check("initial cached read");
+  check("second cached read");
+  assert.deepEqual(
+    nearestNeighbourSystems(sim, sol, 4).map((star) => star.id),
+    [nearStar.id, farStar.id, sim.stars[4].id, sim.stars[5].id],
+  );
+  nearStar.x = 0.2;
+  check("x mutation");
+  assert.equal(nearestNeighbourSystems(sim, sol, 2)[0].id, farStar.id);
+  deadStar.destroyed = false;
+  check("destroyed flag mutation");
+  assert.equal(nearestNeighbourSystems(sim, sol, 2)[0].id, deadStar.id);
+  deadStar.y = 0.05;
+  check("y mutation");
+  const originalId = farStar.id;
+  farStar.id = "aaa-far";
+  check("id mutation");
+  farStar.id = originalId;
+  check("id restored");
+  const added: Star = { ...nearStar, id: "aaa-added", x: 0.005, y: 0 };
+  sim.stars.push(added);
+  check("membership growth");
+  assert.equal(nearestNeighbourSystems(sim, sol, 2)[0].id, "aaa-added");
+  sim.stars.pop();
+  check("membership shrink");
+});
+
+test("frontier pairs preserve nearest-foreign-port travel-year ties and floor ordering", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const left = sim.stars[1];
+  const right = sim.stars[2];
+  for (let i = 3; i < sim.stars.length; i++) {
+    sim.stars[i].x = 100 + i * 10;
+    sim.stars[i].y = 100;
+  }
+  sol.x = 0;
+  sol.y = 0;
+  left.x = 0.02;
+  left.y = 0;
+  right.x = -0.02;
+  right.y = 0;
+  assert.ok(intervene(sim, left.id, "seed").ok);
+  assert.ok(intervene(sim, right.id, "seed").ok);
+  const leftId = left.owner;
+  const rightId = right.owner;
+  assert.ok(left.id < right.id);
+  const solLeft = relationFor(sim, 0, leftId)!;
+  const solRight = relationFor(sim, 0, rightId)!;
+  const leftRight = relationFor(sim, leftId, rightId)!;
+  for (const relation of [solLeft, solRight, leftRight]) {
+    relation.status = "accord";
+    relation.sinceYear = sim.year;
+    relation.grievance = 0;
+    relation.pressure = 0;
+  }
+
+  reviewWar(sim);
+
+  // Sol's tie between left/right breaks to the smaller foreign star id (left).
+  assert.equal(solLeft.pressure, BORDER_PRESSURE_PER_REVIEW);
+  // Right's floored 2-year ties with both Sol and left also pick the smaller
+  // star id ("arcturus" < "sol"), so right borders left and not Sol.
+  assert.equal(solRight.pressure, 0);
+  assert.equal(leftRight.pressure, BORDER_PRESSURE_PER_REVIEW);
+});
+
+test("port distance table years match travelYears including the 2-year floor", () => {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  moveNearSol(sim, rival);
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const outpost = sim.stars[2];
+  outpost.x = sol.x + 0.001;
+  outpost.y = sol.y;
+  assert.ok(intervene(sim, outpost.id, "seed").ok);
+  const ports = sim.stars.filter(
+    (star) =>
+      star.owner >= 0 &&
+      !star.destroyed &&
+      star.facilities.some((facility) => facility.kind === "port"),
+  );
+  assert.ok(ports.length >= 3);
+  for (const [label, stars] of [
+    ["varied", ports],
+    ["floored", ports],
+  ] as const) {
+    if (label === "floored") {
+      outpost.x = sol.x + 0.0005;
+      outpost.y = sol.y;
+    }
+    const table = new PortDistanceTable(sim, stars);
+    const solIndex = table.index.get(sol)!;
+    const outpostIndex = table.index.get(outpost)!;
+    for (let i = 0; i < stars.length; i++) {
+      for (let j = 0; j < stars.length; j++) {
+        assert.equal(
+          table.distanceBetween(i, j),
+          i === j ? 0 : distanceLY(stars[i], stars[j]),
+          `${label} distance ${i}->${j}`,
+        );
+        assert.equal(
+          table.yearsBetween(i, j),
+          travelYears(sim, stars[i], stars[j]),
+          `${label} years ${i}->${j}`,
+        );
+      }
+    }
+    if (label === "floored") {
+      assert.equal(table.yearsBetween(solIndex, outpostIndex), 2);
+      assert.equal(table.yearsBetween(outpostIndex, solIndex), 2);
+    }
+  }
+  assert.equal(yearsFrom(0.1, 0.2), 2);
+  assert.equal(yearsFrom(10, 0.2), 50);
+});
+
+function convoyFixture() {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const enemy = sim.stars[1];
+  const front = sim.stars[2];
+  const rear = sim.stars[3];
+  assert.ok(intervene(sim, enemy.id, "seed").ok);
+  assert.ok(intervene(sim, front.id, "seed").ok);
+  assert.ok(intervene(sim, rear.id, "seed").ok);
+  front.owner = 0;
+  rear.owner = 0;
+  for (let i = 0; i < sim.stars.length; i++) {
+    const star = sim.stars[i];
+    if (star !== sol && star !== enemy && star !== front && star !== rear) {
+      star.x = 100 + i * 10;
+      star.y = 100;
+    }
+  }
+  sol.x = 0;
+  sol.y = 0;
+  front.x = 0.02;
+  front.y = 0;
+  enemy.x = 0.04;
+  enemy.y = 0;
+  rear.x = -0.2;
+  rear.y = 0;
+  const frontPort = portOf(front);
+  for (const resource of RESOURCES) frontPort.inventory[resource] = 0;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  stockPort(sim, rear, { food: 100000, fuel: 100000, metal: 100000 });
+  return { sim, sol, enemy, front, rear };
+}
+
+test("convoy ship index suppresses inbound duplicates and rear-most candidate parity holds", () => {
+  const { sim, sol, front, rear } = convoyFixture();
+  reviewWar(sim);
+  const sent = sim.ships.filter(
+    (ship) =>
+      ship.kind === "freighter" &&
+      ship.owner === 0 &&
+      ship.destination === front.id,
+  );
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].origin, rear.id, "rear-most surplus port is chosen");
+
+  // A second review sees the freighter already inbound and queues nothing new.
+  reviewWar(sim);
+  const afterSecond = sim.ships.filter(
+    (ship) =>
+      ship.kind === "freighter" &&
+      ship.owner === 0 &&
+      ship.destination === front.id,
+  );
+  assert.equal(afterSecond.length, 1);
+
+  // A pre-existing freighter (indexed before the review) also suppresses the
+  // dispatch that would otherwise come from the rear port.
+  const existing = convoyFixture();
+  assert.ok(dispatchShip(existing.sim, existing.sol.id, existing.front.id, "freighter").ok);
+  reviewWar(existing.sim);
+  const toFront = existing.sim.ships.filter(
+    (ship) =>
+      ship.kind === "freighter" &&
+      ship.owner === 0 &&
+      ship.destination === existing.front.id,
+  );
+  assert.equal(toFront.length, 1);
+  assert.equal(toFront[0].origin, existing.sol.id);
+
+  // Isolated sanity: the rear port's foreign distance exceeds Sol's, which is
+  // why it wins the rear-most ordering in the fixture above.
+  assert.ok(Math.abs(rear.x - existing.enemy.x) > Math.abs(sol.x - existing.enemy.x));
 });

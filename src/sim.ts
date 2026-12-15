@@ -76,6 +76,7 @@ import {
   MIN_HOME_DEFENCE_RESERVE,
   MIN_STAGING_POPULATION,
   nearestNeighbourSystems,
+  nearestNeighbourSystemsMany,
   ORBITAL_BLOCKADE_THRESHOLD,
   REIGNITION_MILITARIZATION_WEIGHT,
   REIGNITION_PRESSURE_WEIGHT,
@@ -398,13 +399,16 @@ export function shipSpeed(sim: Simulation, owner = 0): number {
     0.2,
   );
 }
+export function yearsFrom(distance: number, speed: number): number {
+  return Math.max(2, distance / speed);
+}
 export function travelYears(
   sim: Simulation,
   origin: Star,
   destination: Star,
   owner = origin.owner,
 ): number {
-  return Math.max(2, distanceLY(origin, destination) / shipSpeed(sim, owner));
+  return yearsFrom(distanceLY(origin, destination), shipSpeed(sim, owner));
 }
 export function getInventory(star: Star): Cargo {
   const c = emptyCargo();
@@ -3076,15 +3080,85 @@ function portsByFaction(sim: Simulation) {
   return ports;
 }
 
+function portStarsFrom(ports: Map<number, PortSite[]>): Star[] {
+  const stars: Star[] = [];
+  for (const sites of ports.values())
+    for (const site of sites) stars.push(site.star);
+  return stars;
+}
+
+/**
+ * Per-review distance matrix over the operating port sites (P <= 160).
+ * Distances use the exact `distanceLY` arithmetic (hypot * LIGHT_YEARS_PER_UNIT;
+ * hypot is sign-symmetric so the symmetric matrix equals both argument orders).
+ * Owner speeds are resolved once per owner (shipSpeed's own values, owner 0's
+ * tech scan included) and `yearsBetween` uses `yearsFrom`, the same
+ * max(2, distance / speed) arithmetic as `travelYears`.
+ */
+export class PortDistanceTable {
+  readonly stars: readonly Star[];
+  readonly index: ReadonlyMap<Star, number>;
+  readonly distances: Float64Array;
+  readonly speedByOwner: ReadonlyMap<number, number>;
+  private readonly speedBySite: Float64Array;
+
+  constructor(sim: Simulation, stars: readonly Star[]) {
+    this.stars = stars;
+    const p = stars.length;
+    const index = new Map<Star, number>();
+    const speedByOwner = new Map<number, number>();
+    const speedBySite = new Float64Array(p);
+    for (let i = 0; i < p; i++) {
+      const star = stars[i];
+      index.set(star, i);
+      let speed = speedByOwner.get(star.owner);
+      if (speed === undefined) {
+        speed = shipSpeed(sim, star.owner);
+        speedByOwner.set(star.owner, speed);
+      }
+      speedBySite[i] = speed;
+    }
+    const distances = new Float64Array(p * p);
+    for (let i = 0; i < p; i++) {
+      const a = stars[i];
+      for (let j = i + 1; j < p; j++) {
+        const b = stars[j];
+        const distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+        distances[i * p + j] = distance;
+        distances[j * p + i] = distance;
+      }
+    }
+    this.index = index;
+    this.distances = distances;
+    this.speedByOwner = speedByOwner;
+    this.speedBySite = speedBySite;
+  }
+
+  distanceBetween(from: number, to: number): number {
+    return this.distances[from * this.stars.length + to];
+  }
+
+  yearsBetween(from: number, to: number): number {
+    return yearsFrom(this.distanceBetween(from, to), this.speedBySite[from]);
+  }
+}
+
 function reachableRoutes(
   sim: Simulation,
   origins: PortSite[],
   destinations: PortSite[],
+  spatial?: PortDistanceTable,
 ) {
   const routes: ForeignRoute[] = [];
   for (const origin of origins) {
+    const originIndex = spatial?.index.get(origin.star);
     for (const destination of destinations) {
-      const years = travelYears(sim, origin.star, destination.star);
+      const destinationIndex = originIndex === undefined
+        ? undefined
+        : spatial?.index.get(destination.star);
+      const years = spatial && originIndex !== undefined && destinationIndex !== undefined
+        ? spatial.yearsBetween(originIndex, destinationIndex)
+        : travelYears(sim, origin.star, destination.star);
       if (years <= diplomaticRangeYears)
         routes.push({ origin, destination, years });
     }
@@ -3104,8 +3178,12 @@ function routesBetween(
   sim: Simulation,
   first: PortSite[],
   second: PortSite[],
+  spatial?: PortDistanceTable,
 ): ForeignRoute[] {
-  return [...reachableRoutes(sim, first, second), ...reachableRoutes(sim, second, first)];
+  return [
+    ...reachableRoutes(sim, first, second, spatial),
+    ...reachableRoutes(sim, second, first, spatial),
+  ];
 }
 
 /**
@@ -3195,6 +3273,7 @@ function reviewDiplomacy(
   sim: Simulation,
   ports: Map<number, PortSite[]>,
   index: RelationIndex,
+  spatial?: PortDistanceTable,
 ) {
   // One hoisted lookup per review; first star in array order wins like find.
   const starById = new Map<string, Star>();
@@ -3227,7 +3306,7 @@ function reviewDiplomacy(
     const incident = relation.lastIncident;
     if (incident && sim.year - incident.year >= 36)
       relation.pressure = Math.max(0, relation.pressure - 1);
-    const allRoutes = () => routesBetween(sim, first, second);
+    const allRoutes = () => routesBetween(sim, first, second, spatial);
     // Sorted iteration is kept only for the accord-trade branch below (it
     // walks routes until an offer fits); the [0]/first-ready branches take a
     // single-pass minimum instead of sorting.
@@ -3502,19 +3581,25 @@ function originsFor(
   ownSites: PortSite[],
   target: Star,
   garrisonCapByStar?: Map<Star, number>,
+  spatial?: PortDistanceTable,
+  targetIndex?: number,
 ): PortSite[] {
-  return ownSites
-    .filter(
-      (site) =>
-        travelYears(sim, site.star, target) <= diplomaticRangeYears
-        && invasionBudget(site.star, garrisonCapByStar?.get(site.star)) > 1e-12,
-    )
-    .sort(
-      (a, b) =>
-        travelYears(sim, a.star, target) - travelYears(sim, b.star, target)
-        || a.star.id.localeCompare(b.star.id),
-    )
-    .slice(0, MAX_INVASION_ORIGINS);
+  const entries: Array<{ site: PortSite; years: number }> = [];
+  const tableTargetIndex = targetIndex ?? spatial?.index.get(target);
+  for (const site of ownSites) {
+    const siteIndex = spatial?.index.get(site.star);
+    const years = spatial && siteIndex !== undefined && tableTargetIndex !== undefined
+      ? spatial.yearsBetween(siteIndex, tableTargetIndex)
+      : travelYears(sim, site.star, target);
+    if (!(years <= diplomaticRangeYears)) continue;
+    if (invasionBudget(site.star, garrisonCapByStar?.get(site.star)) <= 1e-12) continue;
+    entries.push({ site, years });
+  }
+  entries.sort(
+    (a, b) =>
+      a.years - b.years || a.site.star.id.localeCompare(b.site.star.id),
+  );
+  return entries.slice(0, MAX_INVASION_ORIGINS).map(({ site }) => site);
 }
 
 /** Dispatch one invasion group: escorts only from the first (nearest) origin, transports from every gathered origin. */
@@ -3536,7 +3621,8 @@ function planInvasion(
   factionId: number,
   enemyId: number,
   ports: Map<number, PortSite[]>,
-  garrisonCapByStar?: Map<Star, number>,
+  garrisonCapByStar: Map<Star, number> | undefined,
+  spatial: PortDistanceTable,
 ) {
   const ownSites = ports.get(factionId) ?? [];
   const enemySites = ports.get(enemyId) ?? [];
@@ -3548,7 +3634,7 @@ function planInvasion(
   );
   if (invasions.length) {
     for (const target of invasions) {
-      const origins = originsFor(sim, ownSites, target, garrisonCapByStar);
+      const origins = originsFor(sim, ownSites, target, garrisonCapByStar, spatial);
       if (origins.length) dispatchInvasionGroup(sim, origins, target, garrisonCapByStar);
     }
     return;
@@ -3561,8 +3647,10 @@ function planInvasion(
   let best: { origin: PortSite; destination: PortSite; years: number } | undefined;
   for (const origin of ownSites) {
     if (invasionBudget(origin.star, garrisonCapByStar?.get(origin.star)) <= 1e-12) continue;
+    const originIndex = spatial.index.get(origin.star)!;
     for (const destination of enemySites) {
-      const years = travelYears(sim, origin.star, destination.star);
+      const destinationIndex = spatial.index.get(destination.star)!;
+      const years = spatial.yearsBetween(originIndex, destinationIndex);
       if (years > diplomaticRangeYears) continue;
       if (
         !best
@@ -3577,9 +3665,10 @@ function planInvasion(
   }
   if (best) {
     const target = best.destination.star;
+    const targetIndex = spatial.index.get(target)!;
     dispatchInvasionGroup(
       sim,
-      originsFor(sim, ownSites, target, garrisonCapByStar),
+      originsFor(sim, ownSites, target, garrisonCapByStar, spatial, targetIndex),
       target,
       garrisonCapByStar,
     );
@@ -3595,7 +3684,12 @@ function canSpareFreighter(terminal: Facility): boolean {
   );
 }
 
-function nearestForeignPortDistance(sim: Simulation, star: Star): number {
+function nearestForeignPortDistance(
+  sim: Simulation,
+  star: Star,
+  precomputed?: Map<Star, number>,
+): number {
+  if (precomputed) return precomputed.get(star) ?? Infinity;
   let nearest = Infinity;
   for (const other of sim.stars) {
     if (other.owner < 0 || other.owner === star.owner || other.destroyed) continue;
@@ -3610,7 +3704,45 @@ function planSupplyConvoys(
   ports: Map<number, PortSite[]>,
   index: RelationIndex,
   neighboursByStar: Map<Star, Star[]>,
+  spatial: PortDistanceTable,
+  nearestForeignDistanceByStar: Map<Star, number>,
 ) {
+  // One O(S) pass buckets starving-invasion targets by invader faction
+  // (replacing a full stars.filter per faction). Buckets keep sim.stars order.
+  const invasionsByFaction = new Map<number, Star[]>();
+  for (const star of sim.stars) {
+    if (star.destroyed || star.owner < 0) continue;
+    const invasion = star.invasion;
+    if (!invasion || invasion.factionId === star.owner) continue;
+    const bucket = invasionsByFaction.get(invasion.factionId);
+    if (bucket) bucket.push(star);
+    else invasionsByFaction.set(invasion.factionId, [star]);
+  }
+  // One O(H) pass indexes freighter destinations by owner, replacing the
+  // per-target sim.ships.some scans; successful dispatches add their key so
+  // later checks observe them exactly like the live ships array did.
+  const freighterDestinationsByOwner = new Map<number, Set<string>>();
+  for (const ship of sim.ships) {
+    if (ship.kind !== "freighter") continue;
+    let destinations = freighterDestinationsByOwner.get(ship.owner);
+    if (!destinations) {
+      destinations = new Set();
+      freighterDestinationsByOwner.set(ship.owner, destinations);
+    }
+    destinations.add(ship.destination);
+  }
+  const hasFreighterTo = (owner: number, destinationId: string): boolean =>
+    freighterDestinationsByOwner.get(owner)?.has(destinationId) ?? false;
+  const noteFreighterTo = (owner: number, destinationId: string): void => {
+    let destinations = freighterDestinationsByOwner.get(owner);
+    if (!destinations) {
+      destinations = new Set();
+      freighterDestinationsByOwner.set(owner, destinations);
+    }
+    destinations.add(destinationId);
+  };
+  const p = spatial.stars.length;
+
   for (const faction of sim.factions) {
     const sites = ports.get(faction.id) ?? [];
     if (!sites.length) continue;
@@ -3618,13 +3750,7 @@ function planSupplyConvoys(
     // Beachheads first: one resupply freighter per starving invasion, from
     // the nearest surplus port. Only in an active war — a truce beachhead is
     // not autonomously resupplied into a new war.
-    const invasions = sim.stars.filter(
-      (star) =>
-        !star.destroyed
-        && star.owner >= 0
-        && star.owner !== faction.id
-        && star.invasion?.factionId === faction.id,
-    );
+    const invasions = invasionsByFaction.get(faction.id) ?? [];
     for (const target of invasions) {
       const invasion = target.invasion!;
       if (indexedRelationFor(index, faction.id, target.owner)?.status !== "war") continue;
@@ -3632,21 +3758,35 @@ function planSupplyConvoys(
       const needFuel = invasion.troops * TROOP_FUEL_PER_YEAR * BEACHHEAD_SUPPLY_HORIZON_YEARS;
       if (invasion.supplies.food >= needFood && invasion.supplies.fuel >= needFuel) continue;
       // One convoy already under way to this beachhead is enough per crossing.
-      if (sim.ships.some((s) => s.kind === "freighter" && s.owner === faction.id && s.destination === target.id)) continue;
-      const candidates = sites
-        .filter(
-          (site) =>
-            site.star.id !== target.id
-            && canSpareFreighter(site.terminal)
-            && travelYears(sim, site.star, target) <= diplomaticRangeYears,
-        )
-        .sort(
-          (a, b) =>
-            distanceLY(a.star, target) - distanceLY(b.star, target)
-            || a.star.id.localeCompare(b.star.id),
-        );
+      if (hasFreighterTo(faction.id, target.id)) continue;
+      const targetIndex = spatial.index.get(target);
+      const candidates: Array<{ site: PortSite; distance: number; years: number }> = [];
+      for (const site of sites) {
+        if (site.star.id === target.id) continue;
+        if (!canSpareFreighter(site.terminal)) continue;
+        let distance: number;
+        let years: number;
+        if (targetIndex !== undefined) {
+          const siteIndex = spatial.index.get(site.star)!;
+          distance = spatial.distances[siteIndex * p + targetIndex];
+          years = spatial.yearsBetween(siteIndex, targetIndex);
+        } else {
+          distance = distanceLY(site.star, target);
+          years = travelYears(sim, site.star, target);
+        }
+        if (!(years <= diplomaticRangeYears)) continue;
+        candidates.push({ site, distance, years });
+      }
+      candidates.sort(
+        (a, b) =>
+          a.distance - b.distance
+          || a.site.star.id.localeCompare(b.site.star.id),
+      );
       for (const candidate of candidates)
-        if (dispatchShip(sim, candidate.star.id, target.id, "freighter").ok) break;
+        if (dispatchShip(sim, candidate.site.star.id, target.id, "freighter").ok) {
+          noteFreighterTo(faction.id, target.id);
+          break;
+        }
     }
 
     // Own front ports: ordinary freighters from surplus ports, rear-most
@@ -3675,22 +3815,41 @@ function planSupplyConvoys(
     for (const destination of needyFront) {
       if (sent >= SUPPLY_CONVOYS_PER_REVIEW) break;
       // A front port with a supply freighter already inbound is not queued again.
-      if (sim.ships.some((s) => s.kind === "freighter" && s.owner === faction.id && s.destination === destination.star.id)) continue;
-      const candidates = sites
-        .filter(
-          (site) =>
-            site.star.id !== destination.star.id
-            && canSpareFreighter(site.terminal)
-            && travelYears(sim, site.star, destination.star) <= diplomaticRangeYears,
-        )
-        .sort(
-          (a, b) =>
-            nearestForeignPortDistance(sim, b.star) - nearestForeignPortDistance(sim, a.star)
-            || distanceLY(a.star, destination.star) - distanceLY(b.star, destination.star)
-            || a.star.id.localeCompare(b.star.id),
-        );
+      if (hasFreighterTo(faction.id, destination.star.id)) continue;
+      const destinationIndex = spatial.index.get(destination.star)!;
+      const candidates: Array<{
+        site: PortSite;
+        distance: number;
+        years: number;
+        foreignDistance: number;
+      }> = [];
+      for (const site of sites) {
+        if (site.star.id === destination.star.id) continue;
+        if (!canSpareFreighter(site.terminal)) continue;
+        const siteIndex = spatial.index.get(site.star)!;
+        const distance = spatial.distances[siteIndex * p + destinationIndex];
+        const years = spatial.yearsBetween(siteIndex, destinationIndex);
+        if (!(years <= diplomaticRangeYears)) continue;
+        candidates.push({
+          site,
+          distance,
+          years,
+          foreignDistance: nearestForeignPortDistance(
+            sim,
+            site.star,
+            nearestForeignDistanceByStar,
+          ),
+        });
+      }
+      candidates.sort(
+        (a, b) =>
+          b.foreignDistance - a.foreignDistance
+          || a.distance - b.distance
+          || a.site.star.id.localeCompare(b.site.star.id),
+      );
       for (const candidate of candidates)
-        if (dispatchShip(sim, candidate.star.id, destination.star.id, "freighter").ok) {
+        if (dispatchShip(sim, candidate.site.star.id, destination.star.id, "freighter").ok) {
+          noteFreighterTo(faction.id, destination.star.id);
           sent++;
           break;
         }
@@ -3711,6 +3870,8 @@ function planSupplyConvoys(
  */
 export function reviewWar(sim: Simulation) {
   const ports = portsByFaction(sim);
+  const portStars = portStarsFrom(ports);
+  const spatial = new PortDistanceTable(sim, portStars);
   // Ephemeral relation/neighbourhood indexes for this one review (Task 4):
   // pair + adjacency maps replace per-faction full-relation scans, and each
   // port's nearest-neighbour list is computed once here and reused by the
@@ -3720,13 +3881,11 @@ export function reviewWar(sim: Simulation) {
   // pressure are defined separately below, by nearest foreign port in warp
   // range, precisely so crowd-out cannot freeze them.)
   const index = buildRelationIndex(sim.relations, sim.factions.length);
-  const neighboursByStar = new Map<Star, Star[]>();
-  for (const sites of ports.values())
-    for (const site of sites)
-      neighboursByStar.set(
-        site.star,
-        nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT),
-      );
+  const neighboursByStar = nearestNeighbourSystemsMany(
+    sim,
+    portStars,
+    FRONTIER_NEIGHBOUR_COUNT,
+  );
   const neighboursOf = (star: Star): Star[] => {
     const cached = neighboursByStar.get(star);
     if (cached) return cached;
@@ -3741,11 +3900,23 @@ export function reviewWar(sim: Simulation) {
   // Garrison caps computed during mobilization, reused as the home-defence
   // reserve basis when invasion planning gathers staging ports below.
   const garrisonCapByStar = new Map<Star, number>();
+  // Per-owner ship totals for this review in one O(H) pass: fieldableForce
+  // reads these instead of re-scanning sim.ships for every faction. The map
+  // is populated after mobilization (the last phase before fieldable runs).
+  const shipTotalsByOwner = new Map<
+    number,
+    { aboardTroops: number; flightHulls: number }
+  >();
+  const noShipTotals = { aboardTroops: 0, flightHulls: 0 };
   const fieldableCache = new Map<number, FieldableForce>();
   const fieldableCached = (factionId: number): FieldableForce => {
     let force = fieldableCache.get(factionId);
     if (!force) {
-      force = fieldableForce(sim, factionId);
+      force = fieldableForce(
+        sim,
+        factionId,
+        shipTotalsByOwner.get(factionId) ?? noShipTotals,
+      );
       fieldableCache.set(factionId, force);
     }
     return force;
@@ -3826,6 +3997,24 @@ export function reviewWar(sim: Simulation) {
     }
   }
 
+  // Per-owner ship totals for fieldableForce, in one O(H) pass after
+  // mobilization (which mutates only troops, stocks and stationed hulls).
+  for (const ship of sim.ships) {
+    let totals = shipTotalsByOwner.get(ship.owner);
+    if (!totals) {
+      totals = { aboardTroops: 0, flightHulls: 0 };
+      shipTotalsByOwner.set(ship.owner, totals);
+    }
+    if (ship.kind === "troopTransport")
+      totals.aboardTroops += Math.max(
+        0,
+        typeof ship.troops === "number" && Number.isFinite(ship.troops)
+          ? ship.troops
+          : 0,
+      );
+    if (ship.kind === "warship") totals.flightHulls++;
+  }
+
   // Adjacent empires grind against each other even without a formal
   // incident. A frontier pair is a faction pair whose nearest foreign
   // operating port lies within diplomatic warp range of one of its ports —
@@ -3833,32 +4022,39 @@ export function reviewWar(sim: Simulation) {
   // is single-owner, same-owner systems crowd every foreign system out of
   // the nearest-five and pressure (hence reignition) died for good.
   // shipSpeed is recomputed per call by travelYears, so it is resolved once
-  // per faction here; the arithmetic below is travelYears' own, with the
-  // origin port's owner as the traveller. Ties break by star id.
+  // per owner in the port distance table; the arithmetic below is travelYears'
+  // own (yearsFrom), with the origin port's owner as the traveller. Ties break
+  // by star id. The same O(P^2) pass derives each port's nearest foreign-port
+  // distance for the supply-convoy rear-port ordering.
   const frontierPairs = new Set<number>();
-  const speedByFaction = new Map<number, number>();
-  for (const factionId of ports.keys()) speedByFaction.set(factionId, shipSpeed(sim, factionId));
-  for (const sites of ports.values())
-    for (const site of sites) {
-      const speed = speedByFaction.get(site.star.owner) ?? shipSpeed(sim, site.star.owner);
-      let nearest: Star | undefined;
-      let nearestYears = Infinity;
-      for (const [otherFactionId, otherSites] of ports) {
-        if (otherFactionId === site.star.owner) continue;
-        for (const other of otherSites) {
-          const years = Math.max(2, distanceLY(site.star, other.star) / speed);
-          if (
-            years < nearestYears
-            || (years === nearestYears && nearest && other.star.id < nearest.id)
-          ) {
-            nearest = other.star;
-            nearestYears = years;
-          }
-        }
+  const nearestForeignDistanceByStar = new Map<Star, number>();
+  const p = spatial.stars.length;
+  for (let i = 0; i < p; i++) {
+    const star = spatial.stars[i];
+    const speed = spatial.speedByOwner.get(star.owner) ?? shipSpeed(sim, star.owner);
+    let nearest: Star | undefined;
+    let nearestYears = Infinity;
+    let nearestDistance = Infinity;
+    const rowOffset = i * p;
+    for (let j = 0; j < p; j++) {
+      if (j === i) continue;
+      const other = spatial.stars[j];
+      if (other.owner === star.owner) continue;
+      const distance = spatial.distances[rowOffset + j];
+      nearestDistance = Math.min(nearestDistance, distance);
+      const years = yearsFrom(distance, speed);
+      if (
+        years < nearestYears
+        || (years === nearestYears && nearest && other.id < nearest.id)
+      ) {
+        nearest = other;
+        nearestYears = years;
       }
-      if (nearest && nearestYears <= diplomaticRangeYears)
-        frontierPairs.add(relationPairKey(site.star.owner, nearest.owner));
     }
+    nearestForeignDistanceByStar.set(star, nearestDistance);
+    if (nearest && nearestYears <= diplomaticRangeYears)
+      frontierPairs.add(relationPairKey(star.owner, nearest.owner));
+  }
 
   // War termination and reignition.
   for (const relation of sim.relations) {
@@ -3943,11 +4139,16 @@ export function reviewWar(sim: Simulation) {
       // cannot change which aggressor (if any) the score loop selects.
       const ownSites = ports.get(candidateId) ?? [];
       const enemySites = ports.get(other.id) ?? [];
-      const reachable = ownSites.some((own) =>
-        enemySites.some(
-          (enemy) => travelYears(sim, own.star, enemy.star) <= diplomaticRangeYears,
-        ),
-      );
+      const reachable = ownSites.some((own) => {
+        const ownIndex = spatial.index.get(own.star);
+        return enemySites.some((enemy) => {
+          const enemyIndex = spatial.index.get(enemy.star);
+          const years = ownIndex !== undefined && enemyIndex !== undefined
+            ? spatial.yearsBetween(ownIndex, enemyIndex)
+            : travelYears(sim, own.star, enemy.star);
+          return years <= diplomaticRangeYears;
+        });
+      });
       if (!reachable) continue;
       if (!fieldableCached(candidateId).canField) continue;
       const score =
@@ -3996,32 +4197,58 @@ export function reviewWar(sim: Simulation) {
   // above are reflected even though the index was built before it.
   for (const faction of sim.factions) {
     const enemyIds = warEnemiesOf(index, faction.id);
-    for (const enemyId of enemyIds) planInvasion(sim, faction.id, enemyId, ports, garrisonCapByStar);
+    for (const enemyId of enemyIds)
+      planInvasion(sim, faction.id, enemyId, ports, garrisonCapByStar, spatial);
   }
-  planSupplyConvoys(sim, ports, index, neighboursByStar);
+  planSupplyConvoys(
+    sim,
+    ports,
+    index,
+    neighboursByStar,
+    spatial,
+    nearestForeignDistanceByStar,
+  );
 }
 
 function autonomy(sim: Simulation) {
   let ports = portsByFaction(sim);
   if (reviewIndependence(sim, ports)) ports = portsByFaction(sim);
+  const portStars = portStarsFrom(ports);
+  const spatial = new PortDistanceTable(sim, portStars);
   // Built after independence review (which may found a civilization and push
   // relations) and shared with diplomacy + the war-dispatch enemy scan below.
   const index = buildRelationIndex(sim.relations, sim.factions.length);
-  reviewDiplomacy(sim, ports, index);
+  reviewDiplomacy(sim, ports, index, spatial);
   // Browsing the catalogue should never change the simulation's decisions.
   const free = sim.stars.filter((star) =>
     star.owner < 0 && !star.destroyed && !star.id.startsWith("survey-")
   );
+  // One O(H) ship bucket pass serves both colony-count and reserved-destination
+  // checks for every faction in this review.
+  const colonyShipsByOwner = new Map<
+    number,
+    { count: number; reserved: Set<string> }
+  >();
+  for (const ship of sim.ships) {
+    if (ship.kind !== "colony") continue;
+    let entry = colonyShipsByOwner.get(ship.owner);
+    if (!entry) {
+      entry = { count: 0, reserved: new Set() };
+      colonyShipsByOwner.set(ship.owner, entry);
+    }
+    entry.count++;
+    entry.reserved.add(ship.destination);
+  }
   for (const faction of sim.factions) {
     const sites = ports.get(faction.id);
     if (!sites?.length) continue;
     const owned = sites.map(({ star }) => star);
     const origin = owned[Math.floor(rnd(sim) * owned.length)];
+    const colonies = colonyShipsByOwner.get(faction.id);
     if (
       free.length &&
       rnd(sim) < (faction.disposition === "Expansionist" ? 0.83 : 0.65) &&
-      sim.ships.filter((s) => s.owner === faction.id && s.kind === "colony")
-        .length < 4
+      (colonies?.count ?? 0) < 4
     ) {
       const settlers = passengersFor(sim, faction.id, "colony");
       const ready = sites.filter(({ star, terminal }) =>
@@ -4029,12 +4256,10 @@ function autonomy(sim: Simulation) {
         RESOURCES.every((resource) => terminal.inventory[resource] >= shipSupplies.colony[resource])
       );
       if (ready.length) {
-        const reserved = new Set(sim.ships
-          .filter((ship) => ship.owner === faction.id && ship.kind === "colony")
-          .map((ship) => ship.destination));
+        const reserved = colonies?.reserved;
         const departure = ready[Math.floor(rnd(sim) * ready.length)].star;
         const destinations = free
-          .filter((star) => !reserved.has(star.id))
+          .filter((star) => !reserved?.has(star.id))
           .map((star) => ({ star, years: travelYears(sim, departure, star) }))
           .filter(({ years }) => years <= 210)
           .sort((a, b) =>
@@ -4067,13 +4292,13 @@ function autonomy(sim: Simulation) {
         ports.get(faction.id)?.filter((site) => readyWarship(sim, site)) ?? [];
       // War-enemy ports from the index adjacency (live statuses, so wars
       // declared moments ago in reviewDiplomacy count). Enemy ids ascend —
-      // the same order the old factions flatMap produced — and the route
-      // pick below sorts by byTravelTime, a total order over distinct
-      // port pairs, so enemy iteration order cannot change the dispatch.
+      // the same order the old factions flatMap produced — and minRoute picks
+      // the byTravelTime minimum (a total order over distinct port pairs), so
+      // enemy iteration order cannot change the dispatch.
       const enemies = warEnemiesOf(index, faction.id).flatMap(
         (id) => ports.get(id) ?? [],
       );
-      const route = reachableRoutes(sim, ready, enemies).sort(byTravelTime)[0];
+      const route = minRoute(reachableRoutes(sim, ready, enemies, spatial));
       if (route)
         dispatch(
           sim,

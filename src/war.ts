@@ -457,9 +457,130 @@ function nearestAmong(
  * top-k above. `frontlinePairs` is the caller that restricts candidates
  * (to owned systems), where survey materialization must not matter.
  */
+interface NeighbourCache {
+  signatureA: number;
+  signatureB: number;
+  byStar: Map<Star, Map<number, Star[]>>;
+}
+
+/**
+ * Persistent per-Simulation neighbour cache. The validation signature hashes
+ * stars.length, every star's destroyed flag, id characters and exact x/y bits
+ * (numeric only, no signature strings) in array order, so direct test or sim
+ * mutations to positions/destruction/membership invalidate the cache. Results
+ * are still produced only by `nearestAmong`, keeping its distance and id
+ * tie-break semantics exactly.
+ */
+const neighbourCaches = new WeakMap<Simulation, NeighbourCache>();
+const neighbourSignatureFloat = new Float64Array(1);
+const neighbourSignatureBits = new Uint32Array(neighbourSignatureFloat.buffer);
+let neighbourSignatureA = 0;
+let neighbourSignatureB = 0;
+
+function computeNeighbourSignature(sim: Simulation): void {
+  const stars = sim.stars;
+  let h1 = 0x811c9dc5 | 0;
+  let h2 = 0x9e3779b9 | 0;
+  h1 = Math.imul(h1 ^ stars.length, 16777619);
+  h2 = Math.imul(h2 ^ stars.length, 2246822519);
+  const f64 = neighbourSignatureFloat;
+  const u32 = neighbourSignatureBits;
+  for (let i = 0; i < stars.length; i++) {
+    const star = stars[i];
+    const destroyed = star.destroyed ? 0x85ebca6b : 0x27d4eb2f;
+    h1 = Math.imul(h1 ^ destroyed, 16777619);
+    h2 = Math.imul(h2 ^ destroyed, 2246822519);
+    f64[0] = star.x;
+    h1 = Math.imul(h1 ^ u32[0], 16777619);
+    h2 = Math.imul(h2 ^ u32[0], 2246822519);
+    h1 = Math.imul(h1 ^ u32[1], 16777619);
+    h2 = Math.imul(h2 ^ u32[1], 2246822519);
+    f64[0] = star.y;
+    h1 = Math.imul(h1 ^ u32[0], 16777619);
+    h2 = Math.imul(h2 ^ u32[0], 2246822519);
+    h1 = Math.imul(h1 ^ u32[1], 16777619);
+    h2 = Math.imul(h2 ^ u32[1], 2246822519);
+    const id = star.id;
+    h1 = Math.imul(h1 ^ id.length, 16777619);
+    h2 = Math.imul(h2 ^ id.length, 2246822519);
+    for (let k = 0; k < id.length; k++) {
+      const code = id.charCodeAt(k);
+      h1 = Math.imul(h1 ^ code, 16777619);
+      h2 = Math.imul(h2 ^ code, 2246822519);
+    }
+  }
+  neighbourSignatureA = h1;
+  neighbourSignatureB = h2;
+}
+
+function validatedNeighbourCache(sim: Simulation): NeighbourCache {
+  let cache = neighbourCaches.get(sim);
+  if (!cache) {
+    cache = {
+      signatureA: Number.NaN,
+      signatureB: Number.NaN,
+      byStar: new Map(),
+    };
+    neighbourCaches.set(sim, cache);
+  }
+  computeNeighbourSignature(sim);
+  if (
+    cache.signatureA !== neighbourSignatureA
+    || cache.signatureB !== neighbourSignatureB
+  ) {
+    cache.signatureA = neighbourSignatureA;
+    cache.signatureB = neighbourSignatureB;
+    cache.byStar.clear();
+  }
+  return cache;
+}
+
+function cachedNearestNeighbourSystems(
+  sim: Simulation,
+  star: Star,
+  wanted: number,
+  cache: NeighbourCache,
+): Star[] {
+  let counts = cache.byStar.get(star);
+  let list = counts?.get(wanted);
+  if (!list) {
+    list = nearestAmong(sim.stars, star, wanted, (other) => !other.destroyed);
+    if (counts) counts.set(wanted, list);
+    else {
+      counts = new Map();
+      counts.set(wanted, list);
+      cache.byStar.set(star, counts);
+    }
+  }
+  return list;
+}
+
 export function nearestNeighbourSystems(sim: Simulation, star: Star, count: number): Star[] {
   if (!star || !Number.isFinite(count)) return [];
-  return nearestAmong(sim.stars, star, count, (other) => !other.destroyed);
+  const wanted = Math.floor(count);
+  if (wanted <= 0) return [];
+  const cache = validatedNeighbourCache(sim);
+  return cachedNearestNeighbourSystems(sim, star, wanted, cache).slice();
+}
+
+/**
+ * Batched form of `nearestNeighbourSystems`: validates the shared cache once
+ * for the whole review, then serves/builds each star's list from the same
+ * cache. Values are identical to individual calls.
+ */
+export function nearestNeighbourSystemsMany(
+  sim: Simulation,
+  stars: readonly Star[],
+  count: number,
+): Map<Star, Star[]> {
+  const result = new Map<Star, Star[]>();
+  if (!Number.isFinite(count)) return result;
+  const wanted = Math.floor(count);
+  if (wanted <= 0) return result;
+  const cache = validatedNeighbourCache(sim);
+  for (const star of stars)
+    result.set(star, cachedNearestNeighbourSystems(sim, star, wanted, cache).slice());
+  return result;
 }
 
 /** Neighbourhood size scanned for frontlines (each end must list the other, or be listed by it, within this many nearest systems). */
@@ -748,15 +869,23 @@ export interface FieldableForce {
  * wars end by exhaustion only after repeated reviews in that state,
  * never by timer.
  */
-export function fieldableForce(sim: Simulation, factionId: number): FieldableForce {
+export function fieldableForce(
+  sim: Simulation,
+  factionId: number,
+  shipTotals?: { aboardTroops: number; flightHulls: number },
+): FieldableForce {
   let ports = 0;
   let stationedTroops = 0;
   let stationed = 0;
   let canRebuild = false;
+  let invasionTroops = 0;
   for (const star of sim.stars) {
     if (star.destroyed) continue;
-    if (star.invasion?.factionId === factionId)
-      stationedTroops += Math.max(0, finiteOrZero(star.invasion.troops));
+    if (star.invasion?.factionId === factionId) {
+      const invasion = Math.max(0, finiteOrZero(star.invasion.troops));
+      stationedTroops += invasion;
+      invasionTroops += invasion;
+    }
     if (star.owner !== factionId) continue;
     const population = Math.max(0, finiteOrZero(star.population));
     stationedTroops += Math.min(population, Math.max(0, finiteOrZero(star.troops)));
@@ -781,17 +910,18 @@ export function fieldableForce(sim: Simulation, factionId: number): FieldableFor
     )
       canRebuild = true;
   }
-  let invasionTroops = 0;
   let aboardTroops = 0;
   let flightHulls = 0;
-  for (const star of sim.stars)
-    if (!star.destroyed && star.invasion?.factionId === factionId)
-      invasionTroops += Math.max(0, finiteOrZero(star.invasion.troops));
-  for (const ship of sim.ships) {
-    if (ship.owner !== factionId) continue;
-    if (ship.kind === "troopTransport")
-      aboardTroops += Math.max(0, finiteOrZero(ship.troops));
-    if (ship.kind === "warship") flightHulls++;
+  if (shipTotals) {
+    aboardTroops = shipTotals.aboardTroops;
+    flightHulls = shipTotals.flightHulls;
+  } else {
+    for (const ship of sim.ships) {
+      if (ship.owner !== factionId) continue;
+      if (ship.kind === "troopTransport")
+        aboardTroops += Math.max(0, finiteOrZero(ship.troops));
+      if (ship.kind === "warship") flightHulls++;
+    }
   }
   const troopsTotal = stationedTroops + aboardTroops;
   const warshipsTotal = stationed + flightHulls;
