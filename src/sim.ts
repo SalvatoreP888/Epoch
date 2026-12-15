@@ -51,7 +51,6 @@ import {
   consumeMilitarySupplies,
   consumeTransportSupplies,
   equipTroops,
-  ESCORT_WARSHIPS_PER_INVASION,
   EXHAUSTION_REVIEWS_REQUIRED,
   EXHAUSTION_TRUCE_YEARS,
   factionMilitarization,
@@ -79,6 +78,7 @@ import {
   RIVALRY_GRIEVANCE_EASE_THRESHOLD,
   RIVALRY_MILITARIZATION_EASE_THRESHOLD,
   repairOrbitalDefense,
+  requiredEscortsForInvasion,
   resolveGroundBattle,
   resolveOrbitalBattle,
   SALVAGE_RECOVERY_PER_YEAR,
@@ -3176,8 +3176,11 @@ function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
  * Troops a staging port may embark while keeping its home-defence reserve and
  * never dropping the settlement below the staging population floor (crew for
  * this review's waves included). When the planner supplies the port's
- * garrison cap, the reserve is 25% of that cap (floored); otherwise it falls
- * back to half the current garrison (floored), as before multi-origin assembly.
+ * garrison cap, the reserve is 25% of that cap (floored), clamped to half the
+ * troops actually present so a population-scaled cap far above the
+ * sustainable garrison cannot strand every soldier at home (Task 10);
+ * otherwise it falls back to half the current garrison (floored), as before
+ * multi-origin assembly.
  */
 function invasionBudget(star: Star, garrisonCapTroops?: number): number {
   const population = Number.isFinite(star.population) ? Math.max(0, star.population) : 0;
@@ -3189,7 +3192,15 @@ function invasionBudget(star: Star, garrisonCapTroops?: number): number {
     garrisonCapTroops !== undefined && Number.isFinite(garrisonCapTroops)
       ? Math.max(
           MIN_HOME_DEFENCE_RESERVE,
-          Math.max(0, garrisonCapTroops) * HOME_DEFENCE_CAP_RESERVE_FRACTION,
+          // The cap-based reserve assumes the garrison was actually raised
+          // toward the cap. Population-scaled caps (Task 1) can exceed the
+          // inflow-sustainable garrison by orders of magnitude, which would
+          // strand the whole garrison at home forever; never reserve more
+          // than half the troops actually present.
+          Math.min(
+            Math.max(0, garrisonCapTroops) * HOME_DEFENCE_CAP_RESERVE_FRACTION,
+            troops * HOME_DEFENCE_RESERVE_FRACTION,
+          ),
         )
       : Math.max(MIN_HOME_DEFENCE_RESERVE, troops * HOME_DEFENCE_RESERVE_FRACTION);
   const byPop = Math.max(
@@ -3202,7 +3213,8 @@ function invasionBudget(star: Star, garrisonCapTroops?: number): number {
 /**
  * Send one invasion group from a single staging port: warship escorts first
  * (stationed hulls, or build-and-launch when the port holds a surplus above
- * the reserve floors), then troop-transport waves. Escorts are sent only when
+ * the reserve floors; count sized to the target by
+ * `requiredEscortsForInvasion`, Task 10), then troop-transport waves. Escorts are sent only when
  * opts.escorts is true (the default for single-origin calls); multi-origin
  * groups send escorts from the nearest origin only, so that origin's escorts
  * and transports share one computed voyage and co-arrive (arrivals resolve
@@ -3219,10 +3231,12 @@ function dispatchInvasionFrom(
   const origin = originSite.star;
   let budget = invasionBudget(origin, garrisonCapTroops);
   if (budget <= 1e-12) return;
-  const defensePoints = Number.isFinite(target.defense) ? Math.max(0, target.defense) : 0;
-  const capable = stationedHulls(target) > 0 || defensePoints > ORBITAL_BLOCKADE_THRESHOLD;
-  if (capable && opts.escorts !== false) {
-    for (let i = 0; i < ESCORT_WARSHIPS_PER_INVASION; i++) {
+  if (opts.escorts !== false) {
+    // Escort count scales with the target's orbital strength (Task 10) so a
+    // capped garrison plus repaired defence can actually be suppressed to
+    // the blockade threshold; zero when the target holds no blockade.
+    const escortCount = requiredEscortsForInvasion(sim, origin.owner, target);
+    for (let i = 0; i < escortCount; i++) {
       if (stationedHulls(origin) > 0) {
         if (!dispatch(sim, origin.id, target.id, "warship", "autonomous").ok) break;
         continue;

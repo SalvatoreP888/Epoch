@@ -141,6 +141,14 @@ export const WARSHIP_BUILD_FUEL_RESERVE = 150;
 export const STATIONED_WARSHIP_CAP = 3;
 /** Warship escorts dispatched from the staging port ahead of one invasion wave group. */
 export const ESCORT_WARSHIPS_PER_INVASION = 2;
+/**
+ * Hard ceiling on escorts sized for one invasion target (Task 10). Late-game
+ * targets hold up to STATIONED_WARSHIP_CAP hulls plus hundreds of defence
+ * points, so the old flat pair could never suppress the blockade; sizing now
+ * scales with the defender's strength but stops here so one wave cannot
+ * strip a whole navy.
+ */
+export const MAX_ESCORTS_PER_INVASION = 12;
 /** Troop transports launched per invasion target per war review. */
 export const MAX_TROOP_TRANSPORT_WAVES_PER_REVIEW = 3;
 /** Fraction of a staging port's current garrison that stays home as its defence reserve (fallback when no garrison cap is supplied). */
@@ -970,10 +978,41 @@ export function buildWarship(sim: Simulation, star: Star): ActionResult {
 }
 
 /** Tech strength multiplier for a faction's hulls, as in the original single-ship battle. */
-function warshipTechFactor(sim: Simulation, factionId: number): number {
+export function warshipTechFactor(sim: Simulation, factionId: number): number {
   return factionId === 0 && sim.research.completed.includes("kinetic-fleets")
     ? 2.2
     : 1.25;
+}
+
+/**
+ * Escorts an invasion of `target` should dispatch so the orbital blockade
+ * can actually be suppressed (Galaxy-depth Task 10): the defender's full
+ * orbital strength — stationed hulls at their tech factor plus current
+ * defence points, the same terms as `resolveOrbitalBattle` — divided by one
+ * attacker hull's strength at the attacker's tech factor, rounded up, plus
+ * one buffer hull. A target with no blockade (no hulls and defence at or
+ * below `ORBITAL_BLOCKADE_THRESHOLD`) needs none; any capable target keeps
+ * at least the historical `ESCORT_WARSHIPS_PER_INVASION` floor, and the
+ * count never exceeds `MAX_ESCORTS_PER_INVASION`. Pure state read: no RNG
+ * draws, so escort counts stay deterministic.
+ */
+export function requiredEscortsForInvasion(
+  sim: Simulation,
+  attackerFactionId: number,
+  target: Star,
+): number {
+  const defenderHulls = stationedHulls(target);
+  const defensePoints = Math.max(0, finiteOrZero(target.defense));
+  if (defenderHulls <= 0 && defensePoints <= ORBITAL_BLOCKADE_THRESHOLD) return 0;
+  const requiredPower =
+    defenderHulls * ORBITAL_HULL_STRENGTH * warshipTechFactor(sim, target.owner) +
+    defensePoints;
+  const attackerHullPower = ORBITAL_HULL_STRENGTH * warshipTechFactor(sim, attackerFactionId);
+  const required = Math.ceil(requiredPower / attackerHullPower) + 1;
+  return Math.min(
+    MAX_ESCORTS_PER_INVASION,
+    Math.max(ESCORT_WARSHIPS_PER_INVASION, required),
+  );
 }
 
 /**

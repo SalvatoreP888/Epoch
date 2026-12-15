@@ -71,7 +71,9 @@ import {
   GRIEVANCE_PER_CAPTURE,
   BORDER_PRESSURE_PER_REVIEW,
   HOME_DEFENCE_CAP_RESERVE_FRACTION,
+  MAX_ESCORTS_PER_INVASION,
   MAX_INVASION_ORIGINS,
+  requiredEscortsForInvasion,
   STALEMATE_QUIET_REVIEWS_REQUIRED,
   MILITARIZATION_DECAY_PER_REVIEW,
   MILITARIZATION_PER_CAPTURE,
@@ -97,6 +99,7 @@ import {
   repairOrbitalDefense,
   resolveGroundBattle,
   resolveOrbitalBattle,
+  stationedHulls,
   troopTransportCargo,
   WARSHIP_FUEL_COST,
   WARSHIP_METAL_COST,
@@ -2350,6 +2353,130 @@ test("multi-origin invasion launches transports from several ports, escorts only
 
 test("beachhead reinforcement is also multi-origin, escorts only from the nearest port", () => {
   assertMultiOriginDispatch(makeMultiOriginWar(true));
+});
+
+// --- Task 10: escorts sized to the target's orbital strength ---
+
+function makeEscortSizingWar() {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  // 0.5 light-years away: escorts and same-origin transports co-arrive.
+  rival.x = sol.x + 0.01;
+  rival.y = sol.y;
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  // A late-game style target: 3 stationed hulls (the planner cap) plus 125
+  // defence points, but an empty port so it cannot rebuild or repair —
+  // the invasion either breaks the blockade or it does not.
+  rival.population = 10;
+  rival.troops = 0.02;
+  rival.warships = 3;
+  rival.defense = 125;
+  emptyStar(sim, rival);
+  // Attacker origin: hulls already stationed, plus deep build stocks.
+  sol.population = 100;
+  sol.troops = 2;
+  sol.warships = 8;
+  stockPort(sim, sol, { food: 100000, fuel: 100000, metal: 100000 });
+  const relation = relationFor(sim, 0, rival.owner)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  return { sim, sol, rival, relation };
+}
+
+test("requiredEscortsForInvasion sizes escorts to hulls plus defence, capped and floored", () => {
+  const { sim, rival } = makeEscortSizingWar();
+  // Equal tech factors (1.25): (3*100*1.25 + 125) / (100*1.25) = 4, + 1 buffer = 5.
+  assert.equal(requiredEscortsForInvasion(sim, 0, rival), 5);
+  // Terran kinetic fleets raise only the attacker's factor: 500 / 220 -> 3 + 1.
+  sim.research.completed.push("kinetic-fleets");
+  assert.equal(requiredEscortsForInvasion(sim, 0, rival), 4);
+  sim.research.completed.length = 0;
+  // Weak but capable target keeps today's minimum escort pair.
+  rival.warships = 0;
+  rival.defense = 11;
+  assert.equal(requiredEscortsForInvasion(sim, 0, rival), 2);
+  // An overwhelming target clamps at the hard maximum.
+  rival.warships = 3;
+  rival.defense = 10000;
+  assert.equal(requiredEscortsForInvasion(sim, 0, rival), MAX_ESCORTS_PER_INVASION);
+  assert.equal(MAX_ESCORTS_PER_INVASION, 12);
+  // No blockade at all needs no escorts.
+  rival.warships = 0;
+  rival.defense = ORBITAL_BLOCKADE_THRESHOLD;
+  assert.equal(requiredEscortsForInvasion(sim, 0, rival), 0);
+});
+
+test("invasion of a 3-hull, 125-defence target launches at least four escorts from the nearest origin", () => {
+  const { sim, rival } = makeEscortSizingWar();
+  const expected = requiredEscortsForInvasion(sim, 0, rival);
+  assert.ok(expected >= 4, `formula requires ${expected} escorts`);
+  reviewWar(sim);
+  const escorts = sim.ships.filter(
+    (s) => s.kind === "warship" && s.owner === 0 && s.destination === rival.id,
+  );
+  assert.ok(escorts.length >= 4, `launched ${escorts.length} escorts, expected >= 4`);
+  assert.equal(escorts.length, expected, "launched exactly the required escort count");
+  assert.deepEqual(new Set(escorts.map((s) => s.origin)), new Set([sim.stars[0].id]));
+  assertMaterials(sim);
+});
+
+test("escorts suppress a strong target, transports land, and the world is captured within 100 years", () => {
+  const { sim, rival } = makeEscortSizingWar();
+  const defenderId = rival.owner;
+  reviewWar(sim);
+  let sawSuppression = false;
+  let sawInvasion = false;
+  // Sample every 0.1 year: a landing and the capture it causes can fall
+  // inside a single 1-year tick, which would hide the invasion itself.
+  for (let step = 0; step < 1000 && rival.owner === defenderId; step++) {
+    tick(sim, 0.1);
+    if (stationedHulls(rival) === 0 && rival.defense <= ORBITAL_BLOCKADE_THRESHOLD)
+      sawSuppression = true;
+    if (rival.invasion) sawInvasion = true;
+  }
+  assert.ok(sawSuppression, "escorts suppressed hulls and defence to the blockade threshold");
+  assert.ok(sawInvasion, "at least one transport landed after suppression");
+  assert.equal(rival.owner, 0, "target captured within 100 years");
+  assertMaterials(sim);
+});
+
+test("huge-population origin with a tiny sustainable garrison can still embark transports", () => {
+  const { sim, sol, rival } = makeEscortSizingWar();
+  rival.warships = 0; // defence 125 remains: escorts still required
+  // Late-game shape (measured at year 13000, seed 7): population in the
+  // ten-thousands makes the garrison cap — and 25% of it, the home-defence
+  // reserve — orders of magnitude larger than the inflow-sustainable
+  // garrison. Without clamping the reserve to the troops actually present,
+  // the invasion budget is zero forever and no transport ever launches.
+  emptyStar(sim, sol);
+  sol.population = 10000;
+  sol.troops = 0.4;
+  sol.warships = 0;
+  stockPort(sim, sol, { food: 2000, fuel: 2000, metal: 2000 });
+  reviewWar(sim);
+  const transports = sim.ships.filter(
+    (s) => s.kind === "troopTransport" && s.owner === 0 && s.destination === rival.id && s.origin === sol.id,
+  );
+  assert.ok(transports.length >= 1, "transport launched from the huge-population origin");
+  assertMaterials(sim);
+});
+
+test("weak undefended target still launches no escorts", () => {
+  const { sim, rival } = makeEscortSizingWar();
+  rival.warships = 0;
+  rival.defense = 0;
+  reviewWar(sim);
+  const escorts = sim.ships.filter(
+    (s) => s.kind === "warship" && s.owner === 0 && s.destination === rival.id,
+  );
+  assert.equal(escorts.length, 0);
+  const transports = sim.ships.filter(
+    (s) => s.kind === "troopTransport" && s.owner === 0 && s.destination === rival.id,
+  );
+  assert.ok(transports.length >= 1, "transports still launch against a weak target");
+  assertMaterials(sim);
 });
 
 function makeQuietWar() {
