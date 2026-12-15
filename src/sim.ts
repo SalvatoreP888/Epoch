@@ -141,6 +141,22 @@ export const resourceUnits: Record<Resource, string> = {
   food: "kt",
   science: "RP",
 };
+export interface TerranTechFlags {
+  "dyson-swarms": boolean;
+  "synthetic-biology": boolean;
+  "closed-cycle": boolean;
+  "stellar-forges": boolean;
+  "orbital-foundries": boolean;
+  "helium-breeding": boolean;
+  "deep-core": boolean;
+  "posthuman": boolean;
+  "distributed-minds": boolean;
+  "autonomous-haulers": boolean;
+  "fusion-torch": boolean;
+  "ion-drives": boolean;
+  "relativistic-weapons": boolean;
+  "railgun-batteries": boolean;
+}
 export type FacilityKind = "mine" | "refinery" | "farm" | "port" | "lab";
 export type ShipKind = "freighter" | "colony" | "warship" | "troopTransport";
 export type Intervention = "seed" | "independence" | "enrich" | "supernova";
@@ -1134,13 +1150,10 @@ export function createSimulation(seed = 7): Simulation {
   dispatchShip(sim, sol.id, sim.stars[4].id, "colony");
   const byKind = (kind: FacilityKind) =>
     sol.facilities.find((f) => f.kind === kind)!;
-  startHauler(sim, sol, byKind("mine"), byKind("refinery"), ["ore"], 180);
-  startHauler(sim, sol, byKind("refinery"), byKind("port"), [
-      "metal",
-      "fuel",
-  ]);
+  startHauler(sim, sol, byKind("mine"), byKind("refinery"), HAULER_ORE_MANIFEST, 180);
+  startHauler(sim, sol, byKind("refinery"), byKind("port"), HAULER_REFINERY_PORT_MANIFEST);
   // Task 8: mirrors the raised farm->port food ceiling in simulateWorld.
-  startHauler(sim, sol, byKind("farm"), byKind("port"), ["food"], 6000);
+  startHauler(sim, sol, byKind("farm"), byKind("port"), HAULER_FOOD_MANIFEST, 6000);
   sol.haulers.forEach((h, i) => {
     h.progress = 0.18 + i * 0.19;
     h.departureYear = sim.year - h.progress * h.totalYears;
@@ -1486,9 +1499,10 @@ function dispatch(
     message: `${ship.name} launched. ${Math.ceil(ship.totalYears)} years to ${destination.name}. Cargo is aboard; no resources teleport.`,
   };
 }
+const troopCountFormatter = new Intl.NumberFormat("en-US");
 /** Exact people count for log text (population units are millions). */
 function formatTroopCount(n: number): string {
-  return Math.round(n * 1_000_000).toLocaleString("en-US");
+  return troopCountFormatter.format(Math.round(n * 1_000_000));
 }
 /**
  * Launch one troop transport carrying `troops` stationed soldiers from the
@@ -1866,6 +1880,12 @@ export function queueResearch(sim: Simulation, techId: string): ActionResult {
     message: `Research begun: ${tech.name}. ${tech.duration} years of work ahead.`,
   };
 }
+const HAULER_ORE_MANIFEST: Resource[] = ["ore"];
+const HAULER_REFINERY_PORT_MANIFEST: Resource[] = ["metal", "fuel"];
+const HAULER_FUEL_MANIFEST: Resource[] = ["fuel"];
+const HAULER_FOOD_MANIFEST: Resource[] = ["food"];
+const HAULER_PORT_LAB_MANIFEST: Resource[] = ["metal", "fuel", "food"];
+
 function startHauler(
   sim: Simulation,
   star: Star,
@@ -1873,21 +1893,29 @@ function startHauler(
   to: Facility,
   resources: Resource[],
   target: number | Partial<Cargo> = Infinity,
+  terranFlags?: TerranTechFlags,
 ) {
-  if (star.haulers.some((h) => h.origin === from.id && h.destination === to.id))
-    return;
-  // Allocation-free early-out: when no requested resource is eligible
-  // (predicate mirrors the manifest filter below exactly), the manifest
-  // would load zero and refund itself — return before any allocation/mutation.
-  if (
-    !resources.some(
-      (r) =>
-        from.inventory[r] > 0.001 &&
-        to.inventory[r] <
-          (typeof target === "number" ? target : (target[r] ?? Infinity)),
-    )
-  )
-    return;
+  for (let i = 0; i < star.haulers.length; i++) {
+    const h = star.haulers[i];
+    if (h.origin === from.id && h.destination === to.id) return;
+  }
+  // Allocation-free eligibility check (mirrors the manifest filter below
+  // exactly): when no requested resource is eligible, the manifest would load
+  // zero and refund itself — return before any allocation/mutation.
+  const targetIsNumber = typeof target === "number";
+  const numericTarget = target as number;
+  const partialTarget = target as Partial<Cargo>;
+  let eligibleMask = 0;
+  let eligibleCount = 0;
+  for (let i = 0; i < resources.length; i++) {
+    const r = resources[i];
+    const ceiling = targetIsNumber ? numericTarget : (partialTarget[r] ?? Infinity);
+    if (from.inventory[r] > 0.001 && to.inventory[r] < ceiling) {
+      eligibleMask |= 1 << i;
+      eligibleCount++;
+    }
+  }
+  if (eligibleCount === 0) return;
   const originWorld = getFacilityWorld(star, from),
     destinationWorld = getFacilityWorld(star, to);
   const mode: TransportMode =
@@ -1899,27 +1927,20 @@ function startHauler(
   const load = emptyCargo();
   let capacity =
     (mode === "interplanetary" ? 72 : mode === "ascent" ? 24 : 12) *
-    (star.owner === 0 && sim.research.completed.includes("autonomous-haulers")
-      ? 2
-      : 1);
-  const ceiling = (r: Resource) =>
-    typeof target === "number" ? target : (target[r] ?? Infinity);
-  const eligible = resources.filter(
-    (r) => from.inventory[r] > 0.001 && to.inventory[r] < ceiling(r),
-  );
+    (terranComplete(sim, star, "autonomous-haulers", terranFlags) ? 2 : 1);
   // Share the manifest between requested resources so food and fuel cannot be
   // starved indefinitely by a long-running alloy delivery.
-  for (let i = 0; i < eligible.length; i++) {
-    const r = eligible[i];
-    const needed = Math.max(0, ceiling(r) - to.inventory[r]);
-    const amount = Math.min(
-      from.inventory[r],
-      capacity / (eligible.length - i),
-      needed,
-    );
+  let remaining = eligibleCount;
+  for (let i = 0; i < resources.length; i++) {
+    if (!(eligibleMask & (1 << i))) continue;
+    const r = resources[i];
+    const ceiling = targetIsNumber ? numericTarget : (partialTarget[r] ?? Infinity);
+    const needed = Math.max(0, ceiling - to.inventory[r]);
+    const amount = Math.min(from.inventory[r], capacity / remaining, needed);
     load[r] = amount;
     from.inventory[r] -= amount;
     capacity -= amount;
+    remaining--;
   }
   if (sumCargo(load) < 0.1) {
     for (const r of RESOURCES) from.inventory[r] += load[r];
@@ -1930,9 +1951,9 @@ function startHauler(
     destinationBody = star.worlds[destinationWorld];
   const transferBoost =
     star.owner === 0
-      ? sim.research.completed.includes("fusion-torch")
+      ? terranComplete(sim, star, "fusion-torch", terranFlags)
         ? 1.8
-        : sim.research.completed.includes("ion-drives")
+        : terranComplete(sim, star, "ion-drives", terranFlags)
           ? 1.2
           : 1
       : 1;
@@ -1968,17 +1989,44 @@ function startHauler(
   });
 }
 const defaultLabTarget = { metal: 120, fuel: 60, food: 120 };
-function researchLabTarget(sim: Simulation) {
+type LabTarget = { metal: number; fuel: number; food: number };
+const labTargetCache = new WeakMap<
+  Simulation,
+  {
+    completed: readonly string[];
+    count: number;
+    last: string | undefined;
+    target: LabTarget;
+  }
+>();
+function researchLabTarget(sim: Simulation): LabTarget {
+  const completed = sim.research.completed;
+  const last = completed[completed.length - 1];
+  const cached = labTargetCache.get(sim);
+  if (
+    cached &&
+    cached.completed === completed &&
+    cached.count === completed.length &&
+    cached.last === last
+  )
+    return cached.target;
   const candidates = sim.techs.filter(
     (t) =>
-      !sim.research.completed.includes(t.id) &&
-      t.prerequisites.every((p) => sim.research.completed.includes(p)),
+      !completed.includes(t.id) &&
+      t.prerequisites.every((p) => completed.includes(p)),
   );
-  return {
+  const target: LabTarget = {
     metal: Math.max(120, ...candidates.map((t) => t.cost.metal * 1.15 + 20)),
     fuel: Math.max(60, ...candidates.map((t) => t.cost.fuel * 1.15 + 15)),
     food: 120,
   };
+  labTargetCache.set(sim, {
+    completed,
+    count: completed.length,
+    last,
+    target,
+  });
+  return target;
 }
 /**
  * Fraction of farm carrying capacity (production / per-capita food term)
@@ -2006,31 +2054,66 @@ export function farmWorkforceFactor(population: number) {
   );
 }
 
+function terranTechFlags(sim: Simulation): TerranTechFlags {
+  const completed = sim.research.completed;
+  return {
+    "dyson-swarms": completed.includes("dyson-swarms"),
+    "synthetic-biology": completed.includes("synthetic-biology"),
+    "closed-cycle": completed.includes("closed-cycle"),
+    "stellar-forges": completed.includes("stellar-forges"),
+    "orbital-foundries": completed.includes("orbital-foundries"),
+    "helium-breeding": completed.includes("helium-breeding"),
+    "deep-core": completed.includes("deep-core"),
+    "posthuman": completed.includes("posthuman"),
+    "distributed-minds": completed.includes("distributed-minds"),
+    "autonomous-haulers": completed.includes("autonomous-haulers"),
+    "fusion-torch": completed.includes("fusion-torch"),
+    "ion-drives": completed.includes("ion-drives"),
+    "relativistic-weapons": completed.includes("relativistic-weapons"),
+    "railgun-batteries": completed.includes("railgun-batteries"),
+  };
+}
+
 /**
  * Terran-only completed-tech check, replicating the complete() closure inside
  * simulateWorld for the standalone rate helpers below (owner 0 only).
  */
-function terranComplete(sim: Simulation, star: Star, id: string) {
-  return star.owner === 0 && sim.research.completed.includes(id);
+function terranComplete(
+  sim: Simulation,
+  star: Star,
+  id: keyof TerranTechFlags,
+  flags?: TerranTechFlags,
+) {
+  if (star.owner !== 0) return false;
+  return flags ? flags[id] : sim.research.completed.includes(id);
 }
 
 /** Farm food production per year (kt/yr): the single formula simulateWorld produces with (times dt there). */
-export function farmFoodRatePerYear(sim: Simulation, star: Star): number {
-  const farm = star.facilities.find((f) => f.kind === "farm");
+export function farmFoodRatePerYear(
+  sim: Simulation,
+  star: Star,
+  farmArg?: Facility,
+  flags?: TerranTechFlags,
+): number {
+  const farm = farmArg ?? star.facilities.find((f) => f.kind === "farm");
   if (!farm) return 0;
-  const boost = terranComplete(sim, star, "dyson-swarms") ? 1.5 : 1;
+  const boost = terranComplete(sim, star, "dyson-swarms", flags) ? 1.5 : 1;
   return (
     farm.production *
     star.habitability *
     boost *
-    (terranComplete(sim, star, "synthetic-biology") ? 2 : 1) *
+    (terranComplete(sim, star, "synthetic-biology", flags) ? 2 : 1) *
     farmWorkforceFactor(star.population)
   );
 }
 
 /** Civilian food need per year (kt/yr) at current population, closed-cycle discounted; simulateWorld consumes this times dt. */
-export function civilianFoodNeedPerYear(sim: Simulation, star: Star): number {
-  return (1.2 + star.population * 0.00025) * (terranComplete(sim, star, "closed-cycle") ? 0.7 : 1);
+export function civilianFoodNeedPerYear(
+  sim: Simulation,
+  star: Star,
+  flags?: TerranTechFlags,
+): number {
+  return (1.2 + star.population * 0.00025) * (terranComplete(sim, star, "closed-cycle", flags) ? 0.7 : 1);
 }
 
 /**
@@ -2043,19 +2126,21 @@ export function civilianFoodNeedPerYear(sim: Simulation, star: Star): number {
 export function refineryRatesPerYear(
   sim: Simulation,
   star: Star,
+  refineryArg?: Facility,
+  flags?: TerranTechFlags,
 ): { ore: number; metal: number; fuel: number } {
-  const refinery = star.facilities.find((f) => f.kind === "refinery");
+  const refinery = refineryArg ?? star.facilities.find((f) => f.kind === "refinery");
   if (!refinery) return { ore: 0, metal: 0, fuel: 0 };
-  const ore = refinery.production * (terranComplete(sim, star, "dyson-swarms") ? 1.5 : 1);
+  const ore = refinery.production * (terranComplete(sim, star, "dyson-swarms", flags) ? 1.5 : 1);
   const metal =
     ore *
     0.45 *
-    (terranComplete(sim, star, "stellar-forges")
+    (terranComplete(sim, star, "stellar-forges", flags)
       ? 3
-      : terranComplete(sim, star, "orbital-foundries")
+      : terranComplete(sim, star, "orbital-foundries", flags)
         ? 1.5
         : 1);
-  const fuel = ore * 0.19 * (terranComplete(sim, star, "helium-breeding") ? 2 : 1);
+  const fuel = ore * 0.19 * (terranComplete(sim, star, "helium-breeding", flags) ? 2 : 1);
   return { ore, metal, fuel };
 }
 
@@ -2071,8 +2156,8 @@ export function sustainableTroopLimit(sim: Simulation, star: Star): number {
   const farm = star.facilities.find((f) => f.kind === "farm");
   const refinery = star.facilities.find((f) => f.kind === "refinery");
   if (!farm || !refinery) return 0;
-  const foodSurplus = Math.max(0, farmFoodRatePerYear(sim, star) - civilianFoodNeedPerYear(sim, star));
-  const rates = refineryRatesPerYear(sim, star);
+  const foodSurplus = Math.max(0, farmFoodRatePerYear(sim, star, farm) - civilianFoodNeedPerYear(sim, star));
+  const rates = refineryRatesPerYear(sim, star, refinery);
   const limit = Math.min(
     foodSurplus / TROOP_FOOD_PER_YEAR,
     rates.fuel / TROOP_FUEL_PER_YEAR,
@@ -2087,16 +2172,37 @@ function simulateWorld(
   dt: number,
   playerLabTarget: Partial<Cargo>,
   mining: MiningTickState,
+  flags: TerranTechFlags,
   instituteLabId?: string,
 ) {
   if (star.owner < 0 || star.destroyed) return;
-  const complete = (id: string) => terranComplete(sim, star, id);
-  const boost = complete("dyson-swarms") ? 1.5 : 1;
-  const mine = star.facilities.find((f) => f.kind === "mine")!,
-    refinery = star.facilities.find((f) => f.kind === "refinery")!,
-    farm = star.facilities.find((f) => f.kind === "farm")!,
-    port = star.facilities.find((f) => f.kind === "port")!,
-    lab = star.facilities.find((f) => f.kind === "lab")!;
+  const terran = star.owner === 0;
+  const boost = terran && flags["dyson-swarms"] ? 1.5 : 1;
+  let mine: Facility | undefined,
+    refinery: Facility | undefined,
+    farm: Facility | undefined,
+    port: Facility | undefined,
+    lab: Facility | undefined;
+  for (let i = 0; i < star.facilities.length; i++) {
+    const f = star.facilities[i];
+    switch (f.kind) {
+      case "mine":
+        if (!mine) mine = f;
+        break;
+      case "refinery":
+        if (!refinery) refinery = f;
+        break;
+      case "farm":
+        if (!farm) farm = f;
+        break;
+      case "port":
+        if (!port) port = f;
+        break;
+      case "lab":
+        if (!lab) lab = f;
+        break;
+    }
+  }
   if (!mine || !refinery || !farm || !port || !lab) return;
   // Mining-tech multipliers apply galaxy-wide (knowledge diffusion), unlike
   // the owner-gated complete() boosts above and below.
@@ -2106,7 +2212,7 @@ function simulateWorld(
       star.richness *
       dt *
       boost *
-      (complete("deep-core") ? 1.6 : 1) *
+      (terran && flags["deep-core"] ? 1.6 : 1) *
       mining.rates.multiplier,
   );
   mine.reserves = (mine.reserves || 0) - ore;
@@ -2177,7 +2283,7 @@ function simulateWorld(
   // sustainableTroopLimit all read one formula. Metal/fuel scale with the
   // ore actually refined this step: when refinery ore runs short, refined is
   // below the ideal ore rate and outputs scale by the same fraction.
-  const refineryRates = refineryRatesPerYear(sim, star);
+  const refineryRates = refineryRatesPerYear(sim, star, refinery, flags);
   const refined = consume(sim, refinery.inventory, "ore", refineryRates.ore * dt);
   const refinedFraction =
     refineryRates.ore > 0 && dt > 0 ? refined / (refineryRates.ore * dt) : 0;
@@ -2186,10 +2292,10 @@ function simulateWorld(
   // Galaxy-depth Task 1 workforce factor lives inside farmFoodRatePerYear
   // (from CURRENT population), so the saturation capacity below
   // (farmFoodProduced/dt) uses the boosted rate Task 9 surplus logic expects.
-  const farmFoodProduced = farmFoodRatePerYear(sim, star) * dt;
+  const farmFoodProduced = farmFoodRatePerYear(sim, star, farm, flags) * dt;
   produce(sim, farm.inventory, "food", farmFoodProduced);
-  const closedCycleFactor = complete("closed-cycle") ? 0.7 : 1;
-  const foodNeeded = civilianFoodNeedPerYear(sim, star) * dt;
+  const closedCycleFactor = terran && flags["closed-cycle"] ? 0.7 : 1;
+  const foodNeeded = civilianFoodNeedPerYear(sim, star, flags) * dt;
   const ate = consume(sim, farm.inventory, "food", foodNeeded);
   const adequate = ate + 1e-8 >= foodNeeded;
   // Task 8 food saturation: carrying capacity from this step's farm output
@@ -2217,11 +2323,11 @@ function simulateWorld(
   star.population *= Math.exp(
     (adequate ? 0.008 * saturationFactor : -0.003) *
       dt *
-      (complete("posthuman") ? 2 : 1),
+      (terran && flags["posthuman"] ? 2 : 1),
   );
   // Stationed troops then draw their own food/fuel/metal from the port;
   // any shortfall starves soldiers out of both troops and population.
-  consumeMilitarySupplies(sim, star, dt);
+  consumeMilitarySupplies(sim, star, dt, port);
   const work = Math.min(
     lab.production * dt,
     lab.inventory.metal / 0.12,
@@ -2235,7 +2341,7 @@ function simulateWorld(
     sim,
     lab.inventory,
     "science",
-    work * (complete("distributed-minds") ? 2 : 1),
+    work * (terran && flags["distributed-minds"] ? 2 : 1),
   );
   for (const h of star.haulers) {
     h.progress += dt / h.totalYears;
@@ -2260,24 +2366,30 @@ function simulateWorld(
     }
   }
   // Only allocate a fresh haulers array when something actually arrived.
-  if (star.haulers.some((h) => h.progress >= 1))
+  let haulerArrived = false;
+  for (let i = 0; i < star.haulers.length; i++)
+    if (star.haulers[i].progress >= 1) {
+      haulerArrived = true;
+      break;
+    }
+  if (haulerArrived)
     star.haulers = star.haulers.filter((h) => h.progress < 1);
-  startHauler(sim, star, mine, refinery, ["ore"], 180);
-  startHauler(sim, star, refinery, port, ["metal", "fuel"]);
+  startHauler(sim, star, mine, refinery, HAULER_ORE_MANIFEST, 180, flags);
+  startHauler(sim, star, refinery, port, HAULER_REFINERY_PORT_MANIFEST, Infinity, flags);
   // Fuel would otherwise be crowded out by alloy. A distinct manifest keeps both moving.
   // Task 8: the relocated institute lab (researchInstitute, hoisted per tick
   // by tick()) is fed at the player target even when an alien star hosts it,
   // so its stockpile can actually reach queued tech costs; every other
   // non-Terran lab keeps the default target.
   const labTarget =
-    star.owner === 0 || lab.id === instituteLabId
+    terran || lab.id === instituteLabId
       ? playerLabTarget
       : defaultLabTarget;
-  startHauler(sim, star, refinery, lab, ["fuel"], labTarget);
+  startHauler(sim, star, refinery, lab, HAULER_FUEL_MANIFEST, labTarget, flags);
   // Task 8: raised farm->port food ceiling (was 1800) so the saturation
   // surplus above can reach port stockpiles for troop upkeep.
-  startHauler(sim, star, farm, port, ["food"], 6000);
-  startHauler(sim, star, port, lab, ["metal", "fuel", "food"], labTarget);
+  startHauler(sim, star, farm, port, HAULER_FOOD_MANIFEST, 6000, flags);
+  startHauler(sim, star, port, lab, HAULER_PORT_LAB_MANIFEST, labTarget, flags);
   // Salvage recovery: wrecks pooled at this star are worked back into
   // port metal at SALVAGE_RECOVERY_PER_YEAR. Pool and port both count in
   // materialTotals, so the transfer needs no ledger entry.
@@ -2311,7 +2423,7 @@ function simulateWorld(
     }
   }
   // Orbital defence is built works: it only grows by spending port metal.
-  repairOrbitalDefense(sim, star, dt);
+  repairOrbitalDefense(sim, star, dt, port, flags);
   // Ground fortifications (Task 11): built beside orbital defence at
   // DEFENSE_METAL_PER_POINT kt/point, up to the cap at
   // FORTIFICATION_BUILD_PER_YEAR points/yr, only from port metal above
@@ -2337,7 +2449,6 @@ function simulateWorld(
         star.fortifications = current + paid / DEFENSE_METAL_PER_POINT;
     }
   }
-  star.stocks = getInventory(star);
 }
 export type CrossingOutcome = "arrived" | "lost";
 type Arrival = CrossingOutcome | "return";
@@ -3989,37 +4100,49 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   // Mining rates are tick-level: computed once for this whole tick() call and
   // refreshed only at research completion below (see MiningTickState).
   const miningState = freshMiningTickState(sim);
+  let terranFlags = terranTechFlags(sim);
   // Fixed simulation steps make pause, time acceleration and save restoration deterministic.
   while (sim.remainder + 1e-9 >= dt) {
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
-    for (const star of inhabited) simulateWorld(sim, star, dt, labTarget, miningState, instituteLabId);
+    const lastStep = sim.remainder + 1e-9 < dt;
+    const autonomyDue = sim.year + 1e-8 >= sim.nextAutonomy;
+    for (const star of inhabited)
+      simulateWorld(sim, star, dt, labTarget, miningState, terranFlags, instituteLabId);
+    // Stocks are written per tick (and before autonomy, their only in-sim
+    // reader) at the exact point the old per-step write happened: right after
+    // the world step, before battle/arrival/research mutations of this step.
+    // Per-star getInventory calls drop from every step to once per tick.
+    if (lastStep || autonomyDue) {
+      for (const star of inhabited) star.stocks = getInventory(star);
+    }
     for (const star of inhabited) {
+      // resolveGroundBattle is a no-op without an invasion (capture, the only
+      // owner-changing path, requires one), so skip it entirely.
+      if (!star.invasion) continue;
       const ownerBefore = star.owner;
       const troopsLostBefore = sim.troopsLost;
       const civilianDeathsBefore = sim.civilianWarDeaths;
       // Snapshot the whole-siege totals before this tick's battle: a
       // capture deletes the invasion, so the report must add the
       // returned per-tick summary to these pre-tick values.
-      const siegeBefore = star.invasion
-        ? {
-            casualtiesTaken: Number.isFinite(star.invasion.casualtiesTaken)
-              ? Math.max(0, star.invasion.casualtiesTaken!)
-              : 0,
-            defenderLossesDealt: Number.isFinite(star.invasion.defenderLossesDealt)
-              ? Math.max(0, star.invasion.defenderLossesDealt!)
-              : 0,
-            collateralTaken: Number.isFinite(star.invasion.collateralTaken)
-              ? Math.max(0, star.invasion.collateralTaken!)
-              : 0,
-            salvageRecovered: Number.isFinite(star.invasion.salvageRecovered)
-              ? Math.max(0, star.invasion.salvageRecovered!)
-              : 0,
-            landedYear: Number.isFinite(star.invasion.landedYear)
-              ? star.invasion.landedYear!
-              : undefined,
-          }
-        : undefined;
+      const siegeBefore = {
+        casualtiesTaken: Number.isFinite(star.invasion.casualtiesTaken)
+          ? Math.max(0, star.invasion.casualtiesTaken!)
+          : 0,
+        defenderLossesDealt: Number.isFinite(star.invasion.defenderLossesDealt)
+          ? Math.max(0, star.invasion.defenderLossesDealt!)
+          : 0,
+        collateralTaken: Number.isFinite(star.invasion.collateralTaken)
+          ? Math.max(0, star.invasion.collateralTaken!)
+          : 0,
+        salvageRecovered: Number.isFinite(star.invasion.salvageRecovered)
+          ? Math.max(0, star.invasion.salvageRecovered!)
+          : 0,
+        landedYear: Number.isFinite(star.invasion.landedYear)
+          ? star.invasion.landedYear!
+          : undefined,
+      };
       const summary = resolveGroundBattle(sim, star, dt);
       if (star.owner !== ownerBefore && ownerBefore >= 0) {
         // Ownership only changes hands on a garrison collapse inside
@@ -4039,38 +4162,46 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         );
       }
     }
-    const completed: Ship[] = [];
+    let completed: Ship[] | undefined;
     for (const ship of sim.ships) {
       if (ship.kind === "troopTransport")
         consumeTransportSupplies(sim, ship, dt);
       ship.progress += dt / ship.totalYears;
-      if (ship.progress >= 1) completed.push(ship);
+      if (ship.progress >= 1) (completed ??= []).push(ship);
     }
-    // Arrivals at one destination resolve warships first, then troop
-    // transports, then freighters/colonies, so an escort can suppress
-    // the orbit for a transport landing in the same tick. Destination,
-    // kind priority, then ship id keeps the order stable for any
-    // tick chunking.
-    completed.sort(
-      (a, b) =>
-        a.destination.localeCompare(b.destination) ||
-        ARRIVAL_KIND_PRIORITY[a.kind] - ARRIVAL_KIND_PRIORITY[b.kind] ||
-        a.id.localeCompare(b.id),
-    );
-    // Terminal ships are collected during the sorted arrival loop and
-    // removed with one filter afterwards (redirected "return" ships stay).
-    // onCrossingEnd still fires in-loop, in the same sorted order.
-    const finished = new Set<Ship>();
-    for (const ship of completed) {
-      const result = arrive(sim, ship);
-      if (result === "return") continue;
-      finished.add(ship);
-      onCrossingEnd?.(ship, result);
+    if (completed) {
+      // Arrivals at one destination resolve warships first, then troop
+      // transports, then freighters/colonies, so an escort can suppress
+      // the orbit for a transport landing in the same tick. Destination,
+      // kind priority, then ship id keeps the order stable for any
+      // tick chunking.
+      if (completed.length > 1)
+        completed.sort(
+          (a, b) =>
+            a.destination.localeCompare(b.destination) ||
+            ARRIVAL_KIND_PRIORITY[a.kind] - ARRIVAL_KIND_PRIORITY[b.kind] ||
+            a.id.localeCompare(b.id),
+        );
+      // Terminal ships are collected during the sorted arrival loop and
+      // removed with one filter afterwards (redirected "return" ships stay).
+      // onCrossingEnd still fires in-loop, in the same sorted order.
+      let finished: Set<Ship> | undefined;
+      for (const ship of completed) {
+        const result = arrive(sim, ship);
+        if (result === "return") continue;
+        (finished ??= new Set<Ship>()).add(ship);
+        onCrossingEnd?.(ship, result);
+      }
+      if (finished) sim.ships = sim.ships.filter((s) => !finished!.has(s));
+      let hadColony = false;
+      for (let i = 0; i < completed.length; i++)
+        if (completed[i].kind === "colony") {
+          hadColony = true;
+          break;
+        }
+      if (hadColony)
+        inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
     }
-    if (finished.size)
-      sim.ships = sim.ships.filter((s) => !finished.has(s));
-    if (completed.some((ship) => ship.kind === "colony"))
-      inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
     if (sim.research.active) {
       const tech = sim.techs.find((t) => t.id === sim.research.active)!;
       sim.research.progress += dt / tech.duration;
@@ -4085,8 +4216,10 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         const institute = researchInstitute(sim);
         instituteLabId = institute?.lab.id;
         // A completion is the only in-tick event that can change mining
-        // rates; refresh the tick-hoisted values for the next fixed step.
+        // rates or Terran tech boosts; refresh the tick-hoisted values for
+        // the next fixed step.
         refreshMiningTickState(sim, miningState);
+        terranFlags = terranTechFlags(sim);
         log(
           sim,
           "research",

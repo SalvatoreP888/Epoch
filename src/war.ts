@@ -21,6 +21,8 @@ import type {
   Simulation,
   Star,
   ActionResult,
+  Facility,
+  TerranTechFlags,
 } from "./sim";
 import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
 import {
@@ -62,6 +64,9 @@ export const TROOP_SUPPLY_PER_YEAR: Record<"food" | "fuel" | "metal", number> = 
   fuel: TROOP_FUEL_PER_YEAR,
   metal: TROOP_METAL_PER_YEAR,
 };
+const TROOP_SUPPLY_RESOURCES = ["food", "fuel", "metal"] as const;
+const TROOP_MOBILIZATION_RESOURCES = ["food", "fuel"] as const;
+const ALL_CARGO_RESOURCES = ["ore", "metal", "fuel", "food", "science"] as const;
 
 /** Metal (kt) that must be spent from the port per orbital-defence point repaired/built. */
 export const DEFENSE_METAL_PER_POINT = 2;
@@ -661,7 +666,7 @@ export function reserveFlooredAdditionalTroops(
   const population = Math.max(0, finiteOrZero(star.population));
   const existing = Math.min(population, Math.max(0, finiteOrZero(star.troops)));
   const limits: number[] = [];
-  for (const r of ["food", "fuel"] as const) {
+  for (const r of TROOP_MOBILIZATION_RESOURCES) {
     const upkeep = TROOP_SUPPLY_PER_YEAR[r] * horizon;
     const available = Math.max(
       0,
@@ -868,14 +873,15 @@ export function consumeMilitarySupplies(
   sim: Simulation,
   star: Star,
   dt: number,
+  portArg?: Facility,
 ): void {
   if (!Number.isFinite(dt) || dt <= 0) return;
   clampGarrison(sim, star);
   if (star.destroyed || star.owner < 0 || star.troops <= 0) return;
 
-  const port = star.facilities.find((f) => f.kind === "port");
+  const port = portArg ?? star.facilities.find((f) => f.kind === "port");
   let supplied = 1;
-  for (const resource of ["food", "fuel", "metal"] as const) {
+  for (const resource of TROOP_SUPPLY_RESOURCES) {
     const need = star.troops * TROOP_SUPPLY_PER_YEAR[resource] * dt;
     if (need <= 0) continue;
     const taken = port
@@ -927,10 +933,24 @@ export function consumeTransportSupplies(
 }
 
 /** Orbital-defence ceiling for a world, mirroring the research-gated caps in sim.ts. */
-export function orbitalDefenseCap(sim: Simulation, star: Star): number {
-  const has = (id: string) =>
-    star.owner === 0 && sim.research.completed.includes(id);
-  return has("relativistic-weapons") ? 350 : has("railgun-batteries") ? 200 : 125;
+export function orbitalDefenseCap(
+  sim: Simulation,
+  star: Star,
+  terranFlags?: TerranTechFlags,
+): number {
+  if (star.owner !== 0) return 125;
+  if (terranFlags)
+    return terranFlags["relativistic-weapons"]
+      ? 350
+      : terranFlags["railgun-batteries"]
+        ? 200
+        : 125;
+  const completed = sim.research.completed;
+  return completed.includes("relativistic-weapons")
+    ? 350
+    : completed.includes("railgun-batteries")
+      ? 200
+      : 125;
 }
 
 /**
@@ -942,15 +962,17 @@ export function repairOrbitalDefense(
   sim: Simulation,
   star: Star,
   dt: number,
+  portArg?: Facility,
+  terranFlags?: TerranTechFlags,
 ): void {
   if (!Number.isFinite(dt) || dt <= 0) return;
-  const cap = orbitalDefenseCap(sim, star);
+  const cap = orbitalDefenseCap(sim, star, terranFlags);
   let defense = Math.max(0, finiteOrZero(star.defense));
   if (defense >= cap) {
     star.defense = cap;
     return;
   }
-  const port = star.facilities.find((f) => f.kind === "port");
+  const port = portArg ?? star.facilities.find((f) => f.kind === "port");
   if (!port) {
     star.defense = defense;
     return;
@@ -1295,10 +1317,10 @@ const noGroundBattle = (durationYears: number): GroundBattleSummary => ({
 function settleInvasionSupplies(sim: Simulation, star: Star, supplies: Cargo): void {
   const port = star.facilities.find((f) => f.kind === "port");
   if (port) {
-    for (const resource of ["ore", "metal", "fuel", "food", "science"] as const)
+    for (const resource of ALL_CARGO_RESOURCES)
       port.inventory[resource] += Math.max(0, finiteOrZero(supplies[resource]));
   } else {
-    for (const resource of ["ore", "metal", "fuel", "food", "science"] as const)
+    for (const resource of ALL_CARGO_RESOURCES)
       sim.ledger.consumed[resource] += Math.max(0, finiteOrZero(supplies[resource]));
   }
 }
@@ -1363,7 +1385,7 @@ export function resolveGroundBattle(
 
   // Invader upkeep draws only on the invasion's own landed supplies.
   let supplied = 1;
-  for (const resource of ["food", "fuel", "metal"] as const) {
+  for (const resource of TROOP_SUPPLY_RESOURCES) {
     const need = invaders * TROOP_SUPPLY_PER_YEAR[resource] * dt;
     if (need <= 0) continue;
     const taken = consumeFrom(sim, invasion.supplies, resource, need);

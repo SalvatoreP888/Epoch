@@ -149,10 +149,11 @@ export function formatPopulation(n: number) {
     ? `${(n / 1000).toFixed(1)}B`
     : `${n.toFixed(n < 10 ? 1 : 0)}M`;
 }
+const peopleFormatter = new Intl.NumberFormat("en-US");
 /** Exact people count for small troop numbers (population units are millions). */
 export function formatPeople(n: number) {
   if (!Number.isFinite(n) || n <= 0) return "0";
-  return Math.round(n * 1_000_000).toLocaleString("en-US");
+  return peopleFormatter.format(Math.round(n * 1_000_000));
 }
 /**
  * War Room troop counts: exact people below one million (so 40,000 troops
@@ -162,8 +163,14 @@ export function formatTroopsDisplay(n: number) {
   if (!Number.isFinite(n) || n < 1) return formatPeople(n);
   return formatPopulation(n);
 }
+const tonnesDecimalFormatter = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 1,
+});
+const tonnesWholeFormatter = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 0,
+});
 export function formatTonnes(n: number) {
   return n >= 10000
     ? `${(n / 1000).toFixed(1)}k`
-    : n.toLocaleString(undefined, { maximumFractionDigits: n < 10 ? 1 : 0 });
+    : (n < 10 ? tonnesDecimalFormatter : tonnesWholeFormatter).format(n);
 }
