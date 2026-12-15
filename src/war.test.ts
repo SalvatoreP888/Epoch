@@ -5112,7 +5112,7 @@ test("enemy landing stamps landedYear and zeroed siege totals on the new invasio
   assertMaterials(sim);
 });
 
-test("tick capture log reports whole-siege invader and defender losses, civilians, salvage and duration", () => {
+test("tick capture log reports whole-siege battle losses, civilians, salvage and duration", () => {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   sim.nextWarReview = Infinity;
@@ -5143,16 +5143,16 @@ test("tick capture log reports whole-siege invader and defender losses, civilian
     .map((e) => e.message)
     .find((m) => m.includes("captured") && m.includes(sol.name));
   assert.ok(message, `capture logged: ${sim.events[0]?.message}`);
-  assert.ok(message!.includes("invader losses"), message);
-  assert.ok(message!.includes("defender losses"), message);
+  assert.ok(message!.includes("Battle losses during the siege: invader"), message);
+  assert.ok(/defender [\d.]+; civilians/.test(message!), message);
   assert.ok(message!.includes("civilians"), message);
   assert.ok(message!.includes("salvage"), message);
   assert.ok(/siege ([\d.]+) years/.test(message!), message);
   const years = Number(/siege ([\d.]+) years/.exec(message!)![1]);
   assert.ok(years >= 5, `duration includes the pre-fixture siege: ${message}`);
-  const invaderLosses = Number(/invader losses ([\d.]+)/.exec(message!)![1]);
+  const invaderLosses = Number(/Battle losses during the siege: invader ([\d.]+), defender/.exec(message!)![1]);
   assert.ok(invaderLosses > 0.2, `siege total grows past the snapshot: ${message}`);
-  const defenderLosses = Number(/defender losses ([\d.]+)/.exec(message!)![1]);
+  const defenderLosses = Number(/defender ([\d.]+); civilians/.exec(message!)![1]);
   assert.ok(defenderLosses > 0.3, `defender siege total grows too: ${message}`);
   assertMaterials(sim);
 });

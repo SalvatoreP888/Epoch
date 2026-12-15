@@ -2768,7 +2768,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
       log(
         sim,
         "conflict",
-        `${ship.name} was destroyed in the battle of ${target.name} (${orbitalLosses}). The defenders held. ${battleReport}`,
+        `${ship.name} was destroyed in the battle of ${target.name} (${orbitalLosses}). The defenders held. ${battleReport} Attacker ship health: ${Math.round(battle.attackerHealthAfter)}%.`,
         target.id,
         "engagement",
       );
@@ -3785,7 +3785,7 @@ export function reviewWar(sim: Simulation) {
           sim,
           relation,
           "truce",
-          `${pair} agreed to a ${EXHAUSTION_TRUCE_YEARS}-year armistice after 100 years with no resolved battle or capture. The grievances that started the war remain.`,
+          `${pair} agreed to a ${EXHAUSTION_TRUCE_YEARS}-year armistice after ${STALEMATE_QUIET_REVIEWS_REQUIRED * WAR_REVIEW_INTERVAL_YEARS} years with no resolved orbital battle or capture. The grievances that started the war remain.`,
           relation.lastIncident?.starId ?? relation.ports?.[0],
         );
       continue;
@@ -4033,7 +4033,7 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
         log(
           sim,
           "conflict",
-          `${sim.factions[star.owner].name} captured ${star.name} from ${sim.factions[ownerBefore].name}. The surviving invaders (${countLabel(star.troops)} troops) now garrison the world; the final assault cost ${countLabel(sim.troopsLost - troopsLostBefore)} troops and ${countLabel(sim.civilianWarDeaths - civilianDeathsBefore)} civilians. Siege totals: invader losses ${countLabel((siegeBefore?.casualtiesTaken ?? 0) + summary.invaderLoss)}; defender losses ${countLabel((siegeBefore?.defenderLossesDealt ?? 0) + summary.defenderLoss)}; civilians ${countLabel((siegeBefore?.collateralTaken ?? 0) + summary.collateral)}; salvage ${countLabel((siegeBefore?.salvageRecovered ?? 0) + summary.salvageMetal)} kt; siege ${countLabel(siegeYears)} years.`,
+          `${sim.factions[star.owner].name} captured ${star.name} from ${sim.factions[ownerBefore].name}. The surviving invaders (${countLabel(star.troops)} troops) now garrison the world; the final assault cost ${countLabel(sim.troopsLost - troopsLostBefore)} troops and ${countLabel(sim.civilianWarDeaths - civilianDeathsBefore)} civilians. Battle losses during the siege: invader ${countLabel((siegeBefore?.casualtiesTaken ?? 0) + summary.invaderLoss)}, defender ${countLabel((siegeBefore?.defenderLossesDealt ?? 0) + summary.defenderLoss)}; civilians ${countLabel((siegeBefore?.collateralTaken ?? 0) + summary.collateral)}; salvage ${countLabel((siegeBefore?.salvageRecovered ?? 0) + summary.salvageMetal)} kt; siege ${countLabel(siegeYears)} years.`,
           star.id,
           "engagement",
         );
@@ -4411,7 +4411,7 @@ export function migrateSimulation(value: unknown): Simulation | null {
       ? Math.min(star.warships * 100, Math.max(0, star.fleetHealth))
       : star.warships * 100;
     star.fortifications = Number.isFinite(star.fortifications)
-      ? Math.max(0, star.fortifications)
+      ? Math.min(FORTIFICATION_CAP, Math.max(0, star.fortifications))
       : 0;
     star.salvageMetal = Number.isFinite(star.salvageMetal) ? Math.max(0, star.salvageMetal) : 0;
     if (star.invasion !== undefined) {
