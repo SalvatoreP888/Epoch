@@ -177,6 +177,11 @@ export class Dots {
   setPerspectiveScale(value: number) {
     this.object.material.uniforms.perspectiveScale.value = value;
   }
+
+  /** True when the next add() would be ignored because the buffer is full. */
+  get isFull() {
+    return this.count >= this.capacity;
+  }
 }
 
 export class Routes {
@@ -231,6 +236,11 @@ export class Routes {
       upload(this.color, this.count);
     }
     this.count = 0;
+  }
+
+  /** True when the next add() would be ignored because the buffer is full. */
+  get isFull() {
+    return this.count >= this.capacity * 2;
   }
 }
 
@@ -301,6 +311,11 @@ export class Fills {
       upload(this.color, this.count);
     }
     this.count = 0;
+  }
+
+  /** True when the next addTriangle() would be ignored because the buffer is full. */
+  get isFull() {
+    return this.count + 3 > this.capacity * 3;
   }
 }
 

@@ -81,6 +81,12 @@ function scaleLabel(span: number) {
 
 class Labels {
   private readonly pool: HTMLSpanElement[] = [];
+  private readonly styles: Array<{
+    color: string;
+    kind: string;
+    hover: string;
+    transform: string;
+  }> = [];
   constructor(private readonly host: HTMLDivElement) {}
 
   draw(
@@ -91,15 +97,51 @@ class Labels {
     obstacles: ScreenBounds[],
   ) {
     const limit = width < 580 ? 7 : 16;
-    const rows = contacts
-      .filter((c) => c.label || c === hover)
-      .sort((a, b) =>
-        a === hover
-          ? -1
-          : b === hover
-            ? 1
-            : (b.priority ?? 0) - (a.priority ?? 0),
-      );
+    let rows: ScreenContact[];
+    const others: ScreenContact[] = [];
+    let integral = true;
+    let hoverPresent = false;
+    for (const contact of contacts) {
+      if (!contact.label && contact !== hover) continue;
+      if (contact === hover) {
+        hoverPresent = true;
+        continue;
+      }
+      const priority = contact.priority ?? 0;
+      if (!Number.isInteger(priority)) {
+        integral = false;
+        break;
+      }
+      others.push(contact);
+    }
+    if (!integral) {
+      rows = contacts
+        .filter((c) => c.label || c === hover)
+        .sort((a, b) =>
+          a === hover
+            ? -1
+            : b === hover
+              ? 1
+              : (b.priority ?? 0) - (a.priority ?? 0),
+        );
+    } else {
+      rows = [];
+      if (hoverPresent && hover) rows.push(hover);
+      const buckets = new Map<number, ScreenContact[]>();
+      for (const contact of others) {
+        const priority = contact.priority ?? 0;
+        let bucket = buckets.get(priority);
+        if (!bucket) {
+          bucket = [];
+          buckets.set(priority, bucket);
+        }
+        bucket.push(contact);
+      }
+      const priorities = [...buckets.keys()].sort((a, b) => b - a);
+      for (const priority of priorities) {
+        for (const contact of buckets.get(priority)!) rows.push(contact);
+      }
+    }
     const occupied: ScreenBounds[] = [];
     for (const contact of rows) {
       if (occupied.length === limit) break;
@@ -128,13 +170,35 @@ class Labels {
         node = document.createElement("span");
         this.host.append(node);
         this.pool.push(node);
+        this.styles.push({
+          color: "\u0000",
+          kind: "\u0000",
+          hover: "\u0000",
+          transform: "\u0000",
+        });
       }
+      const style = this.styles[i];
       if (node.textContent !== name) node.textContent = name;
-      node.style.color = contact.labelColor ?? "";
-      node.dataset.kind = kind;
-      node.dataset.hover = String(contact === hover);
-      node.hidden = false;
-      node.style.transform = `translate3d(${Math.round(bounds.left)}px,${Math.round(bounds.top)}px,0)`;
+      const color = contact.labelColor ?? "";
+      if (style.color !== color) {
+        style.color = color;
+        node.style.color = color;
+      }
+      if (style.kind !== kind) {
+        style.kind = kind;
+        node.dataset.kind = kind;
+      }
+      const hovered = String(contact === hover);
+      if (style.hover !== hovered) {
+        style.hover = hovered;
+        node.dataset.hover = hovered;
+      }
+      if (node.hidden) node.hidden = false;
+      const transform = `translate3d(${Math.round(bounds.left)}px,${Math.round(bounds.top)}px,0)`;
+      if (style.transform !== transform) {
+        style.transform = transform;
+        node.style.transform = transform;
+      }
       contact.target.bounds = { x: bounds.left, y: bounds.top, w: size, h: 18 };
       occupied.push(bounds);
     }
@@ -204,8 +268,17 @@ export function mountAtlas(
   let dragged = false,
     pinched = false;
   let lastTouch: { at: number; id: string } | undefined;
-  const focusStar = () =>
-    sim.stars.find((star) => star.id === starId) ?? sim.stars[0];
+  let focusCacheStars: Star[] | undefined;
+  let focusCache = new Map<string, Star>();
+  const focusStar = () => {
+    const stars = sim.stars;
+    if (focusCacheStars !== stars || focusCache.size !== stars.length) {
+      focusCacheStars = stars;
+      focusCache = new Map();
+      for (const candidate of stars) focusCache.set(candidate.id, candidate);
+    }
+    return focusCache.get(starId) ?? stars[0];
+  };
   const location =
     initial.center ??
     (initial.galaxyBand !== "galaxy" ? focusStar() : undefined);
@@ -684,7 +757,8 @@ export function mountAtlas(
     contacts: Contact[],
     camera: THREE.PerspectiveCamera,
   ) {
-    return contacts.flatMap((contact) => {
+    const result: ScreenContact[] = [];
+    for (const contact of contacts) {
       project.copy(contact.position).project(camera);
       if (
         project.z < -1 ||
@@ -692,18 +766,13 @@ export function mountAtlas(
         Math.abs(project.x) > 1.08 ||
         Math.abs(project.y) > 1.08
       )
-        return [];
-      return [
-        {
-          ...contact,
-          target: {
-            ...contact.target,
-            x: ((project.x + 1) * width) / 2,
-            y: ((1 - project.y) * height) / 2,
-          },
-        },
-      ];
-    });
+        continue;
+      const target = contact.target as AtlasTarget;
+      target.x = ((project.x + 1) * width) / 2;
+      target.y = ((1 - project.y) * height) / 2;
+      result.push(contact as ScreenContact);
+    }
+    return result;
   }
 
   function publish(now: number, band: GalaxyBand) {

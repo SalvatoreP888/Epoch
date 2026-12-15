@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type { Simulation, Star } from "../../sim";
-import { relationNames } from "../../diplomacy";
+import { relationNames, type FactionRelation } from "../../diplomacy";
 import { frontlinePairs } from "../../war";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import {
@@ -57,6 +57,18 @@ function phaseFor(text: string) {
   return (hash % 628) / 100;
 }
 
+function curvePoint(
+  position: THREE.Vector3,
+  from: THREE.Vector3,
+  to: THREE.Vector3,
+  lift: number,
+  fraction: number,
+) {
+  position.lerpVectors(from, to, fraction);
+  position.y += Math.sin(Math.PI * fraction) * lift;
+  return position;
+}
+
 function hull(points: THREE.Vector3[]) {
   points.sort((a, b) => a.x - b.x || a.z - b.z);
   const half = (ordered: THREE.Vector3[]) => {
@@ -75,6 +87,31 @@ function hull(points: THREE.Vector3[]) {
     return output.slice(0, -1);
   };
   return half(points).concat(half(points.reverse()));
+}
+
+interface TerritoryGroup {
+  owner: number;
+  points: THREE.Vector3[];
+  count: number;
+  sumX: number;
+  sumZ: number;
+  capital: Star | undefined;
+  capitalPop: number;
+}
+
+interface RelationLinkCache {
+  status: FactionRelation["status"];
+  firstId: number;
+  secondId: number;
+  firstName: string;
+  secondName: string;
+  id: string;
+  label: string;
+  color: string;
+  segments: number;
+  fill: number;
+  target: { kind: "star"; id: string; label: string; r: number };
+  position: THREE.Vector3;
 }
 
 interface ChartFrame {
@@ -108,6 +145,12 @@ export class GalacticScene {
   private readonly xyz = new THREE.Vector3();
   private readonly scratch = new THREE.Vector3();
   private readonly centroid = new THREE.Vector3();
+  private readonly relationCache = new WeakMap<FactionRelation, RelationLinkCache>();
+  private readonly territoryPointPool: THREE.Vector3[] = [];
+  private readonly territoryGroupPool: TerritoryGroup[] = [];
+  private readonly regions = new Map<number, Map<string, TerritoryGroup>>();
+  private readonly regionList: TerritoryGroup[] = [];
+  private readonly bestByOwner = new Map<number, TerritoryGroup>();
   private readonly previousEvents = new Map<number, number>();
   private frontlineCache: Array<[Star, Star]> = [];
   private frontlineSignature = "";
@@ -204,34 +247,46 @@ export class GalacticScene {
     // vertex light kept at 1 so faction colours stay true.
     this.fills.object.material.opacity =
       frame.layer === "political" ? 0.5 : 0.35;
-    type Group = {
-      owner: number;
-      points: THREE.Vector3[];
-      count: number;
-      sumX: number;
-      sumZ: number;
-      capital: Star | undefined;
-      capitalPop: number;
-    };
-    const regions = new Map<string, Group>();
+    for (const byRegion of this.regions.values()) byRegion.clear();
+    this.regionList.length = 0;
+    this.bestByOwner.clear();
+    let groupCursor = 0;
+    let pointCursor = 0;
     const padding = (frame.span / LIGHT_YEARS_PER_UNIT) * 0.011;
     for (const star of stars) {
       if (star.owner < 0 || star.destroyed) continue;
       const position = this.positions.get(star.id);
       if (!position || !this.onScreen(position, frame)) continue;
-      const key = star.owner + "/" + star.region;
-      let group = regions.get(key);
+      let byRegion = this.regions.get(star.owner);
+      if (!byRegion) {
+        byRegion = new Map();
+        this.regions.set(star.owner, byRegion);
+      }
+      let group = byRegion.get(star.region);
       if (!group) {
-        group = {
-          owner: star.owner,
-          points: [],
-          count: 0,
-          sumX: 0,
-          sumZ: 0,
-          capital: undefined,
-          capitalPop: -1,
-        };
-        regions.set(key, group);
+        group = this.territoryGroupPool[groupCursor];
+        if (!group) {
+          group = {
+            owner: star.owner,
+            points: [],
+            count: 0,
+            sumX: 0,
+            sumZ: 0,
+            capital: undefined,
+            capitalPop: -1,
+          };
+          this.territoryGroupPool.push(group);
+        }
+        groupCursor++;
+        group.owner = star.owner;
+        group.points.length = 0;
+        group.count = 0;
+        group.sumX = 0;
+        group.sumZ = 0;
+        group.capital = undefined;
+        group.capitalPop = -1;
+        byRegion.set(star.region, group);
+        this.regionList.push(group);
       }
       group.count++;
       group.sumX += position.x;
@@ -242,18 +297,22 @@ export class GalacticScene {
       }
       const points = group.points;
       for (let i = 0; i < 8; i++) {
+        let point = this.territoryPointPool[pointCursor];
+        if (!point) {
+          point = new THREE.Vector3();
+          this.territoryPointPool.push(point);
+        }
+        pointCursor++;
         const angle = (i * TAU) / 8;
-        points.push(
-          new THREE.Vector3(
-            position.x + Math.cos(angle) * padding,
-            -padding * 0.13,
-            position.z + Math.sin(angle) * padding,
-          ),
+        point.set(
+          position.x + Math.cos(angle) * padding,
+          -padding * 0.13,
+          position.z + Math.sin(angle) * padding,
         );
+        points.push(point);
       }
     }
-    const bestByOwner = new Map<number, Group>();
-    for (const group of regions.values()) {
+    for (const group of this.regionList) {
       const { owner, points, count } = group;
       const outline = hull(points);
       const faction = frame.sim.factions[owner];
@@ -282,11 +341,11 @@ export class GalacticScene {
             1,
           );
       }
-      const best = bestByOwner.get(owner);
-      if (!best || count > best.count) bestByOwner.set(owner, group);
+      const best = this.bestByOwner.get(owner);
+      if (!best || count > best.count) this.bestByOwner.set(owner, group);
     }
     if (frame.band !== "neighborhood") {
-      for (const group of bestByOwner.values()) {
+      for (const group of this.bestByOwner.values()) {
         if (!group.capital || group.count <= 0) continue;
         const faction = frame.sim.factions[group.owner];
         contacts.push({
@@ -311,6 +370,48 @@ export class GalacticScene {
     }
   }
 
+  private relationEntry(
+    relation: FactionRelation,
+    sim: Simulation,
+    status: Exclude<FactionRelation["status"], "neutral">,
+  ) {
+    const [firstId, secondId] = relation.factions;
+    const firstName = sim.factions[firstId].name;
+    const secondName = sim.factions[secondId].name;
+    let entry = this.relationCache.get(relation);
+    if (
+      !entry ||
+      entry.status !== status ||
+      entry.firstId !== firstId ||
+      entry.secondId !== secondId ||
+      entry.firstName !== firstName ||
+      entry.secondName !== secondName
+    ) {
+      const style = relationLinks[status];
+      const parties = relation.factions.map(
+        (id) => sim.factions[id].name.split(" ", 1)[0],
+      );
+      const label = `${relationNames[status]} · ${parties.join(" – ")}`;
+      const id = `relation-${relation.factions.join("-")}`;
+      entry = {
+        status,
+        firstId,
+        secondId,
+        firstName,
+        secondName,
+        id,
+        label,
+        color: style.color,
+        segments: style.segments === 1 ? 12 : style.segments,
+        fill: style.fill,
+        target: { kind: "star", id, label, r: 0 },
+        position: new THREE.Vector3(),
+      };
+      this.relationCache.set(relation, entry);
+    }
+    return entry;
+  }
+
   private addRelationLinks(frame: ChartFrame, contacts: Contact[]) {
     if (frame.layer !== "diplomacy") return;
     const start = new THREE.Vector3();
@@ -329,63 +430,52 @@ export class GalacticScene {
       const to = this.positions.get(endId);
       if (!from || !to) continue;
 
-      const style = relationLinks[relation.status];
-      const color = this.ink(style.color);
+      const entry = this.relationEntry(relation, frame.sim, relation.status);
+      const color = this.ink(entry.color);
       const lift = Math.min(from.distanceTo(to) * 0.22, 44);
-      const pointAt = (position: THREE.Vector3, fraction: number) => {
-        position.lerpVectors(from, to, fraction);
-        position.y += Math.sin(Math.PI * fraction) * lift;
-        return position;
-      };
-      const steps = style.segments === 1 ? 12 : style.segments;
-      for (let step = 0; step < steps; step++) {
-        this.routes.add(
-          pointAt(start, step / steps),
-          pointAt(end, (step + style.fill) / steps),
-          color,
-          0.86,
-        );
+      if (!this.routes.isFull) {
+        const steps = entry.segments;
+        for (let step = 0; step < steps; step++) {
+          this.routes.add(
+            curvePoint(start, from, to, lift, step / steps),
+            curvePoint(end, from, to, lift, (step + entry.fill) / steps),
+            color,
+            0.86,
+          );
+        }
       }
-      const position = pointAt(new THREE.Vector3(), 0.5);
-      if (!this.onScreen(position, frame)) continue;
-      const parties = relation.factions.map(
-        (id) => frame.sim.factions[id].name.split(" ", 1)[0],
-      );
-      const label = `${relationNames[relation.status]} · ${parties.join(" – ")}`;
+      const mid = this.scratch.lerpVectors(from, to, 0.5);
+      mid.y += Math.sin(Math.PI * 0.5) * lift;
+      if (!this.onScreen(mid, frame)) continue;
       contacts.push({
-        position,
-        target: {
-          kind: "star",
-          id: `relation-${relation.factions.join("-")}`,
-          label,
-          r: 0,
-        },
-        label,
-        labelColor: style.color,
+        position: entry.position.copy(mid),
+        target: entry.target,
+        label: entry.label,
+        labelColor: entry.color,
         priority: 8,
       });
     }
   }
 
   /**
-   * Cached frontline pairs, recomputed only when the ownership/relation
-   * signature changes. The signature is cheap to build per frame (owned
-   * undestroyed `id:owner` entries plus every relation's faction pair,
-   * status and sinceYear), so captures, destructions and war toggles —
-   * including a truce reigniting at a new sinceYear — always invalidate,
-   * while an unchanged galaxy reuses the pairs instead of rescanning
-   * every owned star against every materialized survey star per frame.
+   * Cached frontline pairs, recomputed only when their exact inputs change:
+   * owned undestroyed `id:owner` entries plus the faction pairs whose
+   * relation status is "war" (what `frontlinePairs` reads through
+   * `buildRelationIndex(...).warPairs`). Captures, destructions and war
+   * toggles always invalidate; an unchanged galaxy reuses the pairs instead
+   * of rescanning every owned star against every materialized survey star
+   * per frame. Relation statuses other than war and `sinceYear` are not
+   * inputs to `frontlinePairs`, so they are no longer part of the signature.
    */
   private frontlinesFor(sim: Simulation): Array<[Star, Star]> {
     const parts: string[] = [];
     for (const star of sim.stars)
       if (star.owner >= 0 && !star.destroyed) parts.push(`${star.id}:${star.owner}`);
-    parts.push("#relations");
+    parts.push("#war");
     for (const relation of sim.relations) {
+      if (relation.status !== "war") continue;
       const [first, second] = relation.factions;
-      parts.push(
-        `${Math.min(first, second)}-${Math.max(first, second)}:${relation.status}:${relation.sinceYear}`,
-      );
+      parts.push(`${Math.min(first, second)}-${Math.max(first, second)}`);
     }
     const signature = parts.join("\u0000");
     if (signature !== this.frontlineSignature || sim !== this.frontlineSim) {
@@ -440,24 +530,26 @@ export class GalacticScene {
       const pulse = diplomacy
         ? 0.78 + 0.22 * Math.sin(frame.motion * 2.4 + phase)
         : 0.9 + 0.1 * Math.sin(frame.motion * 1.6 + phase);
-      for (const offset of offsets) {
-        const ox = px * offset;
-        const oz = pz * offset;
-        for (let step = 0; step < segments; step++) {
-          const t0 = step / segments;
-          const t1 = (step + 1) / segments;
-          start.set(
-            from.x + dx * t0 + ox,
-            from.y + (to.y - from.y) * t0,
-            from.z + dz * t0 + oz,
-          );
-          end.set(
-            from.x + dx * t1 + ox,
-            from.y + (to.y - from.y) * t1,
-            from.z + dz * t1 + oz,
-          );
-          const dash = step % 2 === 0 ? 1 : 0.45;
-          this.routes.add(start, end, ink, baseLight * pulse * dash);
+      if (!this.routes.isFull) {
+        for (const offset of offsets) {
+          const ox = px * offset;
+          const oz = pz * offset;
+          for (let step = 0; step < segments; step++) {
+            const t0 = step / segments;
+            const t1 = (step + 1) / segments;
+            start.set(
+              from.x + dx * t0 + ox,
+              from.y + (to.y - from.y) * t0,
+              from.z + dz * t0 + oz,
+            );
+            end.set(
+              from.x + dx * t1 + ox,
+              from.y + (to.y - from.y) * t1,
+              from.z + dz * t1 + oz,
+            );
+            const dash = step % 2 === 0 ? 1 : 0.45;
+            this.routes.add(start, end, ink, baseLight * pulse * dash);
+          }
         }
       }
       if (!diplomacy) continue;
@@ -510,10 +602,13 @@ export class GalacticScene {
 
     const contacts: Contact[] = [];
     const capitals = new Set(sim.factions.map((faction) => faction.home));
-    this.positions.clear();
     for (const star of sim.stars) {
-      const position = starPosition(star);
-      this.positions.set(star.id, position);
+      let position = this.positions.get(star.id);
+      if (!position) {
+        position = new THREE.Vector3();
+        this.positions.set(star.id, position);
+      }
+      starPosition(star, position);
       if (!this.onScreen(position, frame)) continue;
       const selected = star.id === frame.selectedId;
       const capital = capitals.has(star.id);
