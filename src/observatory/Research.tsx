@@ -38,12 +38,14 @@ export default function Research({
   compact,
   paused,
   onNotice,
+  onMutate,
 }: {
   sim: Simulation;
   sandbox: boolean;
   compact: boolean;
   paused: boolean;
   onNotice: (message: string) => void;
+  onMutate?: () => void;
 }) {
   const [catalog, setCatalog] = useState<"propulsion" | "all">("propulsion");
   const [selection, setSelection] = useState("");
@@ -133,7 +135,11 @@ export default function Research({
           <button
             className="obs-action obs-primary-action"
             disabled={!ready}
-            onClick={() => onNotice(queueResearch(sim, selected.id).message)}
+            onClick={() => {
+              const result = queueResearch(sim, selected.id);
+              if (result.ok) onMutate?.();
+              onNotice(result.message);
+            }}
           >
             <FlaskConical size={16} aria-hidden="true" /> Begin research
           </button>

@@ -164,6 +164,7 @@ export default function App() {
   const autosaveWarnedRef = useRef(false);
   const dirtyRef = useRef(false);
   const pendingAutosaveRef = useRef<PendingAutosave | null>(null);
+  const atlasCacheRef = useRef<ReturnType<typeof presentAtlas> | null>(null);
   const [, render] = useState(0);
   const [view, setView] = useState<View>("Galaxy");
   const [selectedId, setSelectedId] = useState("sol");
@@ -274,10 +275,11 @@ export default function App() {
   syncWorlds(selected);
   const band = exploration.galaxyBand ?? "galaxy";
   const showDetail = exploration.level !== "galaxy" || !!inspected;
-  const atlas =
-    showDetail || view === "Logistics"
-      ? presentAtlas(sim, selected)
-      : { sim, star: selected };
+  const detailVisible =
+    view === "Galaxy" && showDetail && (compact ? sheetOpen : desktopDeck);
+  const atlasVisible = view === "Logistics" || detailVisible;
+  if (atlasVisible) atlasCacheRef.current = presentAtlas(sim, selected);
+  const atlas = atlasCacheRef.current ?? { sim, star: selected };
   const warRoomVisible = view === "Galaxy" && !viewedShip && tool === "observe";
   const stats =
     warRoomVisible || modal === "settings" ? getStats(sim) : null;
@@ -569,9 +571,11 @@ export default function App() {
       const dt = Math.min((now - last) / 1000, 0.5);
       last = now;
       const current = simRef.current;
-      const yearBefore = current.year;
-      tick(current, dt * speed * SIM_YEARS_PER_SECOND, options);
-      if (current.year !== yearBefore) dirtyRef.current = true;
+      const years = dt * speed * SIM_YEARS_PER_SECOND;
+      if (years > 0) {
+        tick(current, years, options);
+        dirtyRef.current = true;
+      }
       if (now - lastHud >= 140 && !document.hidden) {
         lastHud = now;
         render((n) => n + 1);
@@ -1203,6 +1207,9 @@ export default function App() {
               compact={compact}
               paused={paused}
               onNotice={notice}
+              onMutate={() => {
+                dirtyRef.current = true;
+              }}
             />
           )}
         </main>

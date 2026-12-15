@@ -1127,7 +1127,7 @@
 }
 .obs-chronicle li {
   content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
+  contain-intrinsic-size: auto 140px;
 }
 .obs-chronicle li > button,
 .obs-chronicle li > div {
@@ -1164,7 +1164,7 @@
 }
 .obs-fleet-table tbody tr {
   content-visibility: auto;
-  contain-intrinsic-size: auto 76px;
+  contain-intrinsic-size: auto 84px;
 }
 .obs-fleet-table td {
   border-bottom: 1px solid var(--line);
