@@ -665,7 +665,7 @@ export default function App() {
     };
     const idleSave = () => {
       pendingAutosaveRef.current = null;
-      if (pausedRef.current || !dirtyRef.current) return;
+      if (!dirtyRef.current) return;
       runAutoSave();
     };
     const flush = () => {
@@ -674,12 +674,7 @@ export default function App() {
       runAutoSave();
     };
     const id = window.setInterval(() => {
-      if (
-        pausedRef.current ||
-        !dirtyRef.current ||
-        pendingAutosaveRef.current
-      )
-        return;
+      if (!dirtyRef.current || pendingAutosaveRef.current) return;
       const idleWindow = window as unknown as IdleCapableWindow;
       if (typeof idleWindow.requestIdleCallback === "function") {
         const handle = idleWindow.requestIdleCallback(idleSave, {

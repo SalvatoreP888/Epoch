@@ -4501,6 +4501,11 @@ export function tick(
       sim.nextAutonomy += 12;
     }
   }
+  // Budget truncation leaves pending steps (lastStep never fired), so refresh
+  // the stocks display cache here; O(S) once per truncated frame.
+  if (stepsRun > 0 && sim.remainder + 1e-9 >= dt) {
+    for (const star of inhabited) star.stocks = getInventory(star);
+  }
   if (Math.abs(sim.remainder) < 1e-8) sim.remainder = 0;
   // No tick-end syncWorlds batch (derive-on-read, Task 4): world shares are
   // derived from star.population/facilities on demand at the App render site
