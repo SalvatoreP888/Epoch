@@ -37,6 +37,7 @@ import {
 } from "./sim";
 import {
   buildRelationIndex,
+  diplomaticRangeYears,
   dispositionMilitarizationFloor,
   relationFor,
   relationPairKey,
@@ -3958,6 +3959,89 @@ test("frontier pressure accrues even when a relation lists its factions in rever
   reviewWar(sim);
   assert.equal(relation.pressure, BORDER_PRESSURE_PER_REVIEW);
   assert.equal(relation.status, "accord", "low scores must not reignite on their own");
+});
+
+/**
+ * Two single-owner clusters stretched away from each other, so every port's
+ * five nearest systems are its own (the crowd-out that froze consolidated
+ * pockets) while the two centre stars sit `rivalX` units apart. Both drives
+ * are pinned to Sol's starting 0.2 so travel years are symmetric.
+ */
+function crowdedOutClusters(rivalX: number) {
+  const sim = createSimulation();
+  const sol = sim.stars[0];
+  const rival = sim.stars[1];
+  const solCluster = sim.stars.slice(2, 9);
+  const rivalCluster = sim.stars.slice(9, 16);
+  assert.ok(solCluster.length >= 5 && rivalCluster.length >= 5, "fixture needs two clusters");
+  sol.x = 0;
+  sol.y = 0;
+  solCluster.forEach((s, i) => {
+    s.x = -0.01 * (i + 1);
+    s.y = 0;
+  });
+  rival.x = rivalX;
+  rival.y = 0;
+  rivalCluster.forEach((s, i) => {
+    s.x = rivalX + 0.01 * (i + 1);
+    s.y = 0;
+  });
+  sim.stars.slice(16).forEach((s, i) => {
+    s.x = 100 + i * 10;
+    s.y = 100;
+  });
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const rivalId = rival.owner;
+  assert.ok(rivalId > 0);
+  sim.factions[rivalId].drive = 0.2;
+  for (const s of solCluster) s.owner = 0;
+  for (const s of rivalCluster) s.owner = rivalId;
+  const relation = relationFor(sim, 0, rivalId)!;
+  relation.status = "accord";
+  relation.sinceYear = sim.year;
+  relation.grievance = 0;
+  relation.pressure = 0;
+  return { sim, sol, rival, rivalId, relation };
+}
+
+test("frontier pressure accrues between crowded-out clusters when enemy ports are in warp range", () => {
+  // Centres 0.2 units (10 light-years) apart: a 50-year voyage at drive 0.2,
+  // inside diplomatic range, yet no enemy system is among either centre's
+  // five nearest systems.
+  const { sim, sol, rival, relation } = crowdedOutClusters(0.2);
+  assert.equal(isFrontierStar(sim, sol), false, "Sol's nearest five are its own");
+  assert.equal(isFrontierStar(sim, rival), false, "the rival centre's nearest five are its own");
+  assert.ok(
+    travelYears(sim, sol, rival) <= diplomaticRangeYears,
+    `centre voyage ${travelYears(sim, sol, rival)}y is in range`,
+  );
+
+  reviewWar(sim);
+  assert.equal(relation.pressure, BORDER_PRESSURE_PER_REVIEW);
+  reviewWar(sim);
+  assert.equal(relation.pressure, 2 * BORDER_PRESSURE_PER_REVIEW);
+  assert.equal(relation.status, "accord", "low scores must not reignite on their own");
+});
+
+test("frontier pressure does not accrue when the nearest enemy port is beyond diplomatic range", () => {
+  // Centres 10 units (500 light-years) apart: a 2500-year voyage at drive
+  // 0.2 both ways, far beyond diplomatic range.
+  const { sim, sol, rival, relation } = crowdedOutClusters(10);
+  assert.equal(isFrontierStar(sim, sol), false, "Sol's nearest five are its own");
+  assert.equal(isFrontierStar(sim, rival), false, "the rival centre's nearest five are its own");
+  assert.ok(
+    travelYears(sim, sol, rival) > diplomaticRangeYears,
+    `centre voyage ${travelYears(sim, sol, rival)}y is out of range`,
+  );
+  assert.ok(
+    travelYears(sim, rival, sol) > diplomaticRangeYears,
+    `return voyage ${travelYears(sim, rival, sol)}y is out of range`,
+  );
+
+  reviewWar(sim);
+  reviewWar(sim);
+  assert.equal(relation.pressure, 0);
+  assert.equal(relation.status, "accord");
 });
 
 test("militarization does not decay during rivalry, only in genuine peace", () => {

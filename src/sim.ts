@@ -3599,9 +3599,11 @@ export function reviewWar(sim: Simulation) {
   // Ephemeral relation/neighbourhood indexes for this one review (Task 4):
   // pair + adjacency maps replace per-faction full-relation scans, and each
   // port's nearest-neighbour list is computed once here and reused by the
-  // mobilization caps, the frontier-pair grind, and supply-convoy planning.
-  // Neighbour lists use the public helper unchanged — all undestroyed
-  // systems including unowned, so crowd-out semantics are preserved.
+  // mobilization caps and supply-convoy planning. Neighbour lists use the
+  // public helper unchanged — all undestroyed systems including unowned, so
+  // crowd-out semantics are preserved there. (Frontier pairs for border
+  // pressure are defined separately below, by nearest foreign port in warp
+  // range, precisely so crowd-out cannot freeze them.)
   const index = buildRelationIndex(sim.relations);
   const neighboursByStar = new Map<Star, Star[]>();
   for (const sites of ports.values())
@@ -3709,16 +3711,39 @@ export function reviewWar(sim: Simulation) {
     }
   }
 
-  // Adjacent empires (a foreign port among a system's nearest neighbours)
-  // grind against each other even without a formal incident.
+  // Adjacent empires grind against each other even without a formal
+  // incident. A frontier pair is a faction pair whose nearest foreign
+  // operating port lies within diplomatic warp range of one of its ports —
+  // NOT a foreign system among a port's nearest neighbours: once a pocket
+  // is single-owner, same-owner systems crowd every foreign system out of
+  // the nearest-five and pressure (hence reignition) died for good.
+  // shipSpeed is recomputed per call by travelYears, so it is resolved once
+  // per faction here; the arithmetic below is travelYears' own, with the
+  // origin port's owner as the traveller. Ties break by star id.
   const frontierPairs = new Set<string>();
+  const speedByFaction = new Map<number, number>();
+  for (const factionId of ports.keys()) speedByFaction.set(factionId, shipSpeed(sim, factionId));
   for (const sites of ports.values())
-    for (const site of sites)
-      for (const neighbour of neighboursOf(site.star))
-        if (neighbour.owner >= 0 && neighbour.owner !== site.star.owner)
-          frontierPairs.add(
-            `${Math.min(site.star.owner, neighbour.owner)}-${Math.max(site.star.owner, neighbour.owner)}`,
-          );
+    for (const site of sites) {
+      const speed = speedByFaction.get(site.star.owner) ?? shipSpeed(sim, site.star.owner);
+      let nearest: Star | undefined;
+      let nearestYears = Infinity;
+      for (const [otherFactionId, otherSites] of ports) {
+        if (otherFactionId === site.star.owner) continue;
+        for (const other of otherSites) {
+          const years = Math.max(2, distanceLY(site.star, other.star) / speed);
+          if (
+            years < nearestYears
+            || (years === nearestYears && nearest && other.star.id < nearest.id)
+          ) {
+            nearest = other.star;
+            nearestYears = years;
+          }
+        }
+      }
+      if (nearest && nearestYears <= diplomaticRangeYears)
+        frontierPairs.add(relationPairKey(site.star.owner, nearest.owner));
+    }
 
   // War termination and reignition.
   for (const relation of sim.relations) {
