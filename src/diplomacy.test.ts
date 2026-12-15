@@ -453,9 +453,9 @@ test("ephemeral relation index mirrors relationFor after pushes, replacement, an
   assert.equal(indexedRelationFor(index, 0, 3), undefined);
   assert.equal(indexedRelationFor(index, 9, 0), undefined);
   // Faction adjacency keeps sim.relations order per faction.
-  assert.deepEqual(index.byFaction.get(0), [relations[0], relations[1]]);
-  assert.deepEqual(index.byFaction.get(2), [relations[1], relations[2]]);
-  assert.equal(index.byFaction.get(99), undefined);
+  assert.deepEqual(index.byFaction[0], [relations[0], relations[1]]);
+  assert.deepEqual(index.byFaction[2], [relations[1], relations[2]]);
+  assert.equal(index.byFaction[99], undefined);
   // War-enemy adjacency is ascending and derived from live relation objects:
   // a later status flip is visible without rebuilding (statuses mutate in reviews).
   assert.deepEqual(warEnemiesOf(index, 0), [2]);
@@ -490,4 +490,40 @@ test("ephemeral relation index mirrors relationFor after pushes, replacement, an
     relationFor(sim, 0, 1),
   );
   assert.ok(relationFor(sim, 0, 1));
+});
+
+test("relationFor cached index: founding appends, misses, replacement, duplicate parity", () => {
+  const sim = createSimulation(7);
+  // Prime the index while there are no relations yet.
+  assert.equal(relationFor(sim, 0, 1), undefined);
+  // Founding appends relations in place; length change rebuilds the index.
+  assert.ok(intervene(sim, "arcturus", "seed").ok);
+  const relation = sim.relations[0];
+  assert.equal(relationFor(sim, 0, 1), relation);
+  assert.equal(relationFor(sim, 1, 0), relation);
+  // Self and unknown pairs miss.
+  assert.equal(relationFor(sim, 0, 0), undefined);
+  assert.equal(relationFor(sim, 1, 99), undefined);
+  assert.equal(relationFor(sim, 99, 0), undefined);
+  // Migration-style array replacement with the same length must rebuild.
+  const replacement = [newRelation(1, 2, 2400)];
+  assert.equal(replacement.length, sim.relations.length);
+  sim.relations = replacement;
+  assert.equal(relationFor(sim, 1, 2), replacement[0]);
+  assert.equal(relationFor(sim, 2, 1), replacement[0]);
+  assert.equal(relationFor(sim, 0, 1), undefined);
+
+  // Duplicate relations keep first-in-array-wins parity with the old scan.
+  const first = newRelation(0, 1, 2200);
+  const duplicate = newRelation(0, 1, 2300);
+  const legacy = [first, duplicate, newRelation(0, 2, 2200)];
+  const legacyFind = (a: number, b: number) => {
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    return legacy.find((r) => r.factions[0] === lo && r.factions[1] === hi);
+  };
+  const duplicateSim = { relations: legacy };
+  for (const [a, b] of [[0, 1], [1, 0], [0, 2], [2, 0], [0, 0], [1, 2]] as const)
+    assert.equal(relationFor(duplicateSim, a, b), legacyFind(a, b));
+  assert.equal(relationFor(duplicateSim, 0, 1), first);
 });

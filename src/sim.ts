@@ -3196,6 +3196,10 @@ function reviewDiplomacy(
   ports: Map<number, PortSite[]>,
   index: RelationIndex,
 ) {
+  // One hoisted lookup per review; first star in array order wins like find.
+  const starById = new Map<string, Star>();
+  for (const star of sim.stars)
+    if (!starById.has(star.id)) starById.set(star.id, star);
   const trading = new Set<FactionRelation>();
   for (const ship of sim.ships) {
     if (!ship.trade) continue;
@@ -3273,7 +3277,7 @@ function reviewDiplomacy(
       if (!route) continue;
       const { origin, destination } = route;
       const dispute =
-        sim.stars.find((star) => star.id === incident?.starId) ??
+        (incident ? starById.get(incident.starId) : undefined) ??
         destination.star;
       rememberPorts(relation, origin.star, destination.star);
       changeRelation(
@@ -3297,7 +3301,7 @@ function reviewDiplomacy(
       relation.lastExchangeYear !== undefined &&
       relation.lastExchangeYear >= relation.sinceYear;
     if (relation.pressure >= 3 && age >= (completedInAccord ? 48 : 96)) {
-      const site = sim.stars.find((star) => star.id === incident?.starId);
+      const site = incident ? starById.get(incident.starId) : undefined;
       changeRelation(
         sim,
         relation,
@@ -3715,7 +3719,7 @@ export function reviewWar(sim: Simulation) {
   // crowd-out semantics are preserved there. (Frontier pairs for border
   // pressure are defined separately below, by nearest foreign port in warp
   // range, precisely so crowd-out cannot freeze them.)
-  const index = buildRelationIndex(sim.relations);
+  const index = buildRelationIndex(sim.relations, sim.factions.length);
   const neighboursByStar = new Map<Star, Star[]>();
   for (const sites of ports.values())
     for (const site of sites)
@@ -3750,7 +3754,7 @@ export function reviewWar(sim: Simulation) {
   // Mobilization and fleet building.
   for (const faction of sim.factions) {
     const sites = ports.get(faction.id) ?? [];
-    const factionRelations = index.byFaction.get(faction.id) ?? [];
+    const factionRelations = index.byFaction[faction.id] ?? [];
     // Hulls are built at war — and at rivalry, as the deterrent that also keeps
     // the port war-ready (a stationed hull needs no build supplies to launch).
     const factionThreatened = factionRelations.some(
@@ -3831,7 +3835,7 @@ export function reviewWar(sim: Simulation) {
   // shipSpeed is recomputed per call by travelYears, so it is resolved once
   // per faction here; the arithmetic below is travelYears' own, with the
   // origin port's owner as the traveller. Ties break by star id.
-  const frontierPairs = new Set<string>();
+  const frontierPairs = new Set<number>();
   const speedByFaction = new Map<number, number>();
   for (const factionId of ports.keys()) speedByFaction.set(factionId, shipSpeed(sim, factionId));
   for (const sites of ports.values())
@@ -3904,7 +3908,7 @@ export function reviewWar(sim: Simulation) {
 
     if (
       (relation.status === "accord" || relation.status === "rivalry" || relation.status === "truce")
-      && frontierPairs.has(`${Math.min(firstId, secondId)}-${Math.max(firstId, secondId)}`)
+      && frontierPairs.has(relationPairKey(firstId, secondId))
     )
       relation.pressure = Math.max(0, Number.isFinite(relation.pressure) ? relation.pressure : 0)
         + BORDER_PRESSURE_PER_REVIEW;
@@ -3976,7 +3980,7 @@ export function reviewWar(sim: Simulation) {
   // a rivalry is armed suspicion, not peace, so it holds its militarization.
   for (const faction of sim.factions) {
     if (
-      (index.byFaction.get(faction.id) ?? []).some(
+      (index.byFaction[faction.id] ?? []).some(
         (r) => r.status === "war" || r.status === "rivalry",
       )
     )
@@ -4002,7 +4006,7 @@ function autonomy(sim: Simulation) {
   if (reviewIndependence(sim, ports)) ports = portsByFaction(sim);
   // Built after independence review (which may found a civilization and push
   // relations) and shared with diplomacy + the war-dispatch enemy scan below.
-  const index = buildRelationIndex(sim.relations);
+  const index = buildRelationIndex(sim.relations, sim.factions.length);
   reviewDiplomacy(sim, ports, index);
   // Browsing the catalogue should never change the simulation's decisions.
   const free = sim.stars.filter((star) =>

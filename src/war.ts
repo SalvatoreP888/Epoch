@@ -485,7 +485,7 @@ export function frontlinePairs(sim: Simulation): Array<[Star, Star]> {
   const pairs = new Map<string, [Star, Star]>();
   const owned = sim.stars.filter((star) => !star.destroyed && star.owner >= 0);
   // Ephemeral war-pair index for this call (no relation statuses change here).
-  const warPairs = buildRelationIndex(sim.relations).warPairs;
+  const warPairs = buildRelationIndex(sim.relations, sim.factions.length).warPairs;
   for (const star of owned) {
     for (const other of nearestAmong(owned, star, FRONTLINE_NEIGHBOUR_COUNT, () => true)) {
       if (other.owner === star.owner) continue;

@@ -127,31 +127,91 @@ export function initialRelations(
   );
 }
 
+/**
+ * Numeric pair-key radix. Faction ids are assigned sequentially via
+ * sim.factions.push, so every live id is a non-negative integer < 1e6 and the
+ * key min(a, b) * 1e6 + max(a, b) is collision-free.
+ */
+const PAIR_KEY_BASE = 1_000_000;
+
+interface RelationLookupCache {
+  /** The relations array the map was built from (migration may replace it). */
+  relations: readonly FactionRelation[];
+  length: number;
+  map: Map<number, FactionRelation>;
+}
+
+const relationLookupCache = new WeakMap<object, RelationLookupCache>();
+
+function buildRelationLookupMap(
+  relations: readonly FactionRelation[],
+): Map<number, FactionRelation> {
+  const map = new Map<number, FactionRelation>();
+  for (const relation of relations) {
+    const first = relation.factions[0];
+    const second = relation.factions[1];
+    // relationFor's scan matched only [min, max]-ordered pairs; malformed or
+    // out-of-invariant rows stay reachable through the linear fallback below.
+    if (first > second || first < 0 || second >= PAIR_KEY_BASE) continue;
+    const key = first * PAIR_KEY_BASE + second;
+    // First relation in array order wins, matching Array.prototype.find.
+    if (!map.has(key)) map.set(key, relation);
+  }
+  return map;
+}
+
 export function relationFor(
   sim: Pick<Simulation, "relations">,
   a: number,
   b: number,
-) {
-  const first = Math.min(a, b);
-  const second = Math.max(a, b);
-  return sim.relations.find(
-    (relation) =>
-      relation.factions[0] === first && relation.factions[1] === second,
-  );
+): FactionRelation | undefined {
+  const relations = sim.relations;
+  let cached = relationLookupCache.get(sim);
+  if (
+    !cached
+    || cached.relations !== relations
+    || cached.length !== relations.length
+  ) {
+    cached = {
+      relations,
+      length: relations.length,
+      map: buildRelationLookupMap(relations),
+    };
+    relationLookupCache.set(sim, cached);
+  }
+  const first = a < b ? a : b;
+  const second = a < b ? b : a;
+  if (
+    first < 0
+    || second >= PAIR_KEY_BASE
+    || !Number.isInteger(first)
+    || !Number.isInteger(second)
+  ) {
+    // Out-of-invariant inputs preserve the original linear-scan semantics.
+    return relations.find(
+      (relation) =>
+        relation.factions[0] === first && relation.factions[1] === second,
+    );
+  }
+  return cached.map.get(first * PAIR_KEY_BASE + second);
 }
 
-/** Order-independent key for an unordered faction pair. */
-export function relationPairKey(a: number, b: number): string {
-  return `${Math.min(a, b)}-${Math.max(a, b)}`;
+/** Order-independent numeric key for an unordered faction pair (ids < 1e6 invariant). */
+export function relationPairKey(a: number, b: number): number {
+  const first = a < b ? a : b;
+  const second = a < b ? b : a;
+  if (first < 0 || second >= PAIR_KEY_BASE)
+    throw new RangeError(`Faction id outside supported [0, 1e6) range: ${a}, ${b}`);
+  return first * PAIR_KEY_BASE + second;
 }
 
 export interface RelationIndex {
-  /** Pair key -> relation object (the same objects in sim.relations; first wins on duplicates, like relationFor's find). */
-  byPair: Map<string, FactionRelation>;
-  /** Faction id -> its relations, in sim.relations order. */
-  byFaction: Map<number, FactionRelation[]>;
+  /** Numeric pair key -> relation object (the same objects in sim.relations; first wins on duplicates, like relationFor's find). */
+  byPair: Map<number, FactionRelation>;
+  /** Faction id -> its relations, in sim.relations order (dense-indexed by faction id). */
+  byFaction: FactionRelation[][];
   /** War pairs as a snapshot at build time. Callers that must observe later status flips use indexedRelationFor/warEnemiesOf, which read live objects. */
-  warPairs: Set<string>;
+  warPairs: Set<number>;
 }
 
 /**
@@ -161,24 +221,30 @@ export interface RelationIndex {
  * migration) is never served stale — callers rebuild once per invocation,
  * after any founding, and the index holds the live relation objects so status
  * mutations made during the review are visible through the adjacency views.
+ * `factionCount` pre-sizes the adjacency array; callers with a Simulation pass
+ * sim.factions.length.
  */
 export function buildRelationIndex(
   relations: readonly FactionRelation[],
+  factionCount?: number,
 ): RelationIndex {
-  const byPair = new Map<string, FactionRelation>();
-  const byFaction = new Map<number, FactionRelation[]>();
-  const warPairs = new Set<string>();
+  const byPair = new Map<number, FactionRelation>();
+  const byFaction: FactionRelation[][] =
+    factionCount !== undefined ? new Array<FactionRelation[]>(factionCount) : [];
+  const warPairs = new Set<number>();
   for (const relation of relations) {
     const [first, second] = relation.factions;
+    if (first < 0 || second >= PAIR_KEY_BASE)
+      throw new RangeError(`Faction id outside supported [0, 1e6) range: ${first}, ${second}`);
     const key = relationPairKey(first, second);
     if (!byPair.has(key)) byPair.set(key, relation);
-    const firstList = byFaction.get(first);
+    const firstList = byFaction[first];
     if (firstList) firstList.push(relation);
-    else byFaction.set(first, [relation]);
+    else byFaction[first] = [relation];
     if (second !== first) {
-      const secondList = byFaction.get(second);
+      const secondList = byFaction[second];
       if (secondList) secondList.push(relation);
-      else byFaction.set(second, [relation]);
+      else byFaction[second] = [relation];
     }
     if (relation.status === "war") warPairs.add(key);
   }
@@ -197,7 +263,7 @@ export function indexedRelationFor(
 
 /** Factions currently at war with `factionId`, ascending. Reads live statuses, so flips made earlier in the same review count. */
 export function warEnemiesOf(index: RelationIndex, factionId: number): number[] {
-  const relations = index.byFaction.get(factionId);
+  const relations = index.byFaction[factionId];
   if (!relations) return [];
   const enemies: number[] = [];
   for (const relation of relations) {

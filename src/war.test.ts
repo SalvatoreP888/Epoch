@@ -4660,7 +4660,7 @@ test("neighbour-cached garrison/frontier variants match the public helpers", () 
         otherId >= 0 &&
         otherId !== 0 &&
         index.warPairs.has(relationPairKey(0, otherId));
-      const factionAtWar = (index.byFaction.get(0) ?? []).some(
+      const factionAtWar = (index.byFaction[0] ?? []).some(
         (r) => r.status === "war",
       );
       assert.equal(
