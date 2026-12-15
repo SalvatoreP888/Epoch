@@ -101,6 +101,17 @@ function lightYears(value: number) {
     : `${(value < 10 ? lightYearsDecimalFormat : lightYearsWholeFormat).format(value)} ly`;
 }
 
+// Task 6: frame-budget tick slicing. Each frame runs at most ~8 ms of fixed
+// 0.1-year steps and carries unprocessed years in a capped backlog, so one
+// slow frame (or a hidden-tab catch-up) cannot spiral into hundreds of
+// synchronous steps at 100x/1000x.
+const SIM_STEP_MS = 0.1;
+const SIM_FRAME_BUDGET_MS = 8;
+const SIM_MIN_STEPS_PER_FRAME = 8;
+const SIM_MAX_STEPS_PER_FRAME = 600;
+const SIM_INITIAL_BUDGET_STEPS = 200;
+const SIM_BACKLOG_CAP_YEARS = 500;
+
 type IdleCapableWindow = {
   requestIdleCallback?: (
     callback: () => void,
@@ -163,6 +174,11 @@ export default function App() {
   // cleared by the next successful save (autosave or manual).
   const autosaveWarnedRef = useRef(false);
   const dirtyRef = useRef(false);
+  // Requested years not yet simulated by the budgeted tick loop, and the
+  // smoothed per-step cost that sets each frame's step budget (starts at the
+  // 200-step initial budget: 8 ms / 200 = 0.04 ms).
+  const backlogRef = useRef(0);
+  const msPerStepRef = useRef(SIM_FRAME_BUDGET_MS / SIM_INITIAL_BUDGET_STEPS);
   const pendingAutosaveRef = useRef<PendingAutosave | null>(null);
   const atlasCacheRef = useRef<ReturnType<typeof presentAtlas> | null>(null);
   const [, render] = useState(0);
@@ -551,6 +567,9 @@ export default function App() {
   }, [shipViewId, viewedShip, sim]);
 
   useEffect(() => {
+    // Pausing, changing speed or toggling sandbox restarts the loop; drop
+    // any pending catch-up backlog so a new playback session starts fresh.
+    backlogRef.current = 0;
     if (paused) return;
     let last = performance.now();
     let lastHud = last;
@@ -571,11 +590,42 @@ export default function App() {
       const dt = Math.min((now - last) / 1000, 0.5);
       last = now;
       const current = simRef.current;
-      const years = dt * speed * SIM_YEARS_PER_SECOND;
-      if (years > 0) {
-        tick(current, years, options);
-        dirtyRef.current = true;
+      const years = dt * speed * SIM_YEARS_PER_SECOND + backlogRef.current;
+      const stepsWanted = Math.floor((years + 1e-9) / SIM_STEP_MS);
+      let consumed = 0;
+      if (stepsWanted > 0) {
+        const budgetSteps = Math.min(
+          SIM_MAX_STEPS_PER_FRAME,
+          Math.max(
+            SIM_MIN_STEPS_PER_FRAME,
+            Math.floor(SIM_FRAME_BUDGET_MS / msPerStepRef.current),
+          ),
+        );
+        // Always run at least one step when one is due (budgetSteps >= min).
+        const steps = Math.min(stepsWanted, budgetSteps);
+        const yearBefore = current.year;
+        const started = performance.now();
+        tick(current, steps * SIM_STEP_MS, {
+          autoPropulsion: options.autoPropulsion,
+          onCrossingEnd: options.onCrossingEnd,
+          stepBudget: steps,
+        });
+        const elapsed = performance.now() - started;
+        consumed = Math.max(0, current.year - yearBefore);
+        const stepsRan = Math.max(1, Math.round(consumed / SIM_STEP_MS));
+        const sample = elapsed / stepsRan;
+        if (Number.isFinite(sample) && sample > 0) {
+          msPerStepRef.current =
+            msPerStepRef.current * 0.5 + sample * 0.5;
+        }
+        if (consumed > 0) dirtyRef.current = true;
       }
+      // Years requested but not simulated stay queued (capped) for later
+      // frames; sim.remainder is not used because stepBudget would strand it.
+      backlogRef.current = Math.min(
+        SIM_BACKLOG_CAP_YEARS,
+        Math.max(0, years - consumed),
+      );
       if (now - lastHud >= 140 && !document.hidden) {
         lastHud = now;
         render((n) => n + 1);

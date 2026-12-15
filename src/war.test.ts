@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import React from "react";
 import { renderToString } from "react-dom/server";
@@ -5603,4 +5604,82 @@ test("convoy ship index suppresses inbound duplicates and rear-most candidate pa
   // Isolated sanity: the rear port's foreign distance exceeds Sol's, which is
   // why it wins the rear-most ordering in the fixture above.
   assert.ok(Math.abs(rear.x - existing.enemy.x) > Math.abs(sol.x - existing.enemy.x));
+});
+
+test("tick stepBudget slices the fixed-step sequence bit-identically", () => {
+  const hash = (sim: Simulation) =>
+    createHash("sha256").update(JSON.stringify(sim)).digest("hex");
+
+  // Whole-year slicing: one tick(a, 50) call ≡ five calls of
+  // tick(b, 10, { stepBudget: 100 }) (500 fixed 0.1-year steps in both).
+  const a = createSimulation(7);
+  const b = createSimulation(7);
+  const startYear = a.year;
+  tick(a, 50);
+  for (let i = 0; i < 5; i++) tick(b, 10, { stepBudget: 100 });
+  assert.equal(a.year, startYear + 50);
+  assert.equal(b.year, a.year);
+  assert.equal(b.remainder, a.remainder);
+  assert.equal(b.rng, a.rng);
+  assert.equal(hash(b), hash(a));
+
+  // Fractional boundary: tick(c, 0.3) ≡ three one-step calls of 0.1y; the
+  // third step relies on the existing 1e-9 remainder tolerance.
+  const c = createSimulation(7);
+  const d = createSimulation(7);
+  tick(c, 0.3);
+  for (let i = 0; i < 3; i++) tick(d, 0.1, { stepBudget: 1 });
+  assert.ok(Math.abs(c.year - (startYear + 0.3)) < 1e-9);
+  assert.equal(d.year, c.year);
+  assert.equal(d.remainder, c.remainder);
+  assert.equal(d.rng, c.rng);
+  assert.equal(hash(d), hash(c));
+
+  // Budget-truncated call leaves the remainder intact (0.35 - 0.1 = 0.25);
+  // a following call with 0.35y more matches one unsliced 0.7y tick.
+  const e = createSimulation(7);
+  const f = createSimulation(7);
+  tick(e, 0.35, { stepBudget: 1 });
+  assert.ok(Math.abs(e.year - (startYear + 0.1)) < 1e-9);
+  assert.equal(e.remainder, 0.35 - 0.1);
+  tick(e, 0.35);
+  tick(f, 0.7);
+  assert.ok(Math.abs(e.year - (startYear + 0.7)) < 1e-9);
+  assert.equal(e.remainder, f.remainder);
+  assert.equal(e.rng, f.rng);
+  assert.equal(hash(e), hash(f));
+
+  // Truncation mid-call with a carried remainder: 0.7y capped at 3 steps,
+  // then the remaining 0.3y request, matches one unsliced 1.0y tick.
+  const g = createSimulation(7);
+  const h = createSimulation(7);
+  tick(g, 0.7, { stepBudget: 3 });
+  assert.ok(Math.abs(g.year - (startYear + 0.3)) < 1e-9);
+  tick(g, 0.3);
+  tick(h, 1.0);
+  assert.ok(Math.abs(g.year - (startYear + 1.0)) < 1e-9);
+  assert.equal(g.remainder, h.remainder);
+  assert.equal(g.rng, h.rng);
+  assert.equal(hash(g), hash(h));
+
+  // Longer run crossing war reviews/autonomy/colony events (~200y): each
+  // 20y block is requested as a 15y call capped at 75 steps (7.5y run,
+  // 7.5y left in remainder) followed by a 5y call that catches up the rest.
+  const m = createSimulation(7);
+  const n = createSimulation(7);
+  tick(m, 200);
+  for (let i = 0; i < 10; i++) {
+    tick(n, 15, { stepBudget: 75 });
+    tick(n, 5);
+  }
+  assert.equal(n.year, m.year);
+  assert.equal(n.remainder, m.remainder);
+  assert.equal(n.rng, m.rng);
+  assert.equal(hash(n), hash(m));
+
+  // Zero budget runs nothing and leaves the whole request in remainder.
+  const z = createSimulation(7);
+  tick(z, 0.25, { stepBudget: 0 });
+  assert.equal(z.year, startYear);
+  assert.equal(z.remainder, 0.25);
 });

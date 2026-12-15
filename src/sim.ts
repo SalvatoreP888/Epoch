@@ -4313,9 +4313,18 @@ function autonomy(sim: Simulation) {
 interface TickOptions {
   autoPropulsion?: boolean;
   onCrossingEnd?: (ship: Ship, outcome: CrossingOutcome) => void;
+  /**
+   * Maximum number of fixed 0.1-year steps this call may run. Unprocessed
+   * years stay in sim.remainder for the next call. Defaults to unlimited.
+   */
+  stepBudget?: number;
 }
 
-export function tick(sim: Simulation, years: number, { autoPropulsion = false, onCrossingEnd }: TickOptions = {}): void {
+export function tick(
+  sim: Simulation,
+  years: number,
+  { autoPropulsion = false, onCrossingEnd, stepBudget = Infinity }: TickOptions = {},
+): void {
   if (!Number.isFinite(years) || years <= 0) return;
   sim.remainder += Math.min(years, 5000);
   const dt = 0.1;
@@ -4331,7 +4340,12 @@ export function tick(sim: Simulation, years: number, { autoPropulsion = false, o
   const miningState = freshMiningTickState(sim);
   let terranFlags = terranTechFlags(sim);
   // Fixed simulation steps make pause, time acceleration and save restoration deterministic.
+  let stepsRun = 0;
   while (sim.remainder + 1e-9 >= dt) {
+    // Frame-budget slicing: stop before the next fixed step and leave its
+    // remainder untouched so the following call resumes the same sequence.
+    if (stepsRun >= stepBudget) break;
+    stepsRun++;
     sim.remainder -= dt;
     sim.year = Math.round((sim.year + dt) * 10) / 10;
     const lastStep = sim.remainder + 1e-9 < dt;
