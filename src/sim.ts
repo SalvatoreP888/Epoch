@@ -81,11 +81,24 @@ import {
   getHaulerRoute,
   habitableWorldIndex,
   preferredWorld,
+  shipActiveLeg,
   syncWorlds,
   worldPhase,
   makeOrbitEndpoint,
 } from "./worlds";
-import type { World, InterstellarRoute, TransportMode } from "./worlds";
+import type {
+  World,
+  InterstellarRoute,
+  RouteHop,
+  TransportMode,
+} from "./worlds";
+import {
+  FUEL_PER_JUMP,
+  canRefuelAt,
+  fuelCapacityForKind,
+  planVoyage,
+  planVoyagesFrom,
+} from "./hyperlanes";
 import {
   BEACHHEAD_SUPPLY_HORIZON_YEARS,
   BORDER_PRESSURE_PER_REVIEW,
@@ -644,6 +657,7 @@ function routeFields(
   destination: Star,
   departureYear: number,
   totalYears: number,
+  hops?: RouteHop[],
 ) {
   const originWorld = portWorld(origin),
     destinationWorld = portWorld(destination),
@@ -660,10 +674,31 @@ function routeFields(
         destinationWorld,
         arrivalYear,
       ),
+      ...(hops !== undefined && {
+        hops: hops.map((hop) => ({
+          from: hop.from,
+          to: hop.to,
+          years: hop.years,
+        })),
+      }),
     },
   };
 }
 export function getShipRemainingDistance(sim: Simulation, ship: Ship): number {
+  const hops = ship.route?.hops;
+  if (Array.isArray(hops) && hops.length > 0) {
+    const byId = new Map(sim.stars.map((star) => [star.id, star]));
+    const leg = shipActiveLeg(ship);
+    let remaining = 0;
+    for (let i = leg.index; i < hops.length; i++) {
+      const from = byId.get(hops[i].from);
+      const to = byId.get(hops[i].to);
+      if (!from || !to) continue;
+      const distance = distanceLY(from, to);
+      remaining += i === leg.index ? distance * (1 - leg.progress) : distance;
+    }
+    return remaining;
+  }
   const origin = sim.stars.find((s) => s.id === ship.origin),
     destination = sim.stars.find((s) => s.id === ship.destination);
   return origin && destination
@@ -1476,6 +1511,13 @@ function changeRelation(
   onRelationChange(sim, relation, previous, status);
 }
 
+interface LaunchVoyageOptions {
+  totalYears?: number;
+  hops?: RouteHop[];
+  fuel?: number;
+  fuelCapacity?: number;
+}
+
 function launchVessel(
   sim: Simulation,
   origin: Star,
@@ -1485,6 +1527,7 @@ function launchVessel(
     Ship,
     "kind" | "cargo" | "population" | "trade" | "militaryOrder" | "troops"
   >,
+  options: LaunchVoyageOptions = {},
 ) {
   const { troops: embarkedTroops, ...vessel } = launch;
   for (const resource of RESOURCES)
@@ -1502,7 +1545,8 @@ function launchVessel(
     "Venture",
     "Far Shore",
   ];
-  const totalYears = travelYears(sim, origin, destination);
+  const totalYears =
+    options.totalYears ?? travelYears(sim, origin, destination);
   const faction = sim.factions[origin.owner];
   const prefix = faction.id === 0
     ? "TSS"
@@ -1519,8 +1563,17 @@ function launchVessel(
     totalYears,
     health: 100,
     humanShare: origin.humanShare,
-    ...routeFields(sim, origin, destination, sim.year, totalYears),
+    ...routeFields(sim, origin, destination, sim.year, totalYears, options.hops),
   };
+  if (options.hops !== undefined) {
+    const capacity = options.fuelCapacity ?? fuelCapacityForKind(launch.kind);
+    ship.fuelCapacity = capacity;
+    ship.fuel = options.fuel ?? capacity;
+  } else {
+    if (options.fuel !== undefined) ship.fuel = options.fuel;
+    if (options.fuelCapacity !== undefined)
+      ship.fuelCapacity = options.fuelCapacity;
+  }
   if (embarkedTroops !== undefined) {
     ship.troops = embarkedTroops;
     origin.troops = Math.max(
@@ -1614,6 +1667,15 @@ function dispatch(
   const port = operatingPort(origin);
   if (!port)
     return { ok: false, message: "This system has no orbital terminal." };
+  const plan = planVoyage(sim, origin, destination, origin.owner, kind, {
+    reserveReturn: kind === "warship" || beachheadSupply,
+  });
+  if (!plan.ok)
+    return {
+      ok: false,
+      message:
+        plan.reason ?? "No fuelled hyperlane route to that destination.",
+    };
   // A stationed hull leaves orbit as-is (its build material was spent when
   // it was built); with none stationed, dispatch builds-and-launches, so
   // the hull's metal/fuel must be in the port and travels aboard.
@@ -1647,11 +1709,23 @@ function dispatch(
     origin.fleetHealth = Math.max(0, healthBefore - 100);
     syncFleetHealth(origin);
   }
-  const ship = launchVessel(sim, origin, destination, port, {
-    kind,
-    cargo: requirements,
-    population: passengers,
-  });
+  const ship = launchVessel(
+    sim,
+    origin,
+    destination,
+    port,
+    {
+      kind,
+      cargo: requirements,
+      population: passengers,
+    },
+    {
+      totalYears: plan.totalYears,
+      hops: plan.hops,
+      fuel: plan.startingFuel,
+      fuelCapacity: plan.fuelCapacity,
+    },
+  );
   if (kind === "warship" && useStationedHull) ship.health = dispatchedHullHealth;
   if (kind === "warship" && relation) {
     rememberPorts(relation, origin, destination);
@@ -1780,10 +1854,23 @@ function launchTroopTransport(
   const port = operatingPort(origin);
   if (!port)
     return { ok: false, message: "This system has no orbital terminal." };
+  const plan = planVoyage(
+    sim,
+    origin,
+    destination,
+    origin.owner,
+    "troopTransport",
+    { reserveReturn: destination.owner !== origin.owner },
+  );
+  if (!plan.ok)
+    return {
+      ok: false,
+      message:
+        plan.reason ?? "No fuelled hyperlane route to that destination.",
+    };
   // Cargo is sized before launch from the computed voyage, exactly like
   // dispatch() validates the origin port — nothing sails on credit.
-  const years = travelYears(sim, origin, destination);
-  const requirements = troopTransportCargo(troops, years);
+  const requirements = troopTransportCargo(troops, plan.totalYears);
   for (const r of RESOURCES) {
     // Non-finite stocks read as zero: NaN must never satisfy the check and launch on credit.
     const available = Number.isFinite(port.inventory[r])
@@ -1795,12 +1882,24 @@ function launchTroopTransport(
         message: `${origin.name} orbital terminal needs ${Math.ceil(requirements[r] - available)} more ${resourceLabels[r].toLowerCase()}. Surface material must arrive by hauler.`,
       };
   }
-  const ship = launchVessel(sim, origin, destination, port, {
-    kind: "troopTransport",
-    cargo: requirements,
-    population: passengers,
-    troops,
-  });
+  const ship = launchVessel(
+    sim,
+    origin,
+    destination,
+    port,
+    {
+      kind: "troopTransport",
+      cargo: requirements,
+      population: passengers,
+      troops,
+    },
+    {
+      totalYears: plan.totalYears,
+      hops: plan.hops,
+      fuel: plan.startingFuel,
+      fuelCapacity: plan.fuelCapacity,
+    },
+  );
   if (enemy && relation) {
     rememberPorts(relation, origin, destination);
     if (intent === "deliberate" && relation.status !== "war")
@@ -2668,12 +2767,257 @@ function simulateWorld(
 export type CrossingOutcome = "arrived" | "lost";
 type Arrival = CrossingOutcome | "return";
 
-function redirectVessel(sim: Simulation, ship: Ship, from: Star, to: Star) {
+/**
+ * Refuel a ship at `starId` using the port's real deuterium stock: fills up to
+ * `capacity` jump charges in FUEL_PER_JUMP blocks, consuming the port fuel
+ * through the ledger. Returns the resulting fuel charge count.
+ */
+function refuelShipAtPort(
+  sim: Simulation,
+  ship: Ship,
+  starId: string,
+  fuel: number,
+  capacity: number,
+): number {
+  if (fuel >= capacity) return fuel;
+  const star = sim.stars.find((candidate) => candidate.id === starId);
+  if (!star || !canRefuelAt(sim, star, ship.owner)) return fuel;
+  const port = star.facilities.find((facility) => facility?.kind === "port");
+  if (!port) return fuel;
+  const available = Number.isFinite(port.inventory.fuel)
+    ? Math.max(0, port.inventory.fuel)
+    : 0;
+  const room = Math.floor(capacity - fuel);
+  const charges = Math.min(room, Math.floor(available / FUEL_PER_JUMP));
+  if (charges <= 0) return fuel;
+  const amount = charges * FUEL_PER_JUMP;
+  const paid = consume(sim, port.inventory, "fuel", amount);
+  if (paid > 0) star.stocks = getInventory(star);
+  const gained = Math.min(
+    charges,
+    Math.max(0, Math.floor((paid + 1e-9) / FUEL_PER_JUMP)),
+  );
+  return fuel + gained;
+}
+
+export function redirectVessel(
+  sim: Simulation,
+  ship: Ship,
+  from: Star,
+  to: Star,
+) {
+  // Legacy ships (no jump tank) keep the original direct crossing untouched.
+  if (ship.fuelCapacity === undefined) {
+    ship.origin = from.id;
+    ship.destination = to.id;
+    ship.progress = 0;
+    ship.totalYears = travelYears(sim, from, to, ship.owner);
+    Object.assign(ship, routeFields(sim, from, to, sim.year, ship.totalYears));
+    return;
+  }
+  const capacity =
+    Number.isFinite(ship.fuelCapacity) && ship.fuelCapacity > 0
+      ? Math.max(1, Math.floor(ship.fuelCapacity))
+      : fuelCapacityForKind(ship.kind);
+  let fuel = Number.isFinite(ship.fuel)
+    ? Math.max(0, Math.min(capacity, ship.fuel!))
+    : capacity;
+  let plan = planVoyage(sim, from, to, ship.owner, ship.kind, { fuel });
+  if (!plan.ok && fuel < capacity) {
+    // Only draw deuterium from `from` when topping up the tank actually makes
+    // the route feasible; ordinary redirects never touch the ledger.
+    const fromStar = sim.stars.find((star) => star.id === from.id);
+    const port = fromStar?.facilities.find(
+      (facility) => facility?.kind === "port",
+    );
+    if (fromStar && port && canRefuelAt(sim, fromStar, ship.owner)) {
+      const available = Number.isFinite(port.inventory.fuel)
+        ? Math.max(0, port.inventory.fuel)
+        : 0;
+      const maxCharges = Math.min(
+        Math.floor(capacity - fuel),
+        Math.floor(available / FUEL_PER_JUMP),
+      );
+      if (maxCharges > 0) {
+        const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
+          fuel: fuel + maxCharges,
+        });
+        if (trial.ok) {
+          const refueled = refuelShipAtPort(
+            sim,
+            ship,
+            from.id,
+            fuel,
+            capacity,
+          );
+          if (refueled > fuel) {
+            fuel = refueled;
+            plan = planVoyage(sim, from, to, ship.owner, ship.kind, { fuel });
+          }
+        }
+      }
+    }
+  }
+  if (plan.ok) {
+    ship.origin = from.id;
+    ship.destination = to.id;
+    ship.progress = 0;
+    ship.totalYears = plan.totalYears;
+    Object.assign(
+      ship,
+      routeFields(sim, from, to, sim.year, plan.totalYears, plan.hops),
+    );
+    ship.fuel = plan.startingFuel;
+    ship.fuelCapacity = capacity;
+    ship.waitingForFuel = false;
+    return;
+  }
+  // No fuelled lane route: fall back to the legacy direct crossing so an
+  // already-launched ship can still divert home.
   ship.origin = from.id;
   ship.destination = to.id;
   ship.progress = 0;
   ship.totalYears = travelYears(sim, from, to, ship.owner);
   Object.assign(ship, routeFields(sim, from, to, sim.year, ship.totalYears));
+  ship.fuel = fuel;
+  ship.fuelCapacity = capacity;
+  ship.waitingForFuel = false;
+}
+
+function hopBoundaryIndex(frac: number[], progress: number): number {
+  const count = frac.length - 1;
+  if (count <= 0) return -1;
+  let best = -1;
+  let bestDiff = Infinity;
+  for (let i = 0; i < count; i++) {
+    const diff = Math.abs(frac[i] - progress);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = i;
+    }
+  }
+  if (bestDiff <= 1e-6) return best;
+  let index = -1;
+  for (let i = 0; i < count; i++)
+    if (frac[i] <= progress + 1e-9) index = i;
+  return index;
+}
+
+/**
+ * Advance a ship one fixed tick. Legacy ships (no route.hops) keep the exact
+ * linear progress rule. Hopped ships advance along their hop legs, burn one
+ * jump charge at each hop boundary, refuel at owned/accord ports from real
+ * port deuterium and wait at a waypoint when dry.
+ */
+function advanceShip(sim: Simulation, ship: Ship, dt: number): boolean {
+  const hops = ship.route?.hops;
+  if (!Array.isArray(hops) || hops.length === 0) {
+    ship.progress += dt / ship.totalYears;
+    return ship.progress >= 1;
+  }
+  const n = hops.length;
+  const yearList = hops.map((hop) =>
+    Number.isFinite(hop.years) && hop.years > 0 ? hop.years : 0,
+  );
+  let sumYears = 0;
+  for (const years of yearList) sumYears += years;
+  if (!(sumYears > 0)) {
+    ship.progress += dt / ship.totalYears;
+    return ship.progress >= 1;
+  }
+  const frac: number[] = [];
+  let cumulative = 0;
+  for (let i = 0; i < n; i++) {
+    cumulative += yearList[i];
+    frac.push(i === n - 1 ? 1 : cumulative / sumYears);
+  }
+  const rawCapacity = ship.fuelCapacity;
+  const capacity =
+    Number.isFinite(rawCapacity) && rawCapacity! >= 1
+      ? Math.max(1, Math.floor(rawCapacity!))
+      : fuelCapacityForKind(ship.kind);
+  let fuel = Number.isFinite(ship.fuel)
+    ? Math.max(0, Math.min(capacity, ship.fuel!))
+    : capacity;
+  ship.fuelCapacity = capacity;
+  const totalYears =
+    Number.isFinite(ship.totalYears) && ship.totalYears > 0
+      ? ship.totalYears
+      : sumYears;
+  let progress = Number.isFinite(ship.progress)
+    ? Math.max(0, Math.min(1, ship.progress))
+    : 0;
+
+  if (ship.waitingForFuel) {
+    const boundary = hopBoundaryIndex(frac, progress);
+    if (boundary >= 0 && boundary < n - 1) {
+      fuel = refuelShipAtPort(
+        sim,
+        ship,
+        hops[boundary].to,
+        fuel,
+        capacity,
+      );
+      if (fuel < 1) {
+        ship.fuel = fuel;
+        ship.progress = frac[boundary];
+        return false;
+      }
+      ship.waitingForFuel = false;
+      progress = frac[boundary];
+    } else {
+      ship.waitingForFuel = false;
+    }
+  }
+
+  let remaining = dt / totalYears;
+  let hopIndex = 0;
+  while (hopIndex < n && frac[hopIndex] <= progress + 1e-12) hopIndex++;
+  if (hopIndex >= n) {
+    ship.progress = 1;
+    ship.fuel = fuel;
+    return true;
+  }
+  let guard = 0;
+  while (remaining > 1e-15 && hopIndex < n && guard++ < n * 2 + 8) {
+    const gap = frac[hopIndex] - progress;
+    if (remaining >= gap - 1e-12) {
+      remaining = Math.max(0, remaining - Math.max(0, gap));
+      progress = frac[hopIndex];
+      fuel = Math.max(0, fuel - 1);
+      ship.fuel = fuel;
+      if (hopIndex === n - 1) {
+        ship.progress = 1;
+        ship.fuel = fuel;
+        return true;
+      }
+      const waypointId = hops[hopIndex].to;
+      fuel = refuelShipAtPort(sim, ship, waypointId, fuel, capacity);
+      ship.fuel = fuel;
+      if (fuel < 1) {
+        const star = sim.stars.find((candidate) => candidate.id === waypointId);
+        if (!ship.waitingForFuel)
+          log(
+            sim,
+            "logistics",
+            `${ship.name} is waiting at ${star?.name ?? waypointId} for deuterium to refuel.`,
+            waypointId,
+          );
+        ship.waitingForFuel = true;
+        ship.progress = frac[hopIndex];
+        return false;
+      }
+      hopIndex++;
+      ship.progress = progress;
+      continue;
+    }
+    progress += remaining;
+    remaining = 0;
+  }
+  if (progress > 1) progress = 1;
+  ship.progress = progress;
+  ship.fuel = fuel;
+  return false;
 }
 
 function friendlyTerminal(
@@ -3435,7 +3779,15 @@ function startExchange(
   relation: FactionRelation,
   { origin, destination }: ForeignRoute,
   offer: TradeOffer,
-) {
+): boolean {
+  const plan = planVoyage(
+    sim,
+    origin.star,
+    destination.star,
+    origin.star.owner,
+    "freighter",
+  );
+  if (!plan.ok) return false;
   const ship = launchVessel(
     sim,
     origin.star,
@@ -3453,6 +3805,12 @@ function startExchange(
         leg: "outbound",
       },
     },
+    {
+      totalYears: plan.totalYears,
+      hops: plan.hops,
+      fuel: plan.startingFuel,
+      fuelCapacity: plan.fuelCapacity,
+    },
   );
   rememberPorts(relation, origin.star, destination.star);
   recordDiplomacy(
@@ -3463,6 +3821,7 @@ function startExchange(
     origin.star.id,
     ship.id,
   );
+  return true;
 }
 
 function announceAccord(
@@ -3610,8 +3969,7 @@ function reviewDiplomacy(
         destination.terminal.inventory,
       );
       if (!offer) continue;
-      startExchange(sim, relation, route, offer);
-      break;
+      if (startExchange(sim, relation, route, offer)) break;
     }
   }
 }
@@ -4521,11 +4879,11 @@ function autonomy(sim: Simulation) {
           0,
           Math.min(
             0.95,
-            (faction.disposition === "Expansionist" ? 0.83 : 0.65) *
+            (faction.disposition === "Expansionist" ? 0.55 : 0.42) *
               (faction.mods?.expansion ?? 1),
           ),
         ) &&
-      (colonies?.count ?? 0) < 4
+      (colonies?.count ?? 0) < 3
     ) {
       const settlers = passengersFor(sim, faction.id, "colony");
       const ready = sites.filter(({ star, terminal }) =>
@@ -4535,10 +4893,20 @@ function autonomy(sim: Simulation) {
       if (ready.length) {
         const reserved = colonies?.reserved;
         const departure = ready[Math.floor(rnd(sim) * ready.length)].star;
+        const plans = planVoyagesFrom(sim, departure, faction.id, "colony");
         const destinations = free
-          .filter((star) => !reserved?.has(star.id))
-          .map((star) => ({ star, years: travelYears(sim, departure, star) }))
-          .filter(({ years }) => years <= 210)
+          .filter(
+            (star) =>
+              !reserved?.has(star.id) &&
+              !star.id.startsWith("survey-") &&
+              !star.destroyed,
+          )
+          .flatMap((star) => {
+            const plan = plans.get(star.id);
+            return plan?.ok && plan.totalYears <= 210
+              ? [{ star, years: plan.totalYears }]
+              : [];
+          })
           .sort((a, b) =>
             a.years / (1 + a.star.habitability) - b.years / (1 + b.star.habitability) ||
             a.star.id.localeCompare(b.star.id)
@@ -4722,8 +5090,7 @@ export function tick(
     for (const ship of sim.ships) {
       if (ship.kind === "troopTransport")
         consumeTransportSupplies(sim, ship, dt);
-      ship.progress += dt / ship.totalYears;
-      if (ship.progress >= 1) (completed ??= []).push(ship);
+      if (advanceShip(sim, ship, dt)) (completed ??= []).push(ship);
     }
     if (completed) {
       // Arrivals at one destination resolve warships first, then troop
@@ -5752,6 +6119,65 @@ export function migrateSimulation(value: unknown): Simulation | null {
     ship.departureYear ??= fields.departureYear;
     ship.arrivalYear ??= fields.arrivalYear;
     ship.route ??= fields.route;
+    // Hyperlane travel fields are sanitized only for ships that actually
+    // carry a hop route. Legacy direct-crossing ships keep their exact shape
+    // without fuel fields.
+    const rawHops = ship.route?.hops as unknown;
+    if (Array.isArray(rawHops) && rawHops.length > 0) {
+      const cleanedHops: RouteHop[] = [];
+      for (const rawHop of rawHops) {
+        const hop = rawHop as Partial<RouteHop> | null | undefined;
+        if (
+          hop &&
+          typeof hop === "object" &&
+          typeof hop.from === "string" &&
+          hop.from.length > 0 &&
+          typeof hop.to === "string" &&
+          hop.to.length > 0 &&
+          typeof hop.years === "number" &&
+          Number.isFinite(hop.years) &&
+          hop.years > 0
+        )
+          cleanedHops.push({ from: hop.from, to: hop.to, years: hop.years });
+      }
+      if (cleanedHops.length > 0) {
+        ship.route!.hops = cleanedHops;
+        const kindCapacity = fuelCapacityForKind(ship.kind);
+        let capacity = kindCapacity;
+        if (ship.fuelCapacity !== undefined) {
+          if (Number.isFinite(ship.fuelCapacity)) {
+            capacity = Math.max(
+              0,
+              Math.min(kindCapacity, ship.fuelCapacity),
+            );
+          }
+          if (ship.fuelCapacity !== capacity) ship.fuelCapacity = capacity;
+        } else {
+          ship.fuelCapacity = capacity;
+        }
+        if (ship.fuel === undefined || !Number.isFinite(ship.fuel)) {
+          ship.fuel = capacity;
+        } else {
+          const clampedFuel = Math.max(0, Math.min(capacity, ship.fuel));
+          if (clampedFuel !== ship.fuel) ship.fuel = clampedFuel;
+        }
+        if (
+          ship.waitingForFuel !== undefined &&
+          typeof ship.waitingForFuel !== "boolean"
+        )
+          ship.waitingForFuel = false;
+      } else {
+        delete ship.route!.hops;
+        delete ship.fuel;
+        delete ship.fuelCapacity;
+        delete ship.waitingForFuel;
+      }
+    } else if (ship.route && "hops" in ship.route) {
+      delete ship.route.hops;
+      delete ship.fuel;
+      delete ship.fuelCapacity;
+      delete ship.waitingForFuel;
+    }
     if (ship.kind === "troopTransport" || ship.troops !== undefined) {
       const aboard = Number.isFinite(ship.population)
         ? Math.max(0, ship.population)
