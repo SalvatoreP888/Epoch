@@ -159,17 +159,21 @@ export interface OriginDef {
   id: string;
   name: string;
   blurb: string;
+  /** True for human-descended (breakaway / independence) origin pools. */
+  human: boolean;
   /** Relative likelihood of each doctrine for this origin. */
   doctrineWeights: Record<DoctrineId, number>;
   /** Traits this origin tends to roll (weighted 3x against the rest). */
   traitBias: string[];
 }
 
+/** Alien origin pool. Non-Terran human factions use HUMAN_ORIGINS instead. */
 export const ORIGINS: readonly OriginDef[] = [
   {
     id: "relic-keepers",
     name: "Relic Keepers",
     blurb: "Inheritors of a dead empire, tending its machines and its warnings.",
+    human: false,
     doctrineWeights: { swarm: 1, elite: 3, fortress: 4, mercantile: 1, raider: 1 },
     traitBias: ["Patient", "Inventive", "Stoic"],
   },
@@ -177,6 +181,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "hive-ascendancy",
     name: "Hive Ascendancy",
     blurb: "One will, many bodies — a single mind wearing a billion faces.",
+    human: false,
     doctrineWeights: { swarm: 5, elite: 1, fortress: 2, mercantile: 1, raider: 1 },
     traitBias: ["Fertile", "Hardy", "Stoic"],
   },
@@ -184,6 +189,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "merchant-league",
     name: "Merchant League",
     blurb: "Charters over fleets: contracts bind what swords cannot.",
+    human: false,
     doctrineWeights: { swarm: 1, elite: 1, fortress: 1, mercantile: 5, raider: 2 },
     traitBias: ["Traders", "Cunning", "Adaptable"],
   },
@@ -191,6 +197,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "warrior-clans",
     name: "Warrior Clans",
     blurb: "Honour bound to the war-host, where every feud is remembered.",
+    human: false,
     doctrineWeights: { swarm: 1, elite: 3, fortress: 1, mercantile: 1, raider: 4 },
     traitBias: ["Warlike", "Hardy", "Zealous"],
   },
@@ -198,6 +205,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "machine-collective",
     name: "Machine Collective",
     blurb: "A chorus of minds, speaking with one calculated voice.",
+    human: false,
     doctrineWeights: { swarm: 1, elite: 4, fortress: 3, mercantile: 1, raider: 1 },
     traitBias: ["Inventive", "Industrious", "Patient"],
   },
@@ -205,6 +213,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "star-nomads",
     name: "Star Nomads",
     blurb: "A people without a homeworld, forever chasing the next harbour.",
+    human: false,
     doctrineWeights: { swarm: 3, elite: 1, fortress: 1, mercantile: 2, raider: 3 },
     traitBias: ["Restless", "Adaptable", "Traders"],
   },
@@ -212,6 +221,7 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "scholarly-order",
     name: "Scholarly Order",
     blurb: "Keepers of the archive, patient readers of a dangerous galaxy.",
+    human: false,
     doctrineWeights: { swarm: 1, elite: 2, fortress: 3, mercantile: 3, raider: 1 },
     traitBias: ["Inventive", "Patient", "Cunning"],
   },
@@ -219,8 +229,41 @@ export const ORIGINS: readonly OriginDef[] = [
     id: "zealot-covenant",
     name: "Zealot Covenant",
     blurb: "Fire for the true star, and no mercy for the unbeliever.",
+    human: false,
     doctrineWeights: { swarm: 2, elite: 2, fortress: 1, mercantile: 1, raider: 4 },
     traitBias: ["Zealous", "Warlike", "Stoic"],
+  },
+];
+
+/**
+ * Human-descended origin pool for non-Terran human peoples (breakaway
+ * colonies, revolts, independence movements). Selected with a distinct hash
+ * salt so the same seed + faction id does not reuse an alien card stream.
+ */
+export const HUMAN_ORIGINS: readonly OriginDef[] = [
+  {
+    id: "scattered-kin",
+    name: "Scattered Kin",
+    blurb: "Colonies that outgrew the homeworld and learned to stand alone.",
+    human: true,
+    doctrineWeights: { swarm: 2, elite: 2, fortress: 2, mercantile: 3, raider: 1 },
+    traitBias: ["Adaptable", "Resilient", "Industrious"],
+  },
+  {
+    id: "frontier-settlers",
+    name: "Frontier Settlers",
+    blurb: "Self-made worlds of the long frontier, where grit counts for more than pedigree.",
+    human: true,
+    doctrineWeights: { swarm: 2, elite: 1, fortress: 2, mercantile: 3, raider: 2 },
+    traitBias: ["Hardy", "Thrifty", "Adaptable"],
+  },
+  {
+    id: "free-harbours",
+    name: "Free Harbours",
+    blurb: "Merchant enclaves that answer to no charter and fly their own colours.",
+    human: true,
+    doctrineWeights: { swarm: 1, elite: 1, fortress: 1, mercantile: 5, raider: 2 },
+    traitBias: ["Traders", "Cunning", "Restless"],
   },
 ];
 
@@ -465,32 +508,28 @@ const TECH_BY_NAME = new Map(
   TECH_LEANINGS.map((tech) => [tech.name, tech]),
 );
 
-/** Hand-tuned Terran card: keeps the founding human empire near baseline. */
+/**
+ * Terran Union card: a mercantile frontier people.
+ * Its modifiers are derived through the exact same pipeline as every other
+ * empire (mercantile doctrine baseline × civics × traits × tech leanings):
+ *   Frontier Pioneers (expansion 1.06), Charter of Sol (mine/farm 1.03),
+ *   Adaptable (expansion 1.08, growth 1.04), Hardy (garrisonCap 1.1),
+ *   Deep-Core Mining (mine 1.07), Orbital Farming (farm 1.07, growth 1.03)
+ * giving expansion 1.3165, mine/farm 1.2344, growth 1.0712,
+ * shipStrength 0.92, garrisonCap 1.045, aggression/fortBuild/fleetCap 1.
+ */
 export const TERRAN_IDENTITY: FactionIdentity = {
   originId: "long-dawn",
   origin: "The Long Dawn",
   civics: ["Frontier Pioneers", "Charter of Sol"],
-  traits: ["Adaptable", "Industrious"],
+  traits: ["Adaptable", "Hardy"],
   doctrine: "mercantile",
-  techDeck: ["Ion Drives", "Deep-Core Mining"],
+  techDeck: ["Deep-Core Mining", "Orbital Farming"],
 };
 
-/**
- * Terran modifiers stay close to neutral: expansion 1.12, mine/farm 1.05,
- * everything else 1.0 so existing Terran balance, garrison fractions and
- * hull-strength baselines are untouched.
- */
-export const TERRAN_MODIFIERS: IdentityModifiers = {
-  mineOutput: 1.05,
-  farmOutput: 1.05,
-  growth: 1,
-  shipStrength: 1,
-  garrisonCap: 1,
-  expansion: 1.12,
-  aggression: 1,
-  fortBuild: 1,
-  fleetCap: 1,
-};
+/** Terran modifiers via the standard derivation (not hand-tuned). */
+export const TERRAN_MODIFIERS: IdentityModifiers =
+  modifiersForIdentity(TERRAN_IDENTITY);
 
 const cloneIdentity = (identity: FactionIdentity): FactionIdentity => ({
   originId: identity.originId,
@@ -517,6 +556,8 @@ const areNeutralModifiers = (mods: IdentityModifiers): boolean =>
   MOD_KEYS.every((key) => mods[key] === 1);
 
 const HASH_SALT = 0x51ed270b;
+/** Distinct stream salt for human-descended (breakaway / independence) cards. */
+const HUMAN_HASH_SALT = 0x2c1b3a5d;
 
 const HASH_PART = {
   ORIGIN: 1,
@@ -527,17 +568,49 @@ const HASH_PART = {
   TECH: 6,
 } as const;
 
-function identityStream(sim: Simulation, factionId: number): number {
+function identityStream(
+  sim: Simulation,
+  factionId: number,
+  salt: number = HASH_SALT,
+): number {
   const rawSeed = Number.isFinite(sim?.seed) ? Math.floor(sim.seed) : 0;
   const rawId = Number.isFinite(factionId) ? Math.floor(factionId) : 0;
-  return (((rawSeed ^ HASH_SALT) >>> 0) + rawId) >>> 0;
+  return (((rawSeed ^ salt) >>> 0) + rawId) >>> 0;
 }
 
-/** Terran Union (founding human empire, faction 0) gets the fixed Long Dawn card. */
+/**
+ * Terran Union (founding human empire, faction 0 / "Terran Union" with no
+ * parent) gets the fixed Long Dawn card. Note that createSimulation assigns
+ * the Terran a root founding `{ event }` (no parentId) after initIdentity.
+ */
 function isTerran(faction: Faction): boolean {
-  if (faction.founding) return false;
+  if (faction.founding?.parentId !== undefined) return false;
   if (faction.lineage !== undefined && faction.lineage !== "human") return false;
   return faction.id === 0 || faction.name === "Terran Union";
+}
+
+/**
+ * Non-Terran human peoples (breakaway colonies, revolts, independence
+ * movements) use the human-descended origin pool instead of the alien pool.
+ * `sim.ts` stores `lineage: "human" | "alien"` on every Faction and
+ * `founding: { parentId?, event }` for breakaways; the fallbacks cover
+ * partial/synthetic shapes and parent-lineage lookups.
+ */
+function isHumanDescended(sim: Simulation, faction: Faction): boolean {
+  if (isTerran(faction)) return false;
+  if (faction.lineage === "human") return true;
+  if (faction.lineage === "alien") return false;
+  const founding = faction.founding as
+    | (NonNullable<Faction["founding"]> & { kind?: string; lineage?: string })
+    | undefined;
+  if (founding?.lineage === "human") return true;
+  const parentId = founding?.parentId;
+  const parent =
+    typeof parentId === "number" ? sim?.factions?.[parentId] : undefined;
+  if (parent && (parent.lineage === "human" || isTerran(parent))) return true;
+  if (founding?.kind === "independence" || founding?.kind === "revolt")
+    return !parent || parent.lineage !== "alien";
+  return false;
 }
 
 function applyEffects(
@@ -562,8 +635,8 @@ function clampModifiers(mods: IdentityModifiers): IdentityModifiers {
   return clamped;
 }
 
-function pickOrigin(stream: number): OriginDef {
-  return ORIGINS[hashInt(stream, ORIGINS.length, HASH_PART.ORIGIN)];
+function pickOrigin(pool: readonly OriginDef[], stream: number): OriginDef {
+  return pool[hashInt(stream, pool.length, HASH_PART.ORIGIN)];
 }
 
 function pickDoctrine(origin: OriginDef, stream: number): DoctrineId {
@@ -644,8 +717,13 @@ function buildIdentity(
     : Number.isFinite(faction.id)
       ? faction.id
       : 0;
-  const stream = identityStream(sim, factionId);
-  const origin = pickOrigin(stream);
+  const humanDescended = isHumanDescended(sim, faction);
+  const stream = identityStream(
+    sim,
+    factionId,
+    humanDescended ? HUMAN_HASH_SALT : HASH_SALT,
+  );
+  const origin = pickOrigin(humanDescended ? HUMAN_ORIGINS : ORIGINS, stream);
   const doctrine = pickDoctrine(origin, stream);
   const civics = pickTwoDistinct(CIVICS, stream, HASH_PART.CIVIC).map(
     (civic) => civic.name,
@@ -664,10 +742,13 @@ function buildIdentity(
   };
 }
 
-/** Derive modifiers from an existing identity card (used for backfill/tests). */
+/**
+ * Derive modifiers from an identity card through the standard pipeline:
+ * doctrine baseline × civics × traits × tech leanings, then clamp.
+ * Terran uses this same derivation; unknown pool names are ignored so
+ * sanitized saves stay safe.
+ */
 export function modifiersForIdentity(identity: FactionIdentity): IdentityModifiers {
-  if (identity.originId === "long-dawn" || identity.origin === "The Long Dawn")
-    return { ...TERRAN_MODIFIERS };
   const doctrineBase =
     (DOCTRINE_MODIFIERS as Record<string, IdentityModifiers | undefined>)[
       identity.doctrine
@@ -711,14 +792,15 @@ export function initIdentity(sim: Simulation, faction: Faction): void {
 }
 
 /**
- * Return a faction's identity card. Existing factions without an initialized
- * card get a deterministic card built from seed + id without mutating state;
- * unknown/out-of-range faction ids return a safe neutral card.
+ * Return a defensive copy of a faction's identity card. Existing factions
+ * without an initialized card get a deterministic card built from seed + id
+ * without mutating state; unknown/out-of-range faction ids return a safe
+ * neutral card.
  */
 export function identityOf(sim: Simulation, factionId: number): FactionIdentity {
   const faction = sim?.factions?.[factionId];
   if (!faction) return neutralIdentity();
-  if (faction.identity) return faction.identity;
+  if (faction.identity) return cloneIdentity(faction.identity);
   return buildIdentity(sim, faction, factionId);
 }
 
