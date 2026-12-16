@@ -1,11 +1,21 @@
 /**
  * Hyperlane network, multi-hop voyage planning and jump-fuel helpers.
  *
- * Foundation contract: the travel-core implementation replaces the direct-leg
- * fallbacks below while keeping these exports stable for the simulation,
- * renderers and UI.
+ * The lane network is deterministic from star positions: proximity lanes link
+ * every pair within LANE_PROXIMITY_LY and a minimum spanning tree over all
+ * primary stars keeps the whole galaxy connected. Voyages are planned with
+ * Dijkstra over (star, jumps used since last refuel) states so jump capacity,
+ * owned/accord refuel ports and return reserves are respected.
  */
-import { distanceLY, shipSpeed, yearsFrom, type ShipKind, type Simulation, type Star } from "./sim";
+import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
+import {
+  distanceLY,
+  shipSpeed,
+  yearsFrom,
+  type ShipKind,
+  type Simulation,
+  type Star,
+} from "./sim";
 import type { RouteHop } from "./worlds";
 
 /** Deuterium (kt) spent from a port's stocks per hyperlane jump refuelled. */
@@ -36,6 +46,10 @@ export interface VoyagePlan {
   /** Plain-language failure reason when ok is false. */
   reason?: string;
 }
+export interface VoyageOptions {
+  fuel?: number;
+  reserveReturn?: boolean;
+}
 
 /** Jump charges a freshly launched ship carries before needing a refuel stop. */
 export function fuelCapacityForKind(kind: ShipKind): number {
@@ -52,16 +66,106 @@ export function fuelCapacityForKind(kind: ShipKind): number {
   }
 }
 
+type LaneStar = Pick<Star, "id" | "x" | "y">;
+
+const starDistanceLY = (a: LaneStar, b: LaneStar): number =>
+  Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+
+const undirectedKey = (a: string, b: string): string =>
+  a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+
 /** Deterministic lane edges over the primary (non-survey) stars. */
 export function laneEdgesForStars(
   stars: ReadonlyArray<Pick<Star, "id" | "x" | "y">>,
 ): LaneEdge[] {
-  // Replaced by travel-core; empty network until then.
-  void stars;
-  return [];
+  const nodes: LaneStar[] = [];
+  const seen = new Set<string>();
+  for (const star of stars) {
+    if (!star || typeof star.id !== "string" || !star.id) continue;
+    if (star.id.startsWith("survey-") || seen.has(star.id)) continue;
+    if (!Number.isFinite(star.x) || !Number.isFinite(star.y)) continue;
+    seen.add(star.id);
+    nodes.push(star);
+  }
+  nodes.sort((a, b) => a.id.localeCompare(b.id));
+  const edges = new Map<string, LaneEdge>();
+  const addEdge = (a: LaneStar, b: LaneStar) => {
+    if (a.id === b.id) return;
+    const [first, second] = a.id < b.id ? [a, b] : [b, a];
+    const key = undirectedKey(first.id, second.id);
+    if (edges.has(key)) return;
+    edges.set(key, {
+      a: first.id,
+      b: second.id,
+      distanceLY: starDistanceLY(first, second),
+    });
+  };
+  // Local proximity lanes between every pair within the threshold.
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      if (starDistanceLY(nodes[i], nodes[j]) <= LANE_PROXIMITY_LY)
+        addEdge(nodes[i], nodes[j]);
+    }
+  }
+  // Prim MST backbone over all nodes: deterministic start/tie-break by star id.
+  const n = nodes.length;
+  if (n > 1) {
+    const inTree = new Array<boolean>(n).fill(false);
+    const bestDist = new Array<number>(n).fill(Infinity);
+    const bestFrom = new Array<number>(n).fill(-1);
+    inTree[0] = true;
+    for (let j = 1; j < n; j++) {
+      bestDist[j] = starDistanceLY(nodes[0], nodes[j]);
+      bestFrom[j] = 0;
+    }
+    for (let added = 1; added < n; added++) {
+      let pick = -1;
+      for (let j = 0; j < n; j++) {
+        if (inTree[j]) continue;
+        if (
+          pick === -1 ||
+          bestDist[j] < bestDist[pick] ||
+          (bestDist[j] === bestDist[pick] &&
+            nodes[j].id.localeCompare(nodes[pick].id) < 0)
+        )
+          pick = j;
+      }
+      if (pick === -1) break;
+      inTree[pick] = true;
+      if (bestFrom[pick] >= 0) addEdge(nodes[bestFrom[pick]], nodes[pick]);
+      for (let j = 0; j < n; j++) {
+        if (inTree[j]) continue;
+        const d = starDistanceLY(nodes[pick], nodes[j]);
+        if (
+          d < bestDist[j] ||
+          (d === bestDist[j] &&
+            (bestFrom[j] < 0 ||
+              nodes[pick].id.localeCompare(nodes[bestFrom[j]].id) < 0))
+        ) {
+          bestDist[j] = d;
+          bestFrom[j] = pick;
+        }
+      }
+    }
+  }
+  return [...edges.values()].sort(
+    (x, y) => x.a.localeCompare(y.a) || x.b.localeCompare(y.b),
+  );
 }
 
+const laneGraphCache = new WeakMap<
+  Simulation,
+  { signature: string; graph: LaneGraph }
+>();
+
 export function laneGraph(sim: Simulation): LaneGraph {
+  let signature = "";
+  for (const star of sim.stars) {
+    if (star.id.startsWith("survey-")) continue;
+    signature += `${star.id}:${star.x}:${star.y}:${star.destroyed ? 1 : 0};`;
+  }
+  const cached = laneGraphCache.get(sim);
+  if (cached && cached.signature === signature) return cached.graph;
   const edges = laneEdgesForStars(
     sim.stars.filter((star) => !star.id.startsWith("survey-") && !star.destroyed),
   );
@@ -74,7 +178,329 @@ export function laneGraph(sim: Simulation): LaneGraph {
     if (b) b.push({ to: edge.a, distanceLY: edge.distanceLY });
     else neighbors.set(edge.b, [{ to: edge.a, distanceLY: edge.distanceLY }]);
   }
-  return { edges, neighbors };
+  for (const list of neighbors.values())
+    list.sort((x, y) => x.to.localeCompare(y.to));
+  const graph = { edges, neighbors };
+  laneGraphCache.set(sim, { signature, graph });
+  return graph;
+}
+
+/**
+ * True when `star` has an operating port whose owner is `owner` or has an
+ * "accord" relation with `owner`. This is the hyperlane refuelling rule.
+ */
+export function canRefuelAt(
+  sim: Simulation,
+  star: Star | undefined,
+  owner: number,
+): boolean {
+  if (!star || star.destroyed || star.owner < 0) return false;
+  if (
+    !Array.isArray(star.facilities) ||
+    !star.facilities.some((facility) => facility?.kind === "port")
+  )
+    return false;
+  if (star.owner === owner) return true;
+  for (const relation of sim.relations ?? []) {
+    if (relation?.status !== "accord" || !Array.isArray(relation.factions))
+      continue;
+    const [a, b] = relation.factions;
+    if ((a === owner && b === star.owner) || (b === owner && a === star.owner))
+      return true;
+  }
+  return false;
+}
+
+const normalizeStartingFuel = (
+  fuel: number | undefined,
+  capacity: number,
+): number => {
+  const raw = fuel === undefined ? capacity : fuel;
+  if (!Number.isFinite(raw)) return capacity;
+  return Math.max(0, Math.min(capacity, raw));
+};
+
+const emptyPlan = (
+  capacity: number,
+  startingFuel: number,
+  reason: string,
+): VoyagePlan => ({
+  ok: false,
+  hops: [],
+  totalYears: 0,
+  fuelCapacity: capacity,
+  startingFuel,
+  refuelStops: [],
+  reason,
+});
+
+interface PlannerContext {
+  nodes: Star[];
+  indexById: Map<string, number>;
+  stride: number;
+  capacity: number;
+  startingFuel: number;
+  startState: number;
+  speed: number;
+  dist: Float64Array;
+  prev: Int32Array;
+  refuelCap: boolean[];
+}
+
+interface HeapEntry {
+  cost: number;
+  state: number;
+}
+
+class MinHeap {
+  private items: HeapEntry[] = [];
+  get size() {
+    return this.items.length;
+  }
+  private less(a: HeapEntry, b: HeapEntry) {
+    return a.cost < b.cost || (a.cost === b.cost && a.state < b.state);
+  }
+  push(entry: HeapEntry) {
+    const items = this.items;
+    items.push(entry);
+    let i = items.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!this.less(items[i], items[parent])) break;
+      [items[i], items[parent]] = [items[parent], items[i]];
+      i = parent;
+    }
+  }
+  pop(): HeapEntry | undefined {
+    const items = this.items;
+    if (!items.length) return undefined;
+    const top = items[0];
+    const last = items.pop()!;
+    if (items.length) {
+      items[0] = last;
+      let i = 0;
+      for (;;) {
+        const left = i * 2 + 1;
+        const right = left + 1;
+        let smallest = i;
+        if (left < items.length && this.less(items[left], items[smallest]))
+          smallest = left;
+        if (right < items.length && this.less(items[right], items[smallest]))
+          smallest = right;
+        if (smallest === i) break;
+        [items[i], items[smallest]] = [items[smallest], items[i]];
+        i = smallest;
+      }
+    }
+    return top;
+  }
+}
+
+interface PlannerSetup {
+  capacity: number;
+  startingFuel: number;
+  nodes: Star[];
+  indexById: Map<string, number>;
+  adjacency: Array<Array<{ to: number; distanceLY: number }>>;
+  refuelCap: boolean[];
+  speed: number;
+}
+
+function preparePlanner(
+  sim: Simulation,
+  owner: number,
+  kind: ShipKind,
+  options: VoyageOptions,
+): PlannerSetup {
+  const capacity = fuelCapacityForKind(kind);
+  const startingFuel = normalizeStartingFuel(options.fuel, capacity);
+  const graph = laneGraph(sim);
+  const nodes = sim.stars
+    .filter((star) => !star.id.startsWith("survey-") && !star.destroyed)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < nodes.length; i++) indexById.set(nodes[i].id, i);
+  const allowedOwners = new Set<number>();
+  if (Number.isInteger(owner) && owner >= 0) {
+    allowedOwners.add(owner);
+    for (const relation of sim.relations ?? []) {
+      if (relation?.status !== "accord" || !Array.isArray(relation.factions))
+        continue;
+      const [a, b] = relation.factions;
+      if (a === owner) allowedOwners.add(b);
+      else if (b === owner) allowedOwners.add(a);
+    }
+  }
+  const refuelCap = nodes.map(
+    (star) =>
+      star.owner >= 0 &&
+      allowedOwners.has(star.owner) &&
+      star.facilities.some((facility) => facility?.kind === "port"),
+  );
+  const adjacency = nodes.map((star) => {
+    const list = graph.neighbors.get(star.id) ?? [];
+    const result: Array<{ to: number; distanceLY: number }> = [];
+    for (const neighbor of list) {
+      const to = indexById.get(neighbor.to);
+      if (to !== undefined) result.push({ to, distanceLY: neighbor.distanceLY });
+    }
+    result.sort((x, y) => nodes[x.to].id.localeCompare(nodes[y.to].id));
+    return result;
+  });
+  return {
+    capacity,
+    startingFuel,
+    nodes,
+    indexById,
+    adjacency,
+    refuelCap,
+    speed: shipSpeed(sim, owner),
+  };
+}
+
+function runDijkstra(
+  setup: PlannerSetup,
+  originIndex: number,
+  stopNodeIndex?: number,
+): PlannerContext | null {
+  const { capacity, startingFuel, nodes, adjacency, refuelCap, speed } = setup;
+  const stride = capacity + 1;
+  const stateCount = nodes.length * stride;
+  if (stateCount <= 0) return null;
+  // Integer jumps-used states: starting fuel f allows floor(f) jumps.
+  const startingUsed = Math.min(
+    capacity,
+    Math.max(0, Math.ceil(capacity - startingFuel - 1e-9)),
+  );
+  const startState = originIndex * stride + startingUsed;
+  const dist = new Float64Array(stateCount).fill(Infinity);
+  const prev = new Int32Array(stateCount).fill(-1);
+  dist[startState] = 0;
+  const heap = new MinHeap();
+  heap.push({ cost: 0, state: startState });
+  while (heap.size) {
+    const entry = heap.pop()!;
+    if (entry.cost !== dist[entry.state]) continue;
+    const node = Math.floor(entry.state / stride);
+    const used = entry.state % stride;
+    if (stopNodeIndex !== undefined && node === stopNodeIndex) continue;
+    if (used + 1 > capacity) continue;
+    for (const edge of adjacency[node]) {
+      const nextNode = edge.to;
+      const nextUsed = refuelCap[nextNode] ? 0 : used + 1;
+      const years = yearsFrom(edge.distanceLY, speed);
+      const nextCost = entry.cost + years;
+      const nextState = nextNode * stride + nextUsed;
+      if (nextCost < dist[nextState]) {
+        dist[nextState] = nextCost;
+        prev[nextState] = entry.state;
+        heap.push({ cost: nextCost, state: nextState });
+      }
+    }
+  }
+  return {
+    nodes,
+    indexById: setup.indexById,
+    stride,
+    capacity,
+    startingFuel,
+    startState,
+    speed,
+    dist,
+    prev,
+    refuelCap,
+  };
+}
+
+function pickGoalState(
+  ctx: PlannerContext,
+  destinationIndex: number,
+  reserveReturn: boolean,
+): number | null {
+  const destRefuel = ctx.refuelCap[destinationIndex];
+  const maxUsed =
+    reserveReturn && !destRefuel ? ctx.capacity - 1 : ctx.capacity;
+  if (maxUsed < 0) return null;
+  const base = destinationIndex * ctx.stride;
+  let bestState: number | null = null;
+  let bestCost = Infinity;
+  for (let used = 0; used <= maxUsed; used++) {
+    const state = base + used;
+    const cost = ctx.dist[state];
+    if (Number.isFinite(cost) && cost < bestCost) {
+      bestCost = cost;
+      bestState = state;
+    }
+  }
+  return bestState;
+}
+
+function reconstructPath(
+  ctx: PlannerContext,
+  goalState: number,
+): number[] | null {
+  const nodes: number[] = [];
+  let current = goalState;
+  let guard = 0;
+  while (current !== -1 && guard++ <= ctx.nodes.length * ctx.stride + 2) {
+    nodes.push(Math.floor(current / ctx.stride));
+    if (current === ctx.startState) break;
+    current = ctx.prev[current];
+  }
+  if (current !== ctx.startState) return null;
+  nodes.reverse();
+  return nodes;
+}
+
+function buildPlanFromPath(
+  ctx: PlannerContext,
+  nodePath: number[],
+): VoyagePlan {
+  const hops: RouteHop[] = [];
+  for (let i = 1; i < nodePath.length; i++) {
+    const from = ctx.nodes[nodePath[i - 1]];
+    const to = ctx.nodes[nodePath[i]];
+    hops.push({
+      from: from.id,
+      to: to.id,
+      years: yearsFrom(distanceLY(from, to), ctx.speed),
+    });
+  }
+  let totalYears = 0;
+  for (const hop of hops) totalYears += hop.years;
+  const refuelStops: string[] = [];
+  for (let i = 1; i < nodePath.length - 1; i++) {
+    if (ctx.refuelCap[nodePath[i]]) refuelStops.push(ctx.nodes[nodePath[i]].id);
+  }
+  return {
+    ok: true,
+    hops,
+    totalYears,
+    fuelCapacity: ctx.capacity,
+    startingFuel: ctx.startingFuel,
+    refuelStops,
+  };
+}
+
+function starAvailabilityReason(
+  sim: Simulation,
+  star: Star | undefined,
+  role: "origin" | "destination",
+  indexById?: Map<string, number>,
+): string | null {
+  if (!star || typeof star.id !== "string" || !star.id)
+    return "Choose two different star systems.";
+  if (star.id.startsWith("survey-"))
+    return `${star.name ?? star.id} is not connected to the hyperlane network.`;
+  if (star.destroyed)
+    return `${star.name ?? star.id} is not connected to the hyperlane network.`;
+  const actual = sim.stars.find((candidate) => candidate.id === star.id);
+  if (!actual || actual.destroyed || actual.id.startsWith("survey-"))
+    return `${star.name ?? star.id} is not connected to the hyperlane network.`;
+  if (indexById && !indexById.has(star.id))
+    return `${star.name ?? star.id} is not connected to the hyperlane network.`;
+  void role;
+  return null;
 }
 
 export function planVoyage(
@@ -83,22 +509,116 @@ export function planVoyage(
   destination: Star,
   owner: number,
   kind: ShipKind,
-  options: { fuel?: number; reserveReturn?: boolean } = {},
+  options: VoyageOptions = {},
 ): VoyagePlan {
-  const fuelCapacity = fuelCapacityForKind(kind);
-  const startingFuel = Math.max(
-    0,
-    Math.min(fuelCapacity, options.fuel ?? fuelCapacity),
+  const capacity = fuelCapacityForKind(kind);
+  const startingFuel = normalizeStartingFuel(options.fuel, capacity);
+  if (!origin || !destination || origin.id === destination.id)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      "Choose two different star systems.",
+    );
+  const originProblem = starAvailabilityReason(sim, origin, "origin");
+  if (originProblem) return emptyPlan(capacity, startingFuel, originProblem);
+  const destinationProblem = starAvailabilityReason(
+    sim,
+    destination,
+    "destination",
   );
-  const years = yearsFrom(distanceLY(origin, destination), shipSpeed(sim, owner));
-  return {
-    ok: true,
-    hops: [{ from: origin.id, to: destination.id, years }],
-    totalYears: years,
-    fuelCapacity,
-    startingFuel,
-    refuelStops: [],
-  };
+  if (destinationProblem)
+    return emptyPlan(capacity, startingFuel, destinationProblem);
+  const setup = preparePlanner(sim, owner, kind, options);
+  const originIndex = setup.indexById.get(origin.id);
+  const destinationIndex = setup.indexById.get(destination.id);
+  if (originIndex === undefined)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      `${origin.name ?? origin.id} is not connected to the hyperlane network.`,
+    );
+  if (destinationIndex === undefined)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      `${destination.name ?? destination.id} is not connected to the hyperlane network.`,
+    );
+  const ctx = runDijkstra(setup, originIndex, destinationIndex);
+  if (!ctx)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      `No fuelled hyperlane route to ${destination.name}.`,
+    );
+  const goalState = pickGoalState(ctx, destinationIndex, !!options.reserveReturn);
+  if (goalState === null)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      `No fuelled hyperlane route to ${destination.name}.`,
+    );
+  const nodePath = reconstructPath(ctx, goalState);
+  if (!nodePath)
+    return emptyPlan(
+      capacity,
+      startingFuel,
+      `No fuelled hyperlane route to ${destination.name}.`,
+    );
+  return buildPlanFromPath(ctx, nodePath);
+}
+
+export function planVoyagesFrom(
+  sim: Simulation,
+  origin: Star | string,
+  owner: number,
+  kind: ShipKind,
+  options: VoyageOptions = {},
+): Map<string, VoyagePlan> {
+  const plans = new Map<string, VoyagePlan>();
+  const capacity = fuelCapacityForKind(kind);
+  const startingFuel = normalizeStartingFuel(options.fuel, capacity);
+  const originStar =
+    typeof origin === "string"
+      ? sim.stars.find((star) => star.id === origin)
+      : origin;
+  if (!originStar) return plans;
+  const originProblem = starAvailabilityReason(sim, originStar, "origin");
+  if (originProblem) return plans;
+  const setup = preparePlanner(sim, owner, kind, options);
+  const originIndex = setup.indexById.get(originStar.id);
+  if (originIndex === undefined) return plans;
+  const ctx = runDijkstra(setup, originIndex);
+  if (!ctx) return plans;
+  const reserveReturn = !!options.reserveReturn;
+  for (let i = 0; i < setup.nodes.length; i++) {
+    if (i === originIndex) continue;
+    const destination = setup.nodes[i];
+    if (destination.id.startsWith("survey-") || destination.destroyed) continue;
+    const goalState = pickGoalState(ctx, i, reserveReturn);
+    if (goalState === null) continue;
+    const nodePath = reconstructPath(ctx, goalState);
+    if (!nodePath) continue;
+    // A reserve-return route must not use the destination as an intermediate
+    // waypoint; recompute that rare case with the destination terminal.
+    if (
+      reserveReturn &&
+      !ctx.refuelCap[i] &&
+      nodePath.slice(1, -1).includes(i)
+    ) {
+      const single = planVoyage(
+        sim,
+        setup.nodes[originIndex],
+        destination,
+        owner,
+        kind,
+        options,
+      );
+      if (single.ok) plans.set(destination.id, single);
+      continue;
+    }
+    plans.set(destination.id, buildPlanFromPath(ctx, nodePath));
+  }
+  return plans;
 }
 
 export function previewVoyage(
