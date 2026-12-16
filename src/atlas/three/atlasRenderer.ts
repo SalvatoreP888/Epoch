@@ -836,6 +836,10 @@ export function mountAtlas(
     const p = props();
     commands(p);
     const reduced = reduceMotion.matches;
+    const extraYears =
+      p.paused || reduced
+        ? 0
+        : Math.max(0, Math.min(0.1, p.clock?.current?.extraYears ?? 0));
     if (!p.paused && !reduced) motion += dt;
     const gain = reduced ? 1 : 1 - Math.exp(-dt * 12);
     const follow = followStopped === p.followId ? null : p.followId;
@@ -860,6 +864,7 @@ export function mountAtlas(
         reduced ? 0 : motion,
         reduced,
         density,
+        extraYears,
       );
       setRoot(vessel.root);
       delete canvas.dataset.following;
@@ -890,6 +895,7 @@ export function mountAtlas(
           vesselId: p.selectedVesselId,
           followId: follow,
           motion: reduced ? 0 : motion,
+          extraYears,
         });
         canvas.dataset.catalogue = String(galaxy.catalog.size);
         setRoot(galaxy.root);
@@ -903,6 +909,7 @@ export function mountAtlas(
           density,
           motion: reduced ? 0 : motion,
           selectedId: p.selectedVesselId,
+          extraYears,
         };
         if (level === "system") {
           if (system?.star !== star || starWasDestroyed !== star.destroyed) {

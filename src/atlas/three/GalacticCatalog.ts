@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
+import { laneEdgesForStars } from "../../hyperlanes";
 import type { Star } from "../../sim";
 import {
   surveySources,
@@ -12,33 +13,6 @@ import { Dots, Routes, clamp } from "./rendering";
 
 const laneTint = new THREE.Color("#8cc7e3");
 const surveyTint = new THREE.Color();
-
-/** The named systems form the backbone. Each survey association links to its closest beacon. */
-function connectBeacons(beacons: THREE.Vector3[], routes: Routes) {
-  const closest = beacons.map(() => Infinity);
-  const parents = beacons.map(() => -1);
-  closest[0] = 0;
-  for (let n = 0; n < beacons.length; n++) {
-    let nearest = -1;
-    for (let i = 0; i < beacons.length; i++) {
-      if (closest[i] >= 0 && (nearest < 0 || closest[i] < closest[nearest]))
-        nearest = i;
-    }
-    if (nearest < 0) break;
-    const parent = parents[nearest];
-    if (parent >= 0)
-      routes.add(beacons[parent], beacons[nearest], laneTint, 0.84);
-    closest[nearest] = -1;
-    for (let i = 0; i < beacons.length; i++) {
-      const separation = beacons[nearest].distanceToSquared(beacons[i]);
-      if (separation < closest[i]) {
-        closest[i] = separation;
-        parents[i] = nearest;
-      }
-    }
-  }
-  routes.commit();
-}
 
 interface SurveyHit {
   position: THREE.Vector3;
@@ -66,11 +40,15 @@ export class GalacticCatalog {
   ) {
     this.sources = [...surveySources(seed)];
     this.positions = this.sources.map((source) => starPosition(source));
-    this.beacons = stars
-      .filter((star) => !star.id.startsWith("survey-"))
-      .map((star) => starPosition(star));
+    const beaconStars = stars.filter(
+      (star) => !star.id.startsWith("survey-"),
+    );
+    this.beacons = beaconStars.map((star) => starPosition(star));
     this.dots = new Dots(this.sources.length, true);
-    this.backbone = new Routes(this.beacons.length);
+    const laneEdges = laneEdgesForStars(beaconStars);
+    this.backbone = new Routes(
+      Math.max(beaconStars.length * 8, laneEdges.length, 1024),
+    );
     this.localLinks = new Routes(this.sources.length);
     this.groupJunctions = [];
     for (const { index, color } of this.sources) {
@@ -89,7 +67,15 @@ export class GalacticCatalog {
       this.groupJunctions.push(closest);
     }
     this.dots.commit();
-    connectBeacons(this.beacons, this.backbone);
+    const beaconPositions = new Map<string, THREE.Vector3>();
+    for (let i = 0; i < beaconStars.length; i++)
+      beaconPositions.set(beaconStars[i].id, this.beacons[i]);
+    for (const edge of laneEdges) {
+      const a = beaconPositions.get(edge.a);
+      const b = beaconPositions.get(edge.b);
+      if (a && b) this.backbone.add(a, b, laneTint, 0.84);
+    }
+    this.backbone.commit();
     this.backbone.object.renderOrder = this.localLinks.object.renderOrder = -2;
     this.dots.object.renderOrder = -3;
     this.root.add(

@@ -9,8 +9,14 @@ function inFlight<T extends Ship | Hauler>(carrier: T, elapsed: number): T {
   };
 }
 
-export function presentAtlas(sim: Simulation, star: Star) {
-  const elapsed = Math.max(0, sim.remainder);
+export function presentAtlas(
+  sim: Simulation,
+  star: Star,
+  elapsedYears = sim.remainder,
+) {
+  const elapsed = Number.isFinite(elapsedYears)
+    ? Math.max(0, elapsedYears)
+    : 0;
   if (elapsed === 0) return { sim, star };
   const focus = {
     ...star,
