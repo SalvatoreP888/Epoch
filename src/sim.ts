@@ -33,6 +33,7 @@ export {
   GALAXY_RADIUS,
 } from "./galacticSpace";
 import { initIdentity } from "./identity";
+import { initialAlienRoster } from "./initialGalaxy";
 import { initLeaders, onLeaderCapture, reviewLeaders } from "./leaders";
 import {
   noteEvent,
@@ -1072,7 +1073,79 @@ function addOuterBeacons(sim: Simulation) {
   }
 }
 
-export function createSimulation(seed = 7): Simulation {
+/**
+ * Seed the nine starting alien civilizations (3 major home powers + 6 minor
+ * single-world pockets) from the fixed deterministic roster. Never draws from
+ * `sim.rng`: identities and rulers hash seed + faction id, and all roster data
+ * is static. Invalid, duplicate or already-claimed home stars are skipped.
+ */
+function seedInitialAlienCivilizations(sim: Simulation): void {
+  const claimed = new Set<number>();
+  for (const entry of initialAlienRoster(sim.seed)) {
+    if (
+      !Number.isInteger(entry.starIndex) ||
+      entry.starIndex < 0 ||
+      entry.starIndex >= PRIMARY_SYSTEM_COUNT ||
+      claimed.has(entry.starIndex)
+    )
+      continue;
+    const star = sim.stars[entry.starIndex];
+    if (!star || star.id !== entry.starId || star.owner >= 0 || star.destroyed)
+      continue;
+    claimed.add(entry.starIndex);
+    const id = sim.factions.length;
+    star.owner = id;
+    star.population = entry.population;
+    star.troops = 0;
+    star.warships = 0;
+    star.fleetHealth = 0;
+    star.fortifications = 0;
+    star.humanShare = 0;
+    star.defense = entry.defense;
+    delete star.invasion;
+    star.salvageMetal = 0;
+    star.haulers = [];
+    star.receipts = [];
+    star.facilities = facilities(star.id, entry.developed);
+    placeFacilities(star);
+    star.habitability = Math.max(0.75, star.habitability);
+    syncHabitableWorld(star);
+    star.stocks = getInventory(star);
+    syncWorlds(star);
+    const faction: Faction = {
+      id,
+      name: entry.name,
+      color: entry.color,
+      description: entry.description,
+      home: star.id,
+      disposition: entry.disposition,
+      militarization: dispositionMilitarizationFloor(entry.disposition),
+      lineage: "alien",
+      drive: entry.drive,
+      warSupport: 60,
+      homeFront: { battles: 0, systems: 0 },
+    };
+    for (const existing of sim.factions)
+      sim.relations.push(newRelation(existing.id, id, sim.year));
+    sim.factions.push(faction);
+    const event = log(
+      sim,
+      "founding",
+      `${entry.name} holds ${star.name}, an old power of ${star.regionName}.`,
+      star.id,
+      "settlement",
+    );
+    faction.founding = { event };
+    initIdentity(sim, faction);
+    initLeaders(sim, faction);
+    onFactionFounded(sim, faction, star);
+  }
+}
+
+export function createSimulation(
+  seed = 7,
+  options: { initialAliens?: boolean } = {},
+): Simulation {
   const sim: Simulation = {
     version: SIMULATION_VERSION,
     seed,
@@ -1273,6 +1346,12 @@ export function createSimulation(seed = 7): Simulation {
   });
   sol.stocks = getInventory(sol);
   sim.events = [];
+  if (options.initialAliens) {
+    // dispatchShip already drew the colony ship's passengers from Sol; refresh
+    // Sol's world summary so a fresh seeded galaxy round-trips through saves.
+    syncWorlds(sol);
+    seedInitialAlienCivilizations(sim);
+  }
   const beginning = log(
     sim,
     "founding",
@@ -1298,6 +1377,11 @@ export function createSimulation(seed = 7): Simulation {
     consumed: emptyCargo(),
   };
   return sim;
+}
+
+/** Fresh game galaxy: Terran Union plus the nine starting alien civilizations. */
+export function createNewGalaxy(seed = 7): Simulation {
+  return createSimulation(seed, { initialAliens: true });
 }
 
 const shipSupplies: Record<ShipKind, Cargo> = {
