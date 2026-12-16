@@ -48,7 +48,7 @@ const MAX_ACTIVE_SITES = 12;
 const MAX_COMPLETED_SITES = 8;
 const MAX_IDENTITY_TRAITS = 6;
 
-const SPAWN_CHANCE = 0.012;
+const SPAWN_CHANCE = 0.02;
 const PROGRESS_CHANCE = 0.65;
 const MYTH_UNLOCK_YEAR = 2500;
 const MYTH_SPAWN_CHANCE = 0.12;
@@ -189,7 +189,9 @@ export function placeSite(
   const star = sim.stars.find((candidate) => candidate.id === starId);
   if (!star || star.destroyed) return false;
 
-  // Default to the star's owner; a negative/omitted owner falls back to it too.
+  // Reject malformed explicit owners (including NaN); a negative/omitted
+  // owner falls back to the star's owner.
+  if (owner !== undefined && !Number.isInteger(owner)) return false;
   const resolvedOwner =
     owner !== undefined && owner >= 0 ? owner : star.owner;
   if (!Number.isInteger(resolvedOwner) || resolvedOwner < 0) return false;
@@ -323,11 +325,21 @@ function completeSite(
         hashInt(sim.seed, 2, SALT_MOD_PICK, siteKey, yearKey) === 0;
       const factor =
         1.03 + 0.01 * hashInt(sim.seed, 3, SALT_MOD_AMOUNT, siteKey, yearKey);
-      if (pickShip) {
-        owner.mods.shipStrength = clampMod(owner.mods.shipStrength, factor);
-        legacy = `${owner.name}'s fleets grow stronger.`;
-      } else {
-        owner.mods.mineOutput = clampMod(owner.mods.mineOutput, factor);
+      // Diminishing returns: digs stop stacking once a stat reaches the
+      // event-boost ceiling, spilling over to the other stat instead.
+      const boost = (value: number, cap: number) =>
+        value >= cap ? value : Math.min(cap, clampMod(value, factor));
+      const shipCap = 1.8;
+      const mineCap = 1.9;
+      const canShip = owner.mods.shipStrength < shipCap;
+      const canMine = owner.mods.mineOutput < mineCap;
+      if (pickShip && (canShip || !canMine)) {
+        if (canShip) {
+          owner.mods.shipStrength = boost(owner.mods.shipStrength, shipCap);
+          legacy = `${owner.name}'s fleets grow stronger.`;
+        }
+      } else if (canMine) {
+        owner.mods.mineOutput = boost(owner.mods.mineOutput, mineCap);
         legacy = `${owner.name}'s mines grow richer.`;
       }
     }
@@ -365,8 +377,11 @@ function completeSite(
     }
   }
   if (owner.mods) {
-    owner.mods.shipStrength = clampMod(owner.mods.shipStrength, 1.08);
-    owner.mods.growth = clampMod(owner.mods.growth, 1.05);
+    owner.mods.shipStrength = Math.min(
+      1.8,
+      clampMod(owner.mods.shipStrength, 1.08),
+    );
+    owner.mods.growth = Math.min(1.75, clampMod(owner.mods.growth, 1.05));
   }
 
   site.outcome = "The Silence answered";
@@ -435,8 +450,12 @@ function progressSites(sim: Simulation, api: SimApi): void {
 }
 
 function pruneCompletedSites(sim: Simulation): void {
+  // Sites whose chapters are exhausted count as completed even when a partial
+  // save left their outcome unset, so corrupt entries cannot linger forever.
   const completed = sim.sites.filter(
-    (site) => site.kind !== "myth" && site.outcome !== undefined,
+    (site) =>
+      site.kind !== "myth" &&
+      (site.outcome !== undefined || site.chapter >= site.chapters),
   );
   const excess = completed.length - MAX_COMPLETED_SITES;
   if (excess <= 0) return;

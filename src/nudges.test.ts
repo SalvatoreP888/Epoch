@@ -364,7 +364,8 @@ test("whisper frays the ruler, lowers war support, clamps, and logs", () => {
   const faction = sim.factions[0];
   faction.warSupport = 60;
   const ruler = rulerFixture();
-  sim.leaders.push(ruler);
+  // Isolate the synthetic ruler from the real initialized Terran ruler.
+  sim.leaders = [ruler];
 
   const result = applyNudge(sim, "sol", "whisper", api);
   assert.equal(result.ok, true);
@@ -397,6 +398,7 @@ test("whisper works without a living ruler and refuses unclaimed stars", () => {
   // No leaders at all.
   const bare = createSimulation();
   const { api, logs } = stubApi();
+  bare.leaders = [];
   bare.factions[0].warSupport = 60;
   const noRuler = applyNudge(bare, "sol", "whisper", api);
   assert.equal(noRuler.ok, true);
@@ -417,7 +419,7 @@ test("whisper works without a living ruler and refuses unclaimed stars", () => {
     role: "admiral",
     stress: 30,
   });
-  dead.leaders.push(deadRuler, admiral);
+  dead.leaders = [deadRuler, admiral];
   dead.factions[0].warSupport = 60;
   const ignored = applyNudge(dead, "sol", "whisper", api2);
   assert.equal(ignored.ok, true);
@@ -446,7 +448,7 @@ test("nudges never consume sim.rng and are deterministic", () => {
     sim.stars[0].fleetHealth = 240;
     sim.factions[0].militarization = 0.3;
     sim.factions[0].warSupport = 60;
-    sim.leaders.push(rulerFixture());
+    sim.leaders = [rulerFixture()];
     const rngBefore = sim.rng;
     const results = (["omen", "relic", "plague", "blockade", "whisper"] as NudgeKind[]).map(
       (kind) => applyNudge(sim, "sol", kind, api),

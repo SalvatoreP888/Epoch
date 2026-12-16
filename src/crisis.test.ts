@@ -142,7 +142,9 @@ function seasonFixture(seed: number, year: number): Simulation {
     deeds: [],
     alive: true,
   };
-  sim.leaders.push(ruler);
+  // Real rulers are initialized for every faction; replace the list so this
+  // fixture's synthetic ruler stays the single source of truth.
+  sim.leaders = [ruler];
   return sim;
 }
 
