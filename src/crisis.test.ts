@@ -4,8 +4,10 @@ import {
   createSimulation,
   getInventory,
   intervene,
+  loadSimulation,
   materialTotals,
   RESOURCES,
+  saveSimulation,
   surveySystem,
   tick,
   type SimEvent,
@@ -1143,4 +1145,58 @@ test("a crisis with no worlds left is marked defeated and stays in the record", 
   assert.equal(sim.crisis.active, false);
   assert.equal(sim.crisis.defeatedYear, 3010);
   assert.equal(crisisOf(sim)?.factionId, crisisFaction.id);
+});
+
+test("save and load roundtrip preserves a warning-phase crisis record", () => {
+  const sim = createSimulation(7);
+  sim.year = 2620;
+  sim.crisis = {
+    factionId: -1,
+    kind: "The Hollow Tide",
+    startedYear: 2620,
+    warned: 2,
+    active: false,
+  };
+  const loaded = loadSimulation(saveSimulation(sim));
+  assert.ok(loaded);
+  assert.deepEqual(loaded.crisis, sim.crisis);
+  assert.equal(loaded.crisis!.factionId, -1);
+  assert.equal(loaded.crisis!.active, false);
+  assert.equal(loaded.crisis!.warned, 2);
+  assert.equal(loaded.crisis!.kind, "The Hollow Tide");
+  assert.equal(loaded.crisis!.startedYear, 2620);
+});
+
+test("crisis spawn is invariant to tick chunking and refreshes newly founded worlds", () => {
+  const base = createSimulation(7);
+  base.year = 3000;
+  base.era = eraOf(base).index;
+  base.nextAutonomy = 3000;
+  base.nextWarReview = 1e9;
+  base.nextSeasonYear = 1e9;
+  base.crisis = {
+    factionId: -1,
+    kind: "The Hollow Tide",
+    startedYear: 3000,
+    warned: 2,
+    active: false,
+  };
+  const a = JSON.parse(JSON.stringify(base)) as Simulation;
+  const b = JSON.parse(JSON.stringify(base)) as Simulation;
+
+  tick(a, 2, { autoPropulsion: true });
+  for (let i = 0; i < 20; i++) tick(b, 0.1, { autoPropulsion: true });
+
+  assert.equal(a.remainder, b.remainder);
+  assert.deepEqual(a, b);
+  assert.ok(a.crisis?.active, "the crisis spawned during the run");
+  const crisisStar = a.stars.find(
+    (star) => star.owner === a.crisis!.factionId,
+  );
+  assert.equal(crisisStar?.id, a.factions[a.crisis!.factionId]!.home);
+  assert.notEqual(
+    crisisStar!.population,
+    400,
+    "the newly founded crisis home (spawn pop 400) was simulated in the same tick after autonomy",
+  );
 });

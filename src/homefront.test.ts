@@ -16,7 +16,8 @@ import {
   type Simulation,
   type Star,
 } from "./sim";
-import { hashUnit, type DoctrineId, type SimApi } from "./simApi";
+import { hashUnit, type DoctrineId, type SimApi, type WarRecord } from "./simApi";
+import { warForRelation } from "./story";
 
 /** Mirror of homefront's FNV-1a star-id hash for deterministic roll scans. */
 function starHash(id: string): number {
@@ -941,6 +942,68 @@ test("warAimsFor preview reports a lost capital without double-counting", () => 
   );
 });
 
+test("warAimsFor reads a real WarRecord: name, aims, progress, exhaustion and preview", () => {
+  const sim = createSimulation(7);
+  const defender = sim.factions[0];
+  const attacker = addFaction(sim, "Vega Compact", sim.stars[2].id);
+  claimStar(sim, 2, attacker.id, 150);
+  claimStar(sim, 3, 0, 100);
+  claimStar(sim, 5, 0, 100);
+  // One aim has already fallen to the attacker: current ownership drives the
+  // captured flags while the stored record supplies the 0..1 progress share.
+  claimStar(sim, 4, attacker.id, 100);
+  const relation = newRelation(0, attacker.id, 2200);
+  relation.status = "war";
+  relation.sinceYear = 2200;
+  sim.relations.push(relation);
+  attacker.warSupport = 80;
+  defender.warSupport = 30;
+  const aims = [sim.stars[0].id, sim.stars[3].id, sim.stars[4].id];
+  const war: WarRecord = {
+    id: 1_000_000_001,
+    name: "The Test War",
+    attackerId: attacker.id,
+    defenderId: defender.id,
+    startYear: 2200,
+    battles: 2,
+    captures: 1,
+    aims,
+    aimProgress: 0.3333,
+  };
+  sim.wars.push(war);
+  assert.equal(
+    warForRelation(sim, relation),
+    war,
+    "active story record matches the unordered faction pair",
+  );
+
+  const info = warAimsFor(sim, relation);
+  assert.equal(info.attackerId, attacker.id);
+  assert.equal(info.defenderId, defender.id);
+  assert.equal(info.warName, "The Test War");
+  assert.deepEqual(
+    info.aims.map((aim) => ({
+      starId: aim.starId,
+      name: aim.name,
+      captured: aim.captured,
+    })),
+    [
+      { starId: aims[0], name: sim.stars[0].name, captured: false },
+      { starId: aims[1], name: sim.stars[3].name, captured: false },
+      { starId: aims[2], name: sim.stars[4].name, captured: true },
+    ],
+  );
+  assert.equal(info.progress, 0.3333, "aimProgress is read as a 0..1 fraction");
+  assert.equal(info.attackerExhaustion, 20);
+  assert.equal(info.defenderExhaustion, 70);
+  assert.equal(info.attackerExhaustion, warExhaustion(sim, attacker.id));
+  assert.equal(info.defenderExhaustion, warExhaustion(sim, defender.id));
+  assert.equal(
+    info.peacePreview,
+    "If peace holds now: Vega Compact keeps 1 of 3 aims; Terran Union keeps its capital and 1 other claimed system.",
+  );
+});
+
 test("mutiny costs troops and ruler stress, gated to once per decade", () => {
   const sim = createSimulation(7);
   const rival = addFaction(sim, "Vega Compact", sim.stars[1].id);
@@ -960,20 +1023,24 @@ test("mutiny costs troops and ruler stress, gated to once per decade", () => {
   const populationBefore = sol.population;
   sol.troops = 10;
   sol.invasion = { factionId: rival.id, troops: 1, supplies: emptyCargo() };
-  sim.leaders.push({
-    id: 1,
-    factionId: 0,
-    name: "Ada Voss",
-    role: "ruler",
-    trait: "Just",
-    ambition: "Peace",
-    stress: 50,
-    age: 40,
-    bornYear: year - 40,
-    fame: 0,
-    deeds: [],
-    alive: true,
-  });
+  // Replace the foundation-initialized real Terran ruler so this fixture's
+  // synthetic ruler is the single source of truth for stress checks.
+  sim.leaders = [
+    {
+      id: 1,
+      factionId: 0,
+      name: "Ada Voss",
+      role: "ruler",
+      trait: "Just",
+      ambition: "Peace",
+      stress: 50,
+      age: 40,
+      bornYear: year - 40,
+      fame: 0,
+      deeds: [],
+      alive: true,
+    },
+  ];
 
   const { api, calls } = makeApi();
   reviewHomeFront(sim, api);

@@ -61,6 +61,7 @@ import { syncWorlds } from "./worlds";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import {
   buildWarship,
+  warshipTechFactor,
   clampedGarrisonTroops,
   consumeMilitarySupplies,
   equipTroops,
@@ -149,6 +150,27 @@ function near(actual: number, expected: number, tolerance = 1e-9) {
     Math.abs(actual - expected) <= tolerance,
     `${actual} vs expected ${expected}`,
   );
+}
+
+/**
+ * Identity/leader modifiers are verified in dedicated tests; neutralize them
+ * here to isolate the base combat/economy math in tests that predate the fun pass.
+ */
+function neutralizeMods(sim: Simulation) {
+  for (const f of sim.factions) {
+    f.mods = {
+      mineOutput: 1,
+      farmOutput: 1,
+      growth: 1,
+      shipStrength: 1,
+      garrisonCap: 1,
+      expansion: 1,
+      aggression: 1,
+      fortBuild: 1,
+      fleetCap: 1,
+    };
+    f.leaderMods = { aggression: 1, garrisonCap: 1, shipStrength: 1 };
+  }
 }
 
 /** Remove in-flight haulers while recording their cargo as consumed, keeping the ledger honest. */
@@ -1159,6 +1181,7 @@ test("orbital battle inflicts mutual discrete hull losses and persistent defence
   const sim = createSimulation();
   const rival = sim.stars[1];
   assert.ok(intervene(sim, rival.id, "seed").ok);
+  neutralizeMods(sim);
   rival.warships = 1;
   rival.defense = 100;
   // Terran kinetic doctrine (factor 2.2) also lets the attacker kill the hull:
@@ -1192,6 +1215,7 @@ test("orbital battle inflicts mutual discrete hull losses and persistent defence
   const weak = createSimulation();
   const weakRival = weak.stars[1];
   assert.ok(intervene(weak, weakRival.id, "seed").ok);
+  neutralizeMods(weak);
   weakRival.warships = 0;
   weakRival.defense = 125;
   const weakResult = resolveOrbitalBattle(weak, weakRival, 0, 1);
@@ -1844,6 +1868,7 @@ test("equipTroops spends equipment metal, respects the civilian reserve and supp
 
 test("reviewWar mobilizes to the peace cap and higher war caps on the frontier", () => {
   const peace = createSimulation();
+  neutralizeMods(peace);
   peace.nextAutonomy = Infinity;
   const sol = peace.stars[0];
   sol.population = 100;
@@ -1860,6 +1885,7 @@ test("reviewWar mobilizes to the peace cap and higher war caps on the frontier",
   const rival = war.stars[1];
   moveNearSol(war, rival);
   assert.ok(intervene(war, rival.id, "seed").ok);
+  neutralizeMods(war);
   rival.defense = 0;
   rival.warships = 0;
   const relation = relationFor(war, 0, rival.owner)!;
@@ -1947,6 +1973,7 @@ test("a 20.0-population origin cannot send a 20.0 colony ship and strand the set
 
 test("adequate-food growth is 0.008/yr and starvation decline is -0.003/yr", () => {
   const grown = createSimulation();
+  neutralizeMods(grown);
   grown.nextAutonomy = Infinity;
   grown.nextWarReview = Infinity;
   const sol = grown.stars[0];
@@ -1978,6 +2005,7 @@ test("adequate-food growth is 0.008/yr and starvation decline is -0.003/yr", () 
   assertMaterials(grown);
 
   const starving = createSimulation();
+  neutralizeMods(starving);
   starving.nextAutonomy = Infinity;
   starving.nextWarReview = Infinity;
   const hungry = starving.stars[0];
@@ -2080,6 +2108,7 @@ test("star at saturation equilibrium accumulates a farm food surplus (Task 9)", 
   // (production - 1.2 - pop*0.00025 > 0) accumulates year after year.
   assert.equal(FOOD_SATURATION_FRACTION, 0.7);
   const sim = createSimulation();
+  neutralizeMods(sim);
   sim.nextAutonomy = Infinity;
   sim.nextWarReview = Infinity;
   const sol = sim.stars[0];
@@ -2209,6 +2238,7 @@ test("mobilization caps scale to 4% peace and 20% frontier war at militarization
   assert.equal(STALEMATE_QUIET_REVIEWS_REQUIRED, 50);
 
   const peace = createSimulation();
+  neutralizeMods(peace);
   peace.nextAutonomy = Infinity;
   assert.equal(garrisonCapFraction(peace, peace.factions[0], peace.stars[0]), 0.04);
 
@@ -2223,6 +2253,7 @@ test("mobilization caps scale to 4% peace and 20% frontier war at militarization
       rival.y = sol.y;
     }
     assert.ok(intervene(sim, rival.id, "seed").ok);
+    neutralizeMods(sim);
     const relation = relationFor(sim, 0, rival.owner)!;
     relation.status = "war";
     relation.sinceYear = sim.year;
@@ -2422,6 +2453,7 @@ function makeEscortSizingWar() {
 
 test("requiredEscortsForInvasion sizes escorts to hulls plus defence, capped and floored", () => {
   const { sim, rival } = makeEscortSizingWar();
+  neutralizeMods(sim);
   // Equal tech factors (1.25): (3*100*1.25 + 125) / (100*1.25) = 4, + 1 buffer = 5.
   assert.equal(requiredEscortsForInvasion(sim, 0, rival), 5);
   // Terran kinetic fleets raise only the attacker's factor: 500 / 220 -> 3 + 1.
@@ -2524,7 +2556,9 @@ function makeQuietWar() {
   assert.ok(intervene(sim, rival.id, "seed").ok);
   const relation = relationFor(sim, 0, rival.owner)!;
   relation.status = "war";
-  relation.sinceYear = sim.year - 100;
+  // Calendar-young war: isolates the stalemate quiet-review path from homefront
+  // war-wear armistices (calendar age < 8y); sim.year is static in these loops.
+  relation.sinceYear = sim.year;
   relation.battles = 7;
   relation.battlesAtReview = 7;
   relation.quietReviews = 0;
@@ -4302,6 +4336,7 @@ test("deep-vein prospecting boosts ore from an alien-owned mine (knowledge diffu
   solMine.reserves = 0;
   const rival = sim.stars[1];
   assert.ok(intervene(sim, rival.id, "seed").ok);
+  neutralizeMods(sim);
   const mine = mineOf(rival);
   mine.production = 24;
   mine.reserves = 1000000;
@@ -4731,6 +4766,7 @@ function orbitalFixture() {
   const sim = createSimulation();
   const rival = sim.stars[1];
   assert.ok(intervene(sim, rival.id, "seed").ok);
+  neutralizeMods(sim);
   return { sim, rival, defenderId: rival.owner };
 }
 
@@ -4856,6 +4892,7 @@ test("damaged attacker fights weaker, survivors keep capped damage, destroyed sh
   const sim = createSimulation();
   const rival = sim.stars[1];
   assert.ok(intervene(sim, rival.id, "seed").ok);
+  neutralizeMods(sim);
   rival.warships = 0;
   rival.fleetHealth = 0;
   rival.defense = 100;
@@ -4878,6 +4915,7 @@ test("damaged attacker fights weaker, survivors keep capped damage, destroyed sh
   const full = createSimulation();
   const fullRival = full.stars[1];
   assert.ok(intervene(full, fullRival.id, "seed").ok);
+  neutralizeMods(full);
   fullRival.warships = 0;
   fullRival.defense = 100;
   const fullResult = resolveOrbitalBattle(full, fullRival, 0, 1);
@@ -4888,6 +4926,7 @@ test("damaged attacker fights weaker, survivors keep capped damage, destroyed sh
   const dead = createSimulation();
   const deadRival = dead.stars[1];
   assert.ok(intervene(dead, deadRival.id, "seed").ok);
+  neutralizeMods(dead);
   deadRival.warships = 0;
   deadRival.defense = 125;
   const deadResult = resolveOrbitalBattle(dead, deadRival, 0, 1, 80);
@@ -5682,4 +5721,52 @@ test("tick stepBudget slices the fixed-step sequence bit-identically", () => {
   tick(z, 0.25, { stepBudget: 0 });
   assert.equal(z.year, startYear);
   assert.equal(z.remainder, 0.25);
+});
+
+// --- Fun-pass modifier call sites ---
+
+test("mineOutput modifier scales ore production in a quiet Sol tick", () => {
+  const oreMined = (mineOutput: number) => {
+    const sim = createSimulation(7);
+    neutralizeMods(sim);
+    sim.nextAutonomy = Infinity;
+    sim.nextWarReview = Infinity;
+    sim.factions[0].mods!.mineOutput = mineOutput;
+    const before = sim.ledger.produced.ore;
+    tick(sim, 10);
+    return sim.ledger.produced.ore - before;
+  };
+  const baseline = oreMined(1);
+  const boosted = oreMined(2);
+  assert.ok(baseline > 0, `Sol's mine produces ore (${baseline})`);
+  near(boosted / baseline, 2, 1e-9);
+});
+
+test("warshipTechFactor multiplies faction and ruler shipStrength modifiers", () => {
+  const sim = createSimulation(7);
+  const terran = sim.factions[0];
+  terran.mods!.shipStrength = 1;
+  terran.leaderMods = { aggression: 1, garrisonCap: 1, shipStrength: 1 };
+  const baseline = warshipTechFactor(sim, 0);
+  near(baseline, 1.25, 1e-12);
+  terran.mods!.shipStrength = 1.2;
+  terran.leaderMods.shipStrength = 1.1;
+  near(warshipTechFactor(sim, 0), baseline * 1.2 * 1.1, 1e-12);
+});
+
+test("garrisonCapFraction multiplies faction and ruler garrisonCap modifiers", () => {
+  const sim = createSimulation(7);
+  const terran = sim.factions[0];
+  const sol = sim.stars[0];
+  terran.mods!.garrisonCap = 1;
+  terran.leaderMods = { aggression: 1, garrisonCap: 1, shipStrength: 1 };
+  const baseline = garrisonCapFraction(sim, terran, sol);
+  near(baseline, MOBILIZATION_PEACE_FRACTION, 1e-12);
+  terran.mods!.garrisonCap = 1.3;
+  terran.leaderMods.garrisonCap = 1.15;
+  near(
+    garrisonCapFraction(sim, terran, sol),
+    baseline * 1.3 * 1.15,
+    1e-12,
+  );
 });
