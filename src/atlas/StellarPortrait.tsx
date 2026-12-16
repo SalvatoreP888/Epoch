@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { Star } from "../sim";
 import { drawStellarPortrait } from "./stellarPortraitArt";
+import { assetUrl } from "../assetUrl";
 
 /** The inspector photographs the same star as the orrery from a closer viewpoint. */
 export default function StellarPortrait({
@@ -94,7 +95,7 @@ export default function StellarPortrait({
     const photo = new Image();
     if (starRef.current.id === "sol") {
       photo.onload = refresh;
-      photo.src = "/assets/stellar-portrait.webp";
+      photo.src = assetUrl("assets/stellar-portrait.webp");
     }
     return () => {
       cancelAnimationFrame(raf);

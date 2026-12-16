@@ -1,4 +1,7 @@
 import type { Star } from "../sim";
+import { assetUrl } from "../assetUrl";
+
+const SOL_PORTRAIT_PATH = assetUrl("assets/stellar-portrait.webp");
 
 const TAU = Math.PI * 2;
 const localImages = new Map<string, HTMLImageElement>();
@@ -382,7 +385,7 @@ export function drawStellarPortrait(
   ctx.translate(x, y);
   magneticCorona(ctx, motionTime, seed, r, light);
   const photo =
-    star.id === "sol" ? artwork("/assets/stellar-portrait.webp") : null;
+    star.id === "sol" ? artwork(SOL_PORTRAIT_PATH) : null;
   const disk = photo ? solarPhotograph(photo) : stellarMap(seed, light);
   ctx.save();
   ctx.beginPath();

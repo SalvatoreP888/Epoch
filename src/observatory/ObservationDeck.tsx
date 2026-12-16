@@ -3,6 +3,7 @@ import StellarPortrait from "../atlas/StellarPortrait";
 import type { Simulation, Star } from "../sim";
 import { FactionList } from "./Civilizations";
 import { EventTimeline } from "./Chronicle";
+import { assetUrl } from "../assetUrl";
 
 export default function ObservationDeck({
   sim,
@@ -45,7 +46,7 @@ export default function ObservationDeck({
       </div>
       <div className="obs-star-portrait">
         {star.id === "sol" && !star.destroyed ? (
-          <img src="/assets/solar-dawn.webp" alt="" />
+          <img src={assetUrl("assets/solar-dawn.webp")} alt="" />
         ) : (
           <StellarPortrait star={star} seed={sim.seed} paused={paused} />
         )}

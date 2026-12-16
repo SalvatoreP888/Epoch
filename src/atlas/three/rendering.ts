@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { AtlasTarget, Point } from "../types";
 import { randomSource } from "../StellarPopulations";
+import { assetUrl } from "../../assetUrl";
 
 export interface Contact {
   position: THREE.Vector3;
@@ -330,7 +331,7 @@ export function spectrum(type: string) {
 
 export function spaceBackdrop() {
   const material = new THREE.MeshBasicMaterial({
-    map: loadColorMap("/assets/deep-field.webp"),
+    map: loadColorMap(assetUrl("assets/deep-field.webp")),
     side: THREE.BackSide,
     color: "#545d73",
     depthTest: false,

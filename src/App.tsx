@@ -30,6 +30,7 @@ import {
   Zap,
 } from "lucide-react";
 import Galaxy from "./Galaxy";
+import { assetUrl } from "./assetUrl";
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import { SectorLocator } from "./atlas/SectorLocator";
 import { SURVEY_CAPACITY, PRIMARY_SYSTEM_COUNT } from "./galacticSpace";
@@ -1869,7 +1870,7 @@ export default function App() {
               </button>
               <a
                 className="imagery-credits"
-                href="/assets/worlds/CREDITS.txt"
+                href={assetUrl("assets/worlds/CREDITS.txt")}
                 target="_blank"
                 rel="noreferrer"
               >

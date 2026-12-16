@@ -1,5 +1,6 @@
 /** Equirectangular surfaces shared by the orrery and close planetary views. */
 import type { World } from "../worlds";
+import { assetUrl } from "../assetUrl";
 
 type RGB = readonly [number, number, number];
 interface Texture {
@@ -99,9 +100,9 @@ const gasDark: RGB = [100, 65, 48],
 const iceGiantDark: RGB = [32, 85, 120],
   iceGiantBright: RGB = [102, 199, 208];
 const observedSurfaces: Record<string, string> = {
-  Earth: "/assets/worlds/earth-day.jpg",
-  Mars: "/assets/worlds/mars-day.webp",
-  Mercury: "/assets/worlds/mercury-day.webp",
+  Earth: assetUrl("assets/worlds/earth-day.jpg"),
+  Mars: assetUrl("assets/worlds/mars-day.webp"),
+  Mercury: assetUrl("assets/worlds/mercury-day.webp"),
 };
 const observations = new Map<string, Texture>();
 const requestedMaps = new Set<string>();
