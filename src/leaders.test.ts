@@ -14,6 +14,7 @@ import {
   refreshLeaderMods,
   reviewLeaders,
 } from "./leaders";
+import { reviewEvents } from "./events";
 
 const EXPECTED_TRAIT_MODS: Record<string, LeaderMods> = {
   Bold: { aggression: 1.18, garrisonCap: 1, shipStrength: 1.02 },
@@ -173,8 +174,9 @@ test("ruler trait maps to leaderMods within 0.8..1.3 and unknown traits are neut
 });
 
 test("reviewLeaders ages leaders; a 90-year-old ruler dies and a successor takes the throne", () => {
-  // Aging without death.
+  // Aging without death (year past the faction's founding year).
   const aging = createSimulation(3);
+  aging.year = 2300;
   const agedRuler = leaderOf(aging, 0)!;
   agedRuler.age = 30;
   agedRuler.stress = 10;
@@ -189,6 +191,7 @@ test("reviewLeaders ages leaders; a 90-year-old ruler dies and a successor takes
     | undefined;
   for (let seed = 1; seed <= 80 && !found; seed++) {
     const sim = createSimulation(seed);
+    sim.year = 2300;
     const ruler = leaderOf(sim, 0)!;
     ruler.age = 78; // ages +12 to 90 in the review
     ruler.bornYear = sim.year - ruler.age;
@@ -226,6 +229,7 @@ test("reviewLeaders ages leaders; a 90-year-old ruler dies and a successor takes
 
 test("a ruler marked dead elsewhere triggers succession on the next review", () => {
   const sim = createSimulation(12);
+  sim.year = 2300;
   const ruler = leaderOf(sim, 0)!;
   ruler.alive = false;
   ruler.cause = "assassinated";
@@ -274,6 +278,7 @@ test("ruler stress break fires at stress >= 70 across all four branches", () => 
   // Stress 95 guarantees a roll against the break (> threshold after drift).
   const makeBreakFixture = (seed: number) => {
     const sim = createSimulation(seed);
+    sim.year = 2300;
     const rival = addFaction(sim, {
       id: 1,
       name: "Korvath Directorate",
@@ -343,6 +348,7 @@ test("battle and capture hooks adjust fame, stress and admiral/ruler deeds", () 
     disposition: "Militarist",
     militarization: 0.5,
   });
+  sim.stars[1].owner = rival.id;
   initLeaders(sim, rival);
   const { api } = makeApi(sim);
   sim.year = 2212;
@@ -364,7 +370,7 @@ test("battle and capture hooks adjust fame, stress and admiral/ruler deeds", () 
   admiral!.deeds = [];
 
   // Rival attacker wins a battle.
-  onLeaderBattle(sim, 1, 0, true, star.id);
+  onLeaderBattle(sim, 1, 0, "attacker", star.id);
   assert.equal(rivalRuler.fame, 3);
   assert.equal(admiral!.fame, 3);
   assert.equal(rivalRuler.stress, 18);
@@ -377,7 +383,7 @@ test("battle and capture hooks adjust fame, stress and admiral/ruler deeds", () 
   assert.deepEqual(terranRuler.deeds, []);
 
   // Terran defender wins the next battle: rival admiral is only bruised.
-  onLeaderBattle(sim, 1, 0, false, star.id);
+  onLeaderBattle(sim, 1, 0, "defender", star.id);
   assert.equal(terranRuler.fame, 3);
   assert.equal(terranRuler.stress, 22);
   assert.deepEqual(terranRuler.deeds, []);
@@ -413,8 +419,39 @@ test("battle and capture hooks adjust fame, stress and admiral/ruler deeds", () 
 
   // Stress clamps at 100 for a losing ruler.
   terranRuler.stress = 99;
-  onLeaderBattle(sim, 1, 0, true, star.id);
+  onLeaderBattle(sim, 1, 0, "attacker", star.id);
   assert.equal(terranRuler.stress, 100);
+});
+
+test("ongoing orbital battles give no fame or deeds and only small stress to both sides", () => {
+  const sim = createSimulation(22);
+  const rival = addFaction(sim, {
+    id: 1,
+    name: "Korvath Directorate",
+    disposition: "Militarist",
+    militarization: 0.5,
+  });
+  sim.stars[1].owner = rival.id;
+  initLeaders(sim, rival);
+  const { api } = makeApi(sim);
+  sim.year = 2212;
+  reviewLeaders(sim, api);
+  const terranRuler = leaderOf(sim, 0)!;
+  const rivalRuler = leaderOf(sim, 1)!;
+  const admiral = leaderOf(sim, 1, "admiral");
+  assert.ok(terranRuler && rivalRuler && admiral);
+
+  for (const leader of currentLeaders(sim, 0).concat(currentLeaders(sim, 1))) {
+    leader.fame = 0;
+    leader.deeds = [];
+    leader.stress = 20;
+  }
+  onLeaderBattle(sim, 1, 0, "ongoing", sim.stars[0].id);
+  for (const leader of currentLeaders(sim, 0).concat(currentLeaders(sim, 1))) {
+    assert.equal(leader.fame, 0, "no fame from an inconclusive skirmish");
+    assert.deepEqual(leader.deeds, [], "no deeds from an inconclusive skirmish");
+    assert.equal(leader.stress, 22, "both sides gain +2 stress");
+  }
 });
 
 test("Militarist factions raise admirals over reviews, stay capped at 3 alive and consume no RNG", () => {
@@ -425,6 +462,7 @@ test("Militarist factions raise admirals over reviews, stay capped at 3 alive an
     disposition: "Militarist",
     militarization: 0.5,
   });
+  sim.stars[1].owner = rival.id;
   initLeaders(sim, rival);
   const rivalRuler = leaderOf(sim, 1)!;
   const { api } = makeApi(sim);
@@ -464,6 +502,7 @@ test("dead leaders are pruned to the three most recent per faction", () => {
     disposition: "Militarist",
     militarization: 0.5,
   });
+  sim.stars[1].owner = rival.id;
   initLeaders(sim, rival);
   const { api } = makeApi(sim);
 
@@ -505,4 +544,212 @@ test("dead leaders are pruned to the three most recent per faction", () => {
     );
     assert.ok(deadForFaction.length <= 3);
   }
+});
+
+test("reviewEvents assassination is followed by same-review succession and leaderMods refresh", () => {
+  let verified = false;
+  for (let seed = 1; seed <= 1200 && !verified; seed++) {
+    const sim = createSimulation(seed);
+    const rival = addFaction(sim, {
+      id: 1,
+      name: "Korvath Directorate",
+      disposition: "Cooperative",
+      militarization: 0.15,
+    });
+    sim.stars[1].owner = rival.id;
+    initLeaders(sim, rival);
+    sim.year = 2300;
+    linkRelation(sim, 0, 1, { status: "war", sinceYear: sim.year });
+    const { api, logs } = makeApi(sim);
+    reviewEvents(sim, api);
+    const assassination = logs.find((entry) =>
+      /'s ruler .+ was assassinated by agents of /.test(entry.message),
+    );
+    if (!assassination) continue;
+    const match =
+      /^(.+?)'s ruler (.+?) was assassinated by agents of (.+?)\.$/.exec(
+        assassination.message,
+      );
+    if (!match) continue;
+    const target = sim.factions.find((faction) => faction.name === match[1]);
+    if (!target) continue;
+    const deadRuler = sim.leaders.find(
+      (leader) =>
+        leader.factionId === target.id &&
+        leader.role === "ruler" &&
+        leader.name === match[2] &&
+        !leader.alive,
+    );
+    assert.ok(deadRuler, "assassination marks the target ruler dead");
+    assert.notEqual(deadRuler!.trait, undefined);
+    // Pair the same review ordering used by autonomy: events then leaders.
+    reviewLeaders(sim, api);
+    const successor = leaderOf(sim, target.id, "ruler");
+    assert.ok(successor, "successor takes the throne in the same review");
+    assert.equal(successor!.alive, true);
+    assert.notEqual(successor!.id, deadRuler!.id);
+    assert.deepEqual(
+      target.leaderMods,
+      EXPECTED_TRAIT_MODS[successor!.trait],
+      "leaderMods matches the new ruler's trait, not the dead ruler's",
+    );
+    assert.ok(
+      logs.some(
+        (entry) =>
+          entry.type === "leader" &&
+          entry.message.includes(deadRuler!.name) &&
+          entry.message.includes(successor!.name) &&
+          entry.message.includes("takes the throne"),
+      ),
+      "succession obituary logged during reviewLeaders",
+    );
+    verified = true;
+  }
+  assert.ok(verified, "expected a seed where reviewEvents assassinates a ruler");
+});
+
+test("extinct factions keep their rulers frozen with no aging, obituaries or admirals", () => {
+  const sim = createSimulation(77);
+  const rival = addFaction(sim, {
+    id: 1,
+    name: "Ashen Remnant",
+    home: sim.stars[1].id,
+    disposition: "Militarist",
+    militarization: 0.8,
+  });
+  initLeaders(sim, rival);
+  const ruler = leaderOf(sim, 1)!;
+  ruler.age = 50;
+  ruler.stress = 95;
+  const { api, logs } = makeApi(sim);
+  const rngBefore = sim.rng;
+
+  reviewLeaders(sim, api);
+  assert.equal(ruler.age, 50, "extinct faction ruler is not aged");
+  assert.equal(ruler.stress, 95, "extinct faction ruler does not drift or break");
+  assert.equal(ruler.alive, true);
+  assert.equal(leaderOf(sim, 1, "admiral"), undefined);
+  assert.equal(
+    logs.some((entry) => entry.message.includes(ruler.name)),
+    false,
+    "no leader events for extinct factions",
+  );
+
+  // Even a dead ruler of an extinct faction gets no succession obituary.
+  ruler.alive = false;
+  ruler.cause = "assassinated";
+  ruler.deathYear = sim.year;
+  const factionLeadersBefore = sim.leaders.filter(
+    (leader) => leader.factionId === 1,
+  ).length;
+  const rivalLogsBefore = logs.filter((entry) =>
+    entry.message.includes("Ashen Remnant"),
+  ).length;
+  reviewLeaders(sim, api);
+  assert.equal(leaderOf(sim, 1), undefined);
+  assert.equal(
+    sim.leaders.filter((leader) => leader.factionId === 1).length,
+    factionLeadersBefore,
+  );
+  assert.equal(
+    logs.filter((entry) => entry.message.includes("Ashen Remnant")).length,
+    rivalLogsBefore,
+  );
+  assert.equal(sim.rng, rngBefore);
+});
+
+test("factions founded in the current review year are not aged until a later review", () => {
+  const sim = createSimulation(81);
+  sim.year = 2400;
+  const founded = addFaction(sim, {
+    id: 1,
+    name: "Vega Free State",
+    home: sim.stars[1].id,
+    disposition: "Cooperative",
+    militarization: 0.15,
+  });
+  sim.stars[1].owner = founded.id;
+  founded.founding = {
+    event: {
+      id: sim.nextId++,
+      year: sim.year,
+      type: "founding",
+      message: "Vega rose in revolt and founded the Vega Free State.",
+      starId: sim.stars[1].id,
+    },
+  };
+  initLeaders(sim, founded);
+  const ruler = leaderOf(sim, 1)!;
+  ruler.age = 30;
+  ruler.stress = 10;
+  const { api, logs } = makeApi(sim);
+
+  reviewLeaders(sim, api);
+  assert.equal(ruler.age, 30, "newly founded faction is not aged +12 immediately");
+  assert.equal(ruler.stress, 10, "newly founded faction leader does not drift");
+  assert.equal(leaderOf(sim, 1)!.id, ruler.id);
+  assert.equal(
+    logs.some((entry) => entry.message.includes(founded.name)),
+    false,
+  );
+
+  sim.year += 12;
+  reviewLeaders(sim, api);
+  assert.equal(ruler.age, 42, "later review ages the faction normally");
+});
+
+test("reviewLeaders preserves the crisis leaderMods profile and skips extinct crisis aging", () => {
+  const sim = createSimulation(91);
+  const crisisFaction = addFaction(sim, {
+    id: 1,
+    name: "The Hollow Tide",
+    home: sim.stars[1].id,
+    disposition: "Militarist",
+    militarization: 1,
+    lineage: "alien",
+    identity: {
+      originId: "beyond-the-rim",
+      origin: "Beyond the Rim",
+      civics: ["Endless Hunger"],
+      traits: ["Unknowable", "Relentless"],
+      doctrine: "raider",
+      techDeck: ["Void-Tech"],
+    },
+    leaderMods: { aggression: 1.2, garrisonCap: 1.2, shipStrength: 1.2 },
+  });
+  sim.stars[1].owner = crisisFaction.id;
+  sim.crisis = {
+    factionId: crisisFaction.id,
+    kind: "The Hollow Tide",
+    startedYear: sim.year,
+    warned: 3,
+    active: true,
+  };
+  initLeaders(sim, crisisFaction);
+  const ruler = leaderOf(sim, 1)!;
+  ruler.trait = "Cautious"; // trait mods would be 0.88 aggression if derived
+  ruler.age = 30;
+  ruler.stress = 10;
+  const { api } = makeApi(sim);
+
+  reviewLeaders(sim, api);
+  assert.deepEqual(
+    crisisFaction.leaderMods,
+    { aggression: 1.2, garrisonCap: 1.2, shipStrength: 1.2 },
+    "active crisis keeps its 1.2 leader profile despite ruler trait",
+  );
+
+  // A defeated/extinct crisis also stops aging and keeps its profile.
+  sim.stars[1].owner = -1;
+  const ageWhenExtinct = ruler.age;
+  const modsWhenExtinct = { ...crisisFaction.leaderMods! };
+  sim.year += 12;
+  reviewLeaders(sim, api);
+  assert.equal(ruler.age, ageWhenExtinct, "extinct crisis faction is not aged");
+  assert.deepEqual(crisisFaction.leaderMods, modsWhenExtinct);
+  assert.deepEqual(modsWhenExtinct, {
+    aggression: 1.2,
+    garrisonCap: 1.2,
+    shipStrength: 1.2,
+  });
 });

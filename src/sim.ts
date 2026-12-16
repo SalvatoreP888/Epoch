@@ -2262,7 +2262,16 @@ export function sustainableTroopLimit(sim: Simulation, star: Star): number {
   const farm = star.facilities.find((f) => f.kind === "farm");
   const refinery = star.facilities.find((f) => f.kind === "refinery");
   if (!farm || !refinery) return 0;
-  const foodSurplus = Math.max(0, farmFoodRatePerYear(sim, star, farm) - civilianFoodNeedPerYear(sim, star));
+  // Match actual farm production: empire farmOutput modifier and occupation
+  // unrest both scale the food output that feeds the garrison.
+  const farmOutput =
+    (sim.factions[star.owner]?.mods?.farmOutput ?? 1) *
+    occupationOutputFactor(star);
+  const foodSurplus = Math.max(
+    0,
+    farmFoodRatePerYear(sim, star, farm) * farmOutput -
+      civilianFoodNeedPerYear(sim, star),
+  );
   const rates = refineryRatesPerYear(sim, star, refinery);
   const limit = Math.min(
     foodSurplus / TROOP_FOOD_PER_YEAR,
@@ -4496,8 +4505,10 @@ function autonomy(sim: Simulation) {
         );
     }
   }
-  reviewLeaders(sim, moduleApi);
+  // Events first so an espionage assassination is followed by succession,
+  // leaderMods refresh and the obituary in the same review.
   reviewEvents(sim, moduleApi);
+  reviewLeaders(sim, moduleApi);
   reviewCrisis(sim, moduleApi);
 }
 interface TickOptions {
@@ -4868,6 +4879,9 @@ export function intervene(
     star.fleetHealth = 0;
     star.fortifications = 0;
     delete star.invasion;
+    delete star.occupation;
+    delete star.fleetHonors;
+    delete star.fleetVeterancy;
     star.population = 0;
     star.humanShare = 0;
     star.defense = 0;
@@ -4961,13 +4975,18 @@ const DOCTRINE_IDS: readonly FactionIdentity["doctrine"][] = [
 function sanitizedIdentity(raw: unknown): FactionIdentity | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const identity = raw as Record<string, unknown>;
+  const originId =
+    typeof identity.originId === "string" ? identity.originId : "neutral";
+  const origin =
+    typeof identity.origin === "string"
+      ? identity.origin
+      : "Unwritten Origin";
+  // Placeholder cards are treated as missing so migration regenerates a real
+  // deterministic identity and matching modifiers.
+  if (originId === "neutral" && origin === "Unwritten Origin") return null;
   return {
-    originId:
-      typeof identity.originId === "string" ? identity.originId : "neutral",
-    origin:
-      typeof identity.origin === "string"
-        ? identity.origin
-        : "Unwritten Origin",
+    originId,
+    origin,
     civics: sanitizedStringArray(identity.civics),
     traits: sanitizedStringArray(identity.traits),
     doctrine:
@@ -5008,7 +5027,16 @@ function sanitizedLeaderMods(raw: unknown): LeaderMods {
     shipStrength: sanitizedStatMod(mods.shipStrength),
   };
 }
-function sanitizedAlmanac(raw: unknown): AlmanacEntry[] {
+const ALMANAC_SANITIZE_CAP = 600;
+const ALIVE_LEADERS_CAP = 3;
+const DEAD_LEADERS_CAP = 3;
+const SITE_ACTIVE_CAP = 12;
+const SITE_COMPLETED_CAP = 8;
+const BATTLE_SANITIZE_CAP = 240;
+const ENDED_WARS_CAP = 40;
+const compareIds = (a: string, b: string): number =>
+  a < b ? -1 : a > b ? 1 : 0;
+function sanitizedAlmanac(raw: unknown, factionCount: number): AlmanacEntry[] {
   if (!Array.isArray(raw)) return [];
   const result: AlmanacEntry[] = [];
   for (const item of raw) {
@@ -5030,25 +5058,37 @@ function sanitizedAlmanac(raw: unknown): AlmanacEntry[] {
       headline: entry.headline,
       text: entry.text,
       factionIds: Array.isArray(entry.factionIds)
-        ? entry.factionIds.filter(isFiniteNumber)
+        ? entry.factionIds.filter(
+            (id): id is number =>
+              isIntegerNumber(id) && id >= 0 && id < factionCount,
+          )
         : [],
       importance: Math.min(10, Math.max(1, entry.importance)),
     };
     if (typeof entry.starId === "string") cleaned.starId = entry.starId;
     result.push(cleaned);
   }
-  return result;
+  return result.length > ALMANAC_SANITIZE_CAP
+    ? result.slice(result.length - ALMANAC_SANITIZE_CAP)
+    : result;
 }
-function sanitizedLeaders(raw: unknown): Leader[] {
+function sanitizedLeaders(raw: unknown, factionCount: number): Leader[] {
   if (!Array.isArray(raw)) return [];
   const roles: readonly Leader["role"][] = ["ruler", "admiral", "governor"];
-  const result: Leader[] = [];
+  const roleOrder: Record<Leader["role"], number> = {
+    ruler: 0,
+    admiral: 1,
+    governor: 2,
+  };
+  const parsed: Array<{ leader: Leader; index: number }> = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const entry = item as Record<string, unknown>;
     if (
       !isFiniteNumber(entry.id) ||
-      !isFiniteNumber(entry.factionId) ||
+      !isIntegerNumber(entry.factionId) ||
+      entry.factionId < 0 ||
+      entry.factionId >= factionCount ||
       typeof entry.name !== "string" ||
       typeof entry.role !== "string" ||
       !roles.includes(entry.role as Leader["role"]) ||
@@ -5077,21 +5117,66 @@ function sanitizedLeaders(raw: unknown): Leader[] {
     };
     if (isFiniteNumber(entry.deathYear)) leader.deathYear = entry.deathYear;
     if (typeof entry.cause === "string") leader.cause = entry.cause;
-    result.push(leader);
+    parsed.push({ leader, index: parsed.length });
   }
-  return result;
+  // Cap alive and dead leaders per faction deterministically.
+  const byFaction = new Map<
+    number,
+    { alive: typeof parsed; dead: typeof parsed }
+  >();
+  for (const item of parsed) {
+    let bucket = byFaction.get(item.leader.factionId);
+    if (!bucket) {
+      bucket = { alive: [], dead: [] };
+      byFaction.set(item.leader.factionId, bucket);
+    }
+    if (item.leader.alive) bucket.alive.push(item);
+    else bucket.dead.push(item);
+  }
+  const keep = new Set<number>();
+  for (const bucket of byFaction.values()) {
+    bucket.alive.sort(
+      (a, b) =>
+        roleOrder[a.leader.role] - roleOrder[b.leader.role] ||
+        a.leader.id - b.leader.id ||
+        a.index - b.index,
+    );
+    for (const item of bucket.alive.slice(0, ALIVE_LEADERS_CAP))
+      keep.add(item.index);
+    bucket.dead.sort((a, b) => {
+      const ay = isFiniteNumber(a.leader.deathYear)
+        ? a.leader.deathYear
+        : -Infinity;
+      const by = isFiniteNumber(b.leader.deathYear)
+        ? b.leader.deathYear
+        : -Infinity;
+      return by - ay || b.leader.id - a.leader.id || b.index - a.index;
+    });
+    for (const item of bucket.dead.slice(0, DEAD_LEADERS_CAP))
+      keep.add(item.index);
+  }
+  return parsed
+    .filter((item) => keep.has(item.index))
+    .map((item) => item.leader);
 }
-function sanitizedSites(raw: unknown): Site[] {
+function sanitizedSites(
+  raw: unknown,
+  factionCount: number,
+  starIds: Set<string>,
+): Site[] {
   if (!Array.isArray(raw)) return [];
   const kinds: readonly Site["kind"][] = ["anomaly", "dig", "myth"];
-  const result: Site[] = [];
+  const parsed: Array<{ site: Site; index: number }> = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const entry = item as Record<string, unknown>;
     if (
       typeof entry.id !== "string" ||
       typeof entry.starId !== "string" ||
+      !starIds.has(entry.starId) ||
       !isIntegerNumber(entry.owner) ||
+      entry.owner < 0 ||
+      entry.owner >= factionCount ||
       typeof entry.kind !== "string" ||
       !kinds.includes(entry.kind as Site["kind"]) ||
       typeof entry.title !== "string" ||
@@ -5114,9 +5199,48 @@ function sanitizedSites(raw: unknown): Site[] {
       lastYear: entry.lastYear,
     };
     if (typeof entry.outcome === "string") site.outcome = entry.outcome;
-    result.push(site);
+    parsed.push({ site, index: parsed.length });
   }
-  return result;
+  const myths: typeof parsed = [];
+  const activeNormal: typeof parsed = [];
+  const completedNormal: typeof parsed = [];
+  for (const item of parsed) {
+    const site = item.site;
+    if (site.kind === "myth") myths.push(item);
+    else if (!site.outcome && site.chapter < site.chapters)
+      activeNormal.push(item);
+    else completedNormal.push(item);
+  }
+  const keep = new Set<number>();
+  myths.sort(
+    (a, b) =>
+      Number(Boolean(b.site.outcome)) - Number(Boolean(a.site.outcome)) ||
+      b.site.chapter - a.site.chapter ||
+      b.site.lastYear - a.site.lastYear ||
+      b.site.startedYear - a.site.startedYear ||
+      compareIds(a.site.id, b.site.id),
+  );
+  for (const item of myths.slice(0, 1)) keep.add(item.index);
+  activeNormal.sort(
+    (a, b) =>
+      b.site.startedYear - a.site.startedYear ||
+      b.site.lastYear - a.site.lastYear ||
+      b.site.chapter - a.site.chapter ||
+      compareIds(a.site.id, b.site.id),
+  );
+  for (const item of activeNormal.slice(0, SITE_ACTIVE_CAP))
+    keep.add(item.index);
+  completedNormal.sort(
+    (a, b) =>
+      b.site.lastYear - a.site.lastYear ||
+      b.site.startedYear - a.site.startedYear ||
+      compareIds(a.site.id, b.site.id),
+  );
+  for (const item of completedNormal.slice(0, SITE_COMPLETED_CAP))
+    keep.add(item.index);
+  return parsed
+    .filter((item) => keep.has(item.index))
+    .map((item) => item.site);
 }
 function sanitizedWars(raw: unknown, factionCount: number): WarRecord[] {
   if (!Array.isArray(raw)) return [];
@@ -5157,9 +5281,16 @@ function sanitizedWars(raw: unknown, factionCount: number): WarRecord[] {
     if (isFiniteNumber(entry.endYear)) war.endYear = entry.endYear;
     result.push(war);
   }
-  return result;
+  const ended = result.filter((war) => war.endYear !== undefined);
+  if (ended.length <= ENDED_WARS_CAP) return result;
+  const keep = new Set(
+    [...ended]
+      .sort((a, b) => (b.endYear! - a.endYear!) || b.id - a.id)
+      .slice(0, ENDED_WARS_CAP),
+  );
+  return result.filter((war) => war.endYear === undefined || keep.has(war));
 }
-function sanitizedBattles(raw: unknown): BattleRecord[] {
+function sanitizedBattles(raw: unknown, factionCount: number): BattleRecord[] {
   if (!Array.isArray(raw)) return [];
   const kinds: readonly BattleRecord["kind"][] = [
     "orbital",
@@ -5182,7 +5313,7 @@ function sanitizedBattles(raw: unknown): BattleRecord[] {
     "civilians",
     "salvage",
   ] as const;
-  const result: BattleRecord[] = [];
+  const parsed: Array<{ battle: BattleRecord; index: number }> = [];
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const entry = item as Record<string, unknown>;
@@ -5192,6 +5323,10 @@ function sanitizedBattles(raw: unknown): BattleRecord[] {
       typeof entry.starId !== "string" ||
       !isIntegerNumber(entry.attackerId) ||
       !isIntegerNumber(entry.defenderId) ||
+      entry.attackerId < 0 ||
+      entry.attackerId >= factionCount ||
+      entry.defenderId < 0 ||
+      entry.defenderId >= factionCount ||
       typeof entry.kind !== "string" ||
       !kinds.includes(entry.kind as BattleRecord["kind"]) ||
       typeof entry.outcome !== "string" ||
@@ -5218,9 +5353,23 @@ function sanitizedBattles(raw: unknown): BattleRecord[] {
       outcome: entry.outcome as BattleRecord["outcome"],
     };
     if (typeof entry.commander === "string") battle.commander = entry.commander;
-    result.push(battle);
+    parsed.push({ battle, index: parsed.length });
   }
-  return result;
+  if (parsed.length <= BATTLE_SANITIZE_CAP)
+    return parsed.map((item) => item.battle);
+  // Keep the newest 240 by year/id (matching story pruneBattles) while
+  // preserving their original append order.
+  const keep = new Set(
+    [...parsed]
+      .sort(
+        (a, b) =>
+          b.battle.year - a.battle.year || b.battle.id - a.battle.id,
+      )
+      .slice(0, BATTLE_SANITIZE_CAP),
+  );
+  return parsed
+    .filter((item) => keep.has(item))
+    .map((item) => item.battle);
 }
 
 /** Bring older saves forward while preserving material and scheduled crossings. */
@@ -5273,11 +5422,15 @@ export function migrateSimulation(value: unknown): Simulation | null {
   // Fun-pass state backfill (no RNG draws): arrays exist before faction/star
   // initialization so module helpers can append safely. Malformed entries are
   // dropped or sanitized so older/corrupt saves cannot break readers.
-  sim.almanac = sanitizedAlmanac(sim.almanac);
-  sim.leaders = sanitizedLeaders(sim.leaders);
-  sim.sites = sanitizedSites(sim.sites);
+  sim.almanac = sanitizedAlmanac(sim.almanac, sim.factions.length);
+  sim.leaders = sanitizedLeaders(sim.leaders, sim.factions.length);
+  sim.sites = sanitizedSites(
+    sim.sites,
+    sim.factions.length,
+    new Set(sim.stars.map((star) => star.id)),
+  );
   sim.wars = sanitizedWars(sim.wars, sim.factions.length);
-  sim.battles = sanitizedBattles(sim.battles);
+  sim.battles = sanitizedBattles(sim.battles, sim.factions.length);
   sim.era = Number.isFinite(sim.era) ? Math.max(0, Math.floor(sim.era)) : 0;
   sim.nextSeasonYear = Number.isFinite(sim.nextSeasonYear)
     ? Math.max(sim.year, sim.nextSeasonYear)

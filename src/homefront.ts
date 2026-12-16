@@ -17,7 +17,7 @@ import type {
   WarAimsInfo,
   WarRecord,
 } from "./simApi";
-import { hashUnit } from "./simApi";
+import { hashInt, hashUnit } from "./simApi";
 import { warForRelation } from "./story";
 
 // --- War support / exhaustion -------------------------------------------------
@@ -69,6 +69,27 @@ const OCCUPATION_OUTPUT_PENALTY = 0.35;
 // --- Breaking away ------------------------------------------------------------
 const BREAKAWAY_BASE_CHANCE = 0.035;
 const PERIPHERY_DISTANCE_FRACTION = 0.6;
+
+// --- Revolt name generation ---------------------------------------------------
+const REVOLT_NAME_SUFFIXES = [
+  "Free State",
+  "Republic",
+  "Compact",
+  "Assembly",
+  "League",
+] as const;
+const REVOLT_NAME_SALT = 0x7e008;
+const DUPLICATE_NAME_SUFFIXES = [
+  "II",
+  "III",
+  "IV",
+  "V",
+  "VI",
+  "VII",
+  "VIII",
+  "IX",
+  "X",
+] as const;
 
 function clamp(value: number, min: number, max: number): number {
   return value < min ? min : value > max ? max : value;
@@ -137,6 +158,30 @@ function portHasLowSupply(star: Star): boolean {
   const food = Number.isFinite(port.inventory?.food) ? port.inventory.food : 0;
   const fuel = Number.isFinite(port.inventory?.fuel) ? port.inventory.fuel : 0;
   return food < LOW_SUPPLY_FLOOR || fuel < LOW_SUPPLY_FLOOR;
+}
+
+/** Deterministic, human-readable and unique revolt state name for a star. */
+function revoltName(sim: Simulation, star: Star, calendarYear: number): string {
+  const index = hashInt(
+    sim.seed,
+    REVOLT_NAME_SUFFIXES.length,
+    hashString(star.id),
+    calendarYear,
+    REVOLT_NAME_SALT,
+  );
+  const base = `${star.name} ${REVOLT_NAME_SUFFIXES[index]}`;
+  const taken = new Set(
+    sim.factions.filter(Boolean).map((faction) => faction.name),
+  );
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const suffix =
+      DUPLICATE_NAME_SUFFIXES[n - 2] !== undefined
+        ? DUPLICATE_NAME_SUFFIXES[n - 2]
+        : String(n);
+    const candidate = `${base} ${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
 }
 
 function chooseOccupationPolicy(
@@ -504,7 +549,21 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     } else {
       // The foundation's revolt founding logs the "rose in revolt and
       // founded" event itself; no duplicate narrative is logged here.
-      api.foundFaction(sim, star, { kind: "revolt" });
+      // A former owner that still exists as a faction record is kept as the
+      // parent (even if it holds no stars); explicit lineage/name keep revolts
+      // grounded in the star's population rather than random alien draws.
+      const parent =
+        former && former.id === formerOwnerId && former.id !== capturer.id
+          ? former
+          : undefined;
+      const lineage: "human" | "alien" =
+        (star.humanShare ?? 1) >= 0.5 ? "human" : "alien";
+      api.foundFaction(sim, star, {
+        kind: "revolt",
+        name: revoltName(sim, star, calendarYear),
+        lineage,
+        ...(parent ? { parent } : {}),
+      });
     }
   }
 
@@ -711,15 +770,14 @@ export function warAimsFor(
     };
   });
   const totalAims = aims.length;
-  const capturedCount = aims.reduce(
-    (count, aim) => count + (aim.captured ? 1 : 0),
-    0,
-  );
+  const capturedCount = aims.filter((aim) => aim.captured).length;
+  // Derive progress from current ownership; only fall back to a stored
+  // WarRecord.aimProgress when there are no aims to inspect.
   const progress =
-    record && Number.isFinite(record.aimProgress)
-      ? clamp(record.aimProgress, 0, 1)
-      : totalAims > 0
-        ? capturedCount / totalAims
+    totalAims > 0
+      ? capturedCount / totalAims
+      : record && Number.isFinite(record.aimProgress)
+        ? clamp(record.aimProgress, 0, 1)
         : 0;
 
   const firstAimStar = starById.get(aimIds[0]);

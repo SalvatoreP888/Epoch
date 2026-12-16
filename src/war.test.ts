@@ -1228,6 +1228,67 @@ test("orbital battle inflicts mutual discrete hull losses and persistent defence
 
 // --- Task 3 (galaxy depth): scavenging wrecks and equipment ---
 
+test("zero-defence arrival creates no battle, almanac entry, war battle count or leader reward", () => {
+  const sim = createSimulation();
+  const rival = sim.stars[1];
+  assert.ok(intervene(sim, rival.id, "seed").ok);
+  const defenderId = rival.owner;
+  neutralizeMods(sim);
+  rival.warships = 0;
+  rival.fleetHealth = 0;
+  rival.defense = 0;
+  const relation = relationFor(sim, 0, defenderId)!;
+  relation.status = "war";
+  relation.sinceYear = sim.year;
+  sim.wars.push({
+    id: 1,
+    name: "Test War",
+    attackerId: 0,
+    defenderId,
+    startYear: sim.year,
+    battles: 0,
+    captures: 0,
+    aims: [rival.id],
+    aimProgress: 0,
+  });
+  sim.battles = [];
+  sim.almanac = [];
+  sim.sites = [];
+  const leadersBefore = sim.leaders.map((leader) => ({
+    id: leader.id,
+    stress: leader.stress,
+    fame: leader.fame,
+    deeds: [...leader.deeds],
+  }));
+
+  const result = resolveOrbitalBattle(sim, rival, 0, 1);
+  assert.equal(result.attackerHullsLost, 0);
+  assert.equal(result.defenderHullsLost, 0);
+  assert.equal(result.orbitalDamage, 0);
+  assert.equal(sim.battles.length, 0, "bloodless arrival is not a battle record");
+  assert.equal(sim.almanac.length, 0, "no almanac entry for a walk-in");
+  assert.equal(sim.wars[0].battles, 0, "war battle count unchanged");
+  assert.deepEqual(
+    sim.leaders.map((leader) => ({
+      id: leader.id,
+      stress: leader.stress,
+      fame: leader.fame,
+      deeds: [...leader.deeds],
+    })),
+    leadersBefore,
+    "no leader fame, stress or deeds from a zero-defence arrival",
+  );
+
+  // A defended target still produces the normal battle record and hook.
+  rival.warships = 1;
+  rival.fleetHealth = 100;
+  rival.defense = 0;
+  resolveOrbitalBattle(sim, rival, 0, 1);
+  assert.equal(sim.battles.length, 1, "defended arrival is a real battle");
+  assert.equal(sim.wars[0].battles, 1);
+  assert.equal(sim.battles[0].kind, "orbital");
+});
+
 test("orbital battle losses scavenge hull metal into the target star pool", () => {
   assert.equal(SALVAGE_METAL_PER_HULL, WARSHIP_METAL_COST * 0.4, "76 kt per hull");
   const sim = createSimulation();
@@ -2308,6 +2369,38 @@ test("sustainableTroopLimit is the exact min of food-surplus, fuel and metal inf
   const unowned = createSimulation();
   unowned.stars[0].owner = -1;
   assert.equal(sustainableTroopLimit(unowned, unowned.stars[0]), 0, "unowned -> 0");
+});
+
+test("sustainableTroopLimit applies farmOutput modifiers and occupation unrest to farm food", () => {
+  const sim = createSimulation();
+  sim.nextAutonomy = Infinity;
+  sim.nextWarReview = Infinity;
+  const sol = sim.stars[0];
+  neutralizeMods(sim);
+  sol.population = 5000; // farm workforce factor exactly 2
+  sol.facilities.find((f) => f.kind === "farm")!.production = 10;
+  sol.facilities.find((f) => f.kind === "refinery")!.production = 1000;
+  // Base food: 10 * 0.96 * 2 = 19.2/yr; (19.2 - 2.45) / 5 = 3.35 binds below
+  // fuel 38 and metal 22.5.
+  near(sustainableTroopLimit(sim, sol), 3.35, 1e-9);
+  sim.factions[0].mods = {
+    ...sim.factions[0].mods!,
+    farmOutput: 1.5,
+  };
+  // Food: (19.2 * 1.5 - 2.45) / 5 = 5.27.
+  near(sustainableTroopLimit(sim, sol), 5.27, 1e-9);
+  sol.occupation = {
+    by: 0,
+    since: sim.year,
+    resistance: 100,
+    compliance: 0,
+    policy: "harsh",
+  };
+  // occupationOutputFactor = 0.65: (19.2 * 1.5 * 0.65 - 2.45) / 5 = 3.254.
+  near(sustainableTroopLimit(sim, sol), 3.254, 1e-9);
+  delete sol.occupation;
+  sim.factions[0].mods.farmOutput = 1;
+  near(sustainableTroopLimit(sim, sol), 3.35, 1e-9);
 });
 
 test("planner burst decays toward sustainable, not starvation collapse, over 200y", () => {
@@ -5377,9 +5470,21 @@ test("fleet health and fortifications migrate, default and persist; seed, supern
   target.warships = 5;
   target.fleetHealth = 500;
   target.fortifications = 80;
+  target.occupation = {
+    by: 0,
+    since: fresh.year,
+    resistance: 40,
+    compliance: 10,
+    policy: "lenient",
+  };
+  target.fleetHonors = ["Held at Target"];
+  target.fleetVeterancy = 3;
   assert.ok(intervene(fresh, target.id, "supernova").ok);
   assert.equal(target.fleetHealth, 0);
   assert.equal(target.fortifications, 0);
+  assert.equal(target.occupation, undefined, "occupation cleared on supernova");
+  assert.equal(target.fleetHonors, undefined, "fleet honors cleared on supernova");
+  assert.equal(target.fleetVeterancy, undefined, "fleet veterancy cleared on supernova");
 });
 
 test("inspector defence section shows fortifications only when built", () => {

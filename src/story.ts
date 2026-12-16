@@ -470,10 +470,17 @@ export function onOrbitalBattle(
 ): void {
   if (!sim || !star || !info) return;
   ensureStoryState(sim);
-  const decisive = info.attackerDefeated || info.defenderSuppressed;
+  const outcome = info.outcome;
+  const decisive = outcome !== "ongoing";
   const attackerHullsLost = Math.round(nonNegative(info.attackerHullsLost));
   const defenderHullsLost = Math.round(nonNegative(info.defenderHullsLost));
-  if (!decisive && attackerHullsLost + defenderHullsLost < 1) return;
+  // Defensive: a zero-loss, zero-damage, indecisive fight is not a battle.
+  if (
+    !decisive &&
+    attackerHullsLost + defenderHullsLost < 1 &&
+    nonNegative(info.orbitalDamage) < 1e-9
+  )
+    return;
 
   const attackerId = info.attackerId;
   const defenderId = info.defenderId;
@@ -490,11 +497,6 @@ export function onOrbitalBattle(
     ordinal <= 1
       ? `Battle of ${star.name}`
       : `${ordinalWord(ordinal)} Battle of ${star.name}`;
-
-  let outcome: BattleRecord["outcome"];
-  if (info.defenderSuppressed) outcome = "attacker";
-  else if (info.attackerDefeated) outcome = "defender";
-  else outcome = "ongoing";
 
   const commander = commanderFor(sim, outcome === "defender" ? defenderId : attackerId);
   const salvage = round2(info.salvage);
@@ -518,7 +520,7 @@ export function onOrbitalBattle(
   if (war) war.battles += 1;
 
   // The defenders held: the attacking fleet was broken and the system stood.
-  const held = info.attackerDefeated && !info.defenderSuppressed;
+  const held = outcome === "defender";
   if (held) {
     const honors = Array.isArray(star.fleetHonors) ? star.fleetHonors.slice() : [];
     const honor = `Held at ${star.name}`;
@@ -1142,10 +1144,18 @@ export function hallOfFame(sim: Simulation): HallEntry[] {
     });
   }
 
-  // Oldest serving ruler (oldest living ruler).
+  // Oldest serving ruler (oldest living ruler of a living faction).
+  const livingFactions = new Set<number>();
+  for (const star of stars) {
+    if (!star.destroyed && star.owner >= 0) livingFactions.add(star.owner);
+  }
   const rulers = (sim.leaders ?? []).filter(
     (leader) =>
-      leader && leader.alive && leader.role === "ruler" && Number.isFinite(leader.age),
+      leader &&
+      leader.alive &&
+      leader.role === "ruler" &&
+      Number.isFinite(leader.age) &&
+      livingFactions.has(leader.factionId),
   );
   if (rulers.length) {
     let oldest = rulers[0];

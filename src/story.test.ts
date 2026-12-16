@@ -729,6 +729,7 @@ test("onOrbitalBattle records decisive and ongoing battles, honors and almanac e
     attackerHealthAfter: 0,
     attackerDefeated: true,
     defenderSuppressed: false,
+    outcome: "defender",
   });
   assert.equal(sim.battles.length, 1);
   const first = sim.battles[0];
@@ -763,6 +764,7 @@ test("onOrbitalBattle records decisive and ongoing battles, honors and almanac e
     attackerHealthAfter: 70,
     attackerDefeated: false,
     defenderSuppressed: true,
+    outcome: "attacker",
   });
   assert.equal(sim.battles.length, 2);
   const second = sim.battles[1];
@@ -790,6 +792,7 @@ test("onOrbitalBattle records decisive and ongoing battles, honors and almanac e
     attackerHealthAfter: 40,
     attackerDefeated: false,
     defenderSuppressed: false,
+    outcome: "ongoing",
   });
   assert.equal(sim.battles.length, 3);
   assert.equal(sim.battles[2].name, `Third Battle of ${altair.name}`);
@@ -808,6 +811,7 @@ test("onOrbitalBattle records decisive and ongoing battles, honors and almanac e
     attackerHealthAfter: 90,
     attackerDefeated: false,
     defenderSuppressed: false,
+    outcome: "ongoing",
   });
   assert.equal(sim.battles.length, 3);
   assert.equal(war.battles, 3);
@@ -826,6 +830,7 @@ test("onOrbitalBattle dedupes honors, caps them at 4 and caps battles at 240", (
     attackerHealthAfter: 0,
     attackerDefeated: true,
     defenderSuppressed: false,
+    outcome: "defender",
   };
   onOrbitalBattle(sim, vega, heldInfo);
   assert.deepEqual(vega.fleetHonors, ["B", "C", "D", `Held at ${vega.name}`]);
@@ -845,6 +850,7 @@ test("onOrbitalBattle dedupes honors, caps them at 4 and caps battles at 240", (
     attackerHealthAfter: 50,
     attackerDefeated: false,
     defenderSuppressed: false,
+    outcome: "ongoing",
   };
   for (let i = 0; i < 245; i++) {
     onOrbitalBattle(capSim.sim, capSim.altair, ongoing);
@@ -1134,6 +1140,60 @@ test("hallOfFame reports records and is non-empty for a fresh simulation", () =>
     "1 world, 1234.5 kt ore",
   );
   assert.equal(byLabel.get("Wars fought")?.value, "2 wars");
+});
+
+test("hallOfFame oldest serving ruler excludes rulers of extinct factions", () => {
+  const sim = cleanSim();
+  const living = sim.factions[0];
+  const extinct = addFaction(sim, "Dead Empire", sim.stars[1].id);
+  // Only the living faction owns any star.
+  sim.stars[0].owner = living.id;
+  sim.stars[0].destroyed = false;
+  sim.stars[1].owner = -1;
+  sim.leaders = [
+    {
+      id: 1,
+      factionId: living.id,
+      name: "Elena",
+      role: "ruler",
+      trait: "Just",
+      ambition: "",
+      stress: 0,
+      age: 72,
+      bornYear: 2228,
+      fame: 0,
+      deeds: [],
+      alive: true,
+    },
+    {
+      id: 2,
+      factionId: extinct.id,
+      name: "Vex",
+      role: "ruler",
+      trait: "Bold",
+      ambition: "",
+      stress: 0,
+      age: 140,
+      bornYear: 2160,
+      fame: 0,
+      deeds: [],
+      alive: true,
+    },
+  ] satisfies Leader[];
+  let records = hallOfFame(sim);
+  assert.equal(
+    records.find((entry) => entry.label === "Oldest serving ruler")?.holder,
+    `Elena (${living.name})`,
+  );
+
+  // With no living ruler, the extinct faction's ruler is not reported.
+  sim.leaders[0].alive = false;
+  sim.leaders[0].deathYear = sim.year;
+  records = hallOfFame(sim);
+  assert.equal(
+    records.some((entry) => entry.label === "Oldest serving ruler"),
+    false,
+  );
 });
 
 test("battleReports and warsList sort newest first and respect caps", () => {

@@ -242,6 +242,8 @@ export interface OrbitalBattleSummary {
   attackerDefeated: boolean;
   /** True when the target now has no stationed hulls and orbital defence <= blockade threshold. */
   defenderSuppressed: boolean;
+  /** "attacker" when defenderSuppressed; "defender" when attackerDefeated && !defenderSuppressed; else "ongoing". */
+  outcome: "attacker" | "defender" | "ongoing";
 }
 
 export interface CaptureSummary {
