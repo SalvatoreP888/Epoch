@@ -33,6 +33,7 @@ import {
 } from "./diplomacy";
 import { onOrbitalBattle } from "./story";
 import { onLeaderBattle } from "./leaders";
+import type { OrbitalBattleSummary } from "./simApi";
 
 // The launch itself lives in sim.ts beside launchVessel; re-exported here so
 // war callers (planner, tests) need only this module for troop movement.
@@ -1437,6 +1438,11 @@ export function resolveOrbitalBattle(
     stationedHulls(target) === 0 &&
     target.defense <= ORBITAL_BLOCKADE_THRESHOLD;
   const attackerDefeated = attackerHullsLost >= arriving;
+  const outcome: OrbitalBattleSummary["outcome"] = defenderSuppressed
+    ? "attacker"
+    : attackerDefeated
+      ? "defender"
+      : "ongoing";
   const result: OrbitalBattleResult = {
     attackerHullsLost,
     defenderHullsLost,
@@ -1445,26 +1451,37 @@ export function resolveOrbitalBattle(
     defenderSalvageMetal,
     attackerHealthAfter,
   };
-  onOrbitalBattle(sim, target, {
-    attackerId: attackerFactionId,
-    defenderId,
-    attackerHullsLost,
-    defenderHullsLost,
-    orbitalDamage,
-    salvage: attackerSalvageMetal + defenderSalvageMetal,
-    attackerHealthAfter,
-    attackerDefeated,
-    defenderSuppressed,
-  });
-  onLeaderBattle(
-    sim,
-    attackerFactionId,
-    defenderId,
-    !attackerDefeated &&
-      (defenderSuppressed ||
-        (defenderHullsLost > 0 && stationedHulls(target) === 0)),
-    target.id,
-  );
+  // A zero-defence arrival (no stationed hulls and defence at/below the
+  // blockade threshold before the fight) is a bloodless walk-in, not a
+  // battle: skip battle/almanac/leader hooks while leaving route and arrival
+  // counters above untouched.
+  const hadCombat =
+    defenderHulls > 0 ||
+    pointsBefore > ORBITAL_BLOCKADE_THRESHOLD ||
+    defenderHullsLost > 0 ||
+    attackerHullsLost > 0 ||
+    orbitalDamage > 0;
+  if (hadCombat) {
+    onOrbitalBattle(sim, target, {
+      attackerId: attackerFactionId,
+      defenderId,
+      attackerHullsLost,
+      defenderHullsLost,
+      orbitalDamage,
+      salvage: attackerSalvageMetal + defenderSalvageMetal,
+      attackerHealthAfter,
+      attackerDefeated,
+      defenderSuppressed,
+      outcome,
+    });
+    onLeaderBattle(
+      sim,
+      attackerFactionId,
+      defenderId,
+      outcome,
+      target.id,
+    );
+  }
   return result;
 }
 

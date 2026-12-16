@@ -12,6 +12,7 @@ import {
   placeSite,
   reviewEvents,
 } from "./events";
+import { habitableWorldIndex } from "./worlds";
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -559,6 +560,10 @@ test("myth completion transforms the capital, identity traits and mods, and logs
   const oldPop = sol.population;
   const oldMods = { ...mods };
   const traitsBefore = [...identity.traits];
+  const habitableWorld = sol.worlds.find(
+    (world) => world.index === habitableWorldIndex(sol),
+  );
+  assert.ok(habitableWorld, "capital has a generated habitable world");
 
   assert.equal(placeSite(sim, "sol", "myth"), true);
   const site = sim.sites[0];
@@ -576,6 +581,18 @@ test("myth completion transforms the capital, identity traits and mods, and logs
   assert.equal(site.outcome, "The Silence answered");
   assert.ok(Math.abs(sol.habitability - Math.min(1, oldHab + 0.15)) < 1e-9);
   assert.ok(Math.abs(sol.population - oldPop * 1.05) < 1e-6);
+  assert.ok(
+    Math.abs(habitableWorld!.habitability - sol.habitability) < 1e-9,
+    "habitable world habitability synced to the transformed capital",
+  );
+  const worldPopulation = sol.worlds.reduce(
+    (sum, world) => sum + world.population,
+    0,
+  );
+  assert.ok(
+    Math.abs(worldPopulation - sol.population) < 1e-5,
+    "world population shares sum to the new capital population",
+  );
   assert.ok(identity.traits.includes("Touched by the Silence"));
   assert.equal(identity.traits.length, Math.min(6, traitsBefore.length + 1));
   assert.ok(Math.abs(mods.shipStrength - oldMods.shipStrength * 1.08) < 1e-9);

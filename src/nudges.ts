@@ -166,7 +166,10 @@ export function applyNudge(
       if (ruler) {
         ruler.stress = clamp(finiteOr(ruler.stress, 0) + 25, 0, 100);
         if (Array.isArray(ruler.deeds)) {
-          ruler.deeds.push("Shaken by a whispered doubt");
+          const deed = "Shaken by a whispered doubt";
+          if (!ruler.deeds.includes(deed)) ruler.deeds.push(deed);
+          if (ruler.deeds.length > 12)
+            ruler.deeds.splice(0, ruler.deeds.length - 12);
         }
       }
       faction.warSupport = clamp(warSupportOf(faction) - 15, 5, 95);

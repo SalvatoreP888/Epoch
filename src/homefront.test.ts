@@ -648,6 +648,15 @@ test("revolt with no living former owner founds an independent nation", () => {
   assert.equal(calls.found.length, 1);
   assert.equal(calls.found[0].star, captured);
   assert.equal(calls.found[0].options?.kind, "revolt");
+  assert.equal(calls.found[0].options?.lineage, "human");
+  assert.ok(
+    /^(?:.+?) (?:Free State|Republic|Compact|Assembly|League)$/.test(
+      calls.found[0].options?.name ?? "",
+    ),
+    `star-based revolt name, got ${calls.found[0].options?.name}`,
+  );
+  assert.ok(calls.found[0].options?.name?.startsWith(`${captured.name} `));
+  assert.equal(calls.found[0].options?.parent, undefined);
   assert.equal(captured.occupation, undefined);
   assert.equal(captured.troops, 0);
   assert.ok(Math.abs(captured.population - 98.5) < 1e-9);
@@ -656,6 +665,81 @@ test("revolt with no living former owner founds an independent nation", () => {
   // The foundation's foundFaction logs the revolt founding; homefront adds
   // no duplicate narrative event.
   assert.equal(calls.logs.length, 0);
+});
+
+test("revolt founds with star-based name, population lineage and existing former-owner parent", () => {
+  const build = (
+    humanShare: number,
+    formerOwner: "existing" | "invalid" | "capturer",
+    extraNames: string[] = [],
+  ) => {
+    const sim = createSimulation(7);
+    const occupiers = addFaction(
+      sim,
+      "Occupiers",
+      sim.stars[1].id,
+      "mercantile",
+    );
+    claimStar(sim, 1, occupiers.id, 100);
+    const former = addFaction(sim, "Old Realm", sim.stars[3].id, "mercantile");
+    // former owns no stars (lost its last world) but still exists as a record.
+    const captured = claimStar(sim, 2, occupiers.id, 100, 1.5);
+    captured.humanShare = humanShare;
+    captured.occupation = {
+      by: occupiers.id,
+      since: 2200,
+      resistance: 99,
+      compliance: 20,
+      policy: "lenient",
+      formerOwner:
+        formerOwner === "existing"
+          ? former.id
+          : formerOwner === "capturer"
+            ? occupiers.id
+            : 42,
+    };
+    for (const name of extraNames) {
+      addFaction(sim, name, sim.stars[4].id, "mercantile");
+    }
+    sim.year = findRevoltYear(sim.seed, captured.id, 0.28);
+    const run = makeApi();
+    reviewHomeFront(sim, run.api);
+    return { sim, captured, former, calls: run.calls };
+  };
+
+  // Alien-majority star with a surviving former owner: parent kept, explicit
+  // alien lineage and star-based name (no random alienNames draw).
+  const alien = build(0, "existing");
+  assert.equal(alien.calls.found.length, 1);
+  const alienOptions = alien.calls.found[0].options!;
+  assert.equal(alienOptions.kind, "revolt");
+  assert.equal(alienOptions.lineage, "alien");
+  assert.equal(alienOptions.parent, alien.former);
+  assert.ok(alienOptions.name!.startsWith(`${alien.captured.name} `));
+  assert.match(
+    alienOptions.name!,
+    / (?:Free State|Republic|Compact|Assembly|League)$/,
+  );
+  assert.equal(
+    ["Ithari", "Nacrean", "Ossari", "Khelt", "Uruun", "Vellari", "Tavren", "Iskari", "Sevrin"].some(
+      (name) => alienOptions.name!.startsWith(`${name} `),
+    ),
+    false,
+  );
+
+  // Human-majority star -> human lineage; former owner equal to capturer is
+  // omitted rather than passed as a self-parent.
+  const human = build(1, "capturer");
+  const humanOptions = human.calls.found[0].options!;
+  assert.equal(humanOptions.lineage, "human");
+  assert.equal(humanOptions.parent, undefined);
+
+  // Duplicate names append II then III deterministically.
+  const baseName = alienOptions.name!;
+  const dup2 = build(0, "invalid", [baseName]);
+  assert.equal(dup2.calls.found[0].options?.name, `${baseName} II`);
+  const dup3 = build(0, "invalid", [baseName, `${baseName} II`]);
+  assert.equal(dup3.calls.found[0].options?.name, `${baseName} III`);
 });
 
 test("breaking away founds one independence when distracted, none in peace", () => {
@@ -993,7 +1077,10 @@ test("warAimsFor reads a real WarRecord: name, aims, progress, exhaustion and pr
       { starId: aims[2], name: sim.stars[4].name, captured: true },
     ],
   );
-  assert.equal(info.progress, 0.3333, "aimProgress is read as a 0..1 fraction");
+  assert.ok(
+    Math.abs(info.progress - 1 / 3) < 1e-9,
+    "progress derives from current ownership (1 of 3 captured)",
+  );
   assert.equal(info.attackerExhaustion, 20);
   assert.equal(info.defenderExhaustion, 70);
   assert.equal(info.attackerExhaustion, warExhaustion(sim, attacker.id));
@@ -1002,6 +1089,44 @@ test("warAimsFor reads a real WarRecord: name, aims, progress, exhaustion and pr
     info.peacePreview,
     "If peace holds now: Vega Compact keeps 1 of 3 aims; Terran Union keeps its capital and 1 other claimed system.",
   );
+});
+
+test("warAimsFor ignores stale WarRecord.aimProgress when aims exist", () => {
+  const sim = createSimulation(7);
+  const defender = sim.factions[0];
+  const attacker = addFaction(sim, "Vega Compact", sim.stars[2].id);
+  claimStar(sim, 2, attacker.id, 150);
+  claimStar(sim, 3, 0, 100);
+  claimStar(sim, 4, 0, 100);
+  claimStar(sim, 5, 0, 100);
+  const relation = newRelation(0, attacker.id, 2200);
+  relation.status = "war";
+  relation.sinceYear = 2200;
+  sim.relations.push(relation);
+  const aims = [sim.stars[3].id, sim.stars[4].id, sim.stars[5].id];
+  sim.wars.push({
+    id: 1_000_000_002,
+    name: "Stale War",
+    attackerId: attacker.id,
+    defenderId: defender.id,
+    startYear: 2200,
+    battles: 0,
+    captures: 0,
+    aims,
+    aimProgress: 1,
+  });
+
+  const stale = warAimsFor(sim, relation);
+  assert.equal(stale.attackerId, attacker.id);
+  assert.equal(stale.defenderId, defender.id);
+  assert.equal(stale.aims.length, 3);
+  assert.equal(stale.aims.some((aim) => aim.captured), false);
+  assert.equal(stale.progress, 0, "stale record.aimProgress=1 is ignored");
+
+  // Current ownership drives progress: 1 of 3 captured.
+  sim.stars[3].owner = attacker.id;
+  const partial = warAimsFor(sim, relation);
+  assert.ok(Math.abs(partial.progress - 1 / 3) < 1e-9);
 });
 
 test("mutiny costs troops and ruler stress, gated to once per decade", () => {

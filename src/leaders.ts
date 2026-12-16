@@ -147,6 +147,13 @@ const neutralLeaderMods = (): LeaderMods => ({
   shipStrength: 1,
 });
 
+/** Endgame crisis leader profile; preserved across reviews. */
+const CRISIS_LEADER_MODS: LeaderMods = {
+  aggression: 1.2,
+  garrisonCap: 1.2,
+  shipStrength: 1.2,
+};
+
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
@@ -481,10 +488,13 @@ function applyMentalBreak(
 }
 
 /** Cap dead leaders at 3 per faction, dropping the oldest deaths first. */
-function pruneDeadLeaders(sim: Simulation): void {
+function pruneDeadLeaders(
+  sim: Simulation,
+  skipFactions: Set<number> = new Set(),
+): void {
   const deadByFaction = new Map<number, Leader[]>();
   for (const leader of sim.leaders) {
-    if (leader.alive) continue;
+    if (leader.alive || skipFactions.has(leader.factionId)) continue;
     let list = deadByFaction.get(leader.factionId);
     if (!list) {
       list = [];
@@ -549,6 +559,14 @@ export function initLeaders(sim: Simulation, faction: Faction): void {
 
 /** Re-derive faction.leaderMods from the current alive ruler's trait. */
 export function refreshLeaderMods(sim: Simulation, faction: Faction): void {
+  // The endgame crisis keeps its authored profile regardless of ruler trait.
+  if (
+    sim.crisis?.factionId === faction.id ||
+    faction.identity?.originId === "beyond-the-rim"
+  ) {
+    faction.leaderMods = { ...CRISIS_LEADER_MODS };
+    return;
+  }
   const ruler = leaderOf(sim, faction.id, "ruler");
   faction.leaderMods = ruler ? modsForTrait(ruler.trait) : neutralLeaderMods();
 }
@@ -577,8 +595,10 @@ export function reviewLeaders(sim: Simulation, api: SimApi): void {
   }
   const invadedByFaction = new Map<number, number>();
   const powerByFaction = new Map<number, number>();
+  const livingFactionIds = new Set<number>();
   for (const star of sim.stars) {
     if (star.destroyed || star.owner < 0) continue;
+    livingFactionIds.add(star.owner);
     powerByFaction.set(
       star.owner,
       (powerByFaction.get(star.owner) ?? 0) +
@@ -594,9 +614,27 @@ export function reviewLeaders(sim: Simulation, api: SimApi): void {
     }
   }
 
+  const skippedFactions = new Set<number>();
   for (const faction of sim.factions) {
     if (!faction) continue;
     const id = faction.id;
+    // Extinct factions (no undestroyed stars) keep their records untouched:
+    // no aging, deaths, breaks, admiral generation or succession obituaries.
+    if (!livingFactionIds.has(id)) {
+      skippedFactions.add(id);
+      continue;
+    }
+    // Factions founded during this review year (breakaways/revolts spawned by
+    // earlier passes of the same tick's review) are not aged +12 immediately.
+    const foundingYear = faction.founding?.event?.year;
+    if (
+      typeof foundingYear === "number" &&
+      Number.isFinite(foundingYear) &&
+      Math.floor(year) <= Math.floor(foundingYear)
+    ) {
+      skippedFactions.add(id);
+      continue;
+    }
     const nh = nameHash(faction.name);
     let factionLeaders = leadersByFaction.get(id) ?? [];
     const track = (leader: Leader): Leader => {
@@ -743,21 +781,34 @@ export function reviewLeaders(sim: Simulation, api: SimApi): void {
     }
   }
 
-  pruneDeadLeaders(sim);
+  pruneDeadLeaders(sim, skippedFactions);
 }
 
 export function onLeaderBattle(
   sim: Simulation,
   attackerId: number,
   defenderId: number,
-  attackerWon: boolean,
+  outcome: "attacker" | "defender" | "ongoing",
   starId: string,
 ): void {
   if (!Array.isArray(sim.leaders)) return;
+  if (attackerId === defenderId) return;
+  if (outcome !== "attacker" && outcome !== "defender" && outcome !== "ongoing")
+    return;
   const star = sim.stars.find((candidate) => candidate.id === starId);
   const starName = star?.name ?? starId;
-  const winnerId = attackerWon ? attackerId : defenderId;
-  const loserId = attackerWon ? defenderId : attackerId;
+  if (outcome === "ongoing") {
+    // Inconclusive skirmish: both courts are rattled, but nobody claims glory.
+    for (const leader of sim.leaders) {
+      if (!leader.alive) continue;
+      if (leader.factionId === attackerId || leader.factionId === defenderId) {
+        leader.stress = clampStress(safeNumber(leader.stress, 0) + 2);
+      }
+    }
+    return;
+  }
+  const winnerId = outcome === "attacker" ? attackerId : defenderId;
+  const loserId = outcome === "attacker" ? defenderId : attackerId;
   for (const leader of sim.leaders) {
     if (!leader.alive) continue;
     if (leader.factionId === winnerId) {
@@ -765,7 +816,7 @@ export function onLeaderBattle(
       leader.stress = clampStress(safeNumber(leader.stress, 0) - 2);
       if (leader.role === "admiral")
         addDeed(leader, `Victory at ${starName} — Year ${sim.year}`);
-    } else if (loserId !== winnerId && leader.factionId === loserId) {
+    } else if (leader.factionId === loserId) {
       leader.stress = clampStress(safeNumber(leader.stress, 0) + 4);
     }
   }

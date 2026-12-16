@@ -394,6 +394,35 @@ test("whisper frays the ruler, lowers war support, clamps, and logs", () => {
   assert.equal(faction.warSupport, 5);
 });
 
+test("repeated whispers do not duplicate the deed and cap deeds at 12", () => {
+  const sim = createSimulation();
+  const { api } = stubApi();
+  const ruler = rulerFixture({ deeds: [] });
+  sim.leaders = [ruler];
+  for (let i = 0; i < 5; i++) {
+    ruler.stress = 0;
+    const result = applyNudge(sim, "sol", "whisper", api);
+    assert.equal(result.ok, true);
+  }
+  assert.equal(
+    ruler.deeds.filter((deed) => deed === "Shaken by a whispered doubt").length,
+    1,
+    "whisper deed is not duplicated",
+  );
+  assert.equal(ruler.deeds.length, 1);
+
+  ruler.deeds = Array.from({ length: 12 }, (_, i) => `Deed ${i}`);
+  const result = applyNudge(sim, "sol", "whisper", api);
+  assert.equal(result.ok, true);
+  assert.equal(ruler.deeds.length, 12, "deeds stay capped at 12");
+  assert.equal(ruler.deeds[0], "Deed 1", "oldest deed dropped");
+  assert.equal(
+    ruler.deeds.filter((deed) => deed === "Shaken by a whispered doubt").length,
+    1,
+  );
+  assert.equal(ruler.deeds[11], "Shaken by a whispered doubt");
+});
+
 test("whisper works without a living ruler and refuses unclaimed stars", () => {
   // No leaders at all.
   const bare = createSimulation();

@@ -9,6 +9,7 @@ import { hashInt, hashUnit } from "./simApi";
 import type { SimApi, Site, SiteKind } from "./simApi";
 import type { FactionRelation } from "./diplomacy";
 import type { Facility, Faction, Simulation, Star } from "./sim";
+import { habitableWorldIndex, syncWorlds } from "./worlds";
 
 // ---------------------------------------------------------------------------
 // Pools & tuning constants
@@ -366,6 +367,20 @@ function completeSite(
     Math.max(0, finiteOr(capital.habitability, 0) + 0.15),
   );
   capital.population = finiteOr(capital.population, 0) * 1.05;
+  const worlds = capital.worlds;
+  if (Array.isArray(worlds) && worlds.length) {
+    const habitable = worlds.find(
+      (world) => world.index === habitableWorldIndex(capital),
+    );
+    if (
+      habitable &&
+      habitable.type !== "Gas giant" &&
+      habitable.type !== "Ice giant"
+    ) {
+      habitable.habitability = capital.habitability;
+    }
+  }
+  syncWorlds(capital);
 
   if (owner.identity && !owner.identity.traits.includes(SILENCE_TRAIT)) {
     if (owner.identity.traits.length < MAX_IDENTITY_TRAITS) {

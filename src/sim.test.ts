@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import test from "node:test";
 import {
   createSimulation,
   distanceLY,
@@ -450,6 +451,259 @@ function assertMaterials(sim: Simulation) {
   for (const s of sim.stars) syncWorlds(s);
   assert.deepEqual(loadSimulation(saveSimulation(sim)), sim);
 }
+
+test("migration sanitizes corrupt almanac, leaders, sites, wars and battles and upgrades placeholder identity", () => {
+  const sim = createSimulation(7);
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  const raw = JSON.parse(saveSimulation(sim));
+
+  // Placeholder identity on faction 0 is upgraded; valid identity on faction 1
+  // is preserved.
+  raw.factions[0].identity = {
+    originId: "neutral",
+    origin: "Unwritten Origin",
+    civics: [],
+    traits: [],
+    doctrine: "mercantile",
+    techDeck: [],
+  };
+  raw.factions[0].mods = {
+    mineOutput: 1,
+    farmOutput: 1,
+    growth: 1,
+    shipStrength: 1,
+    garrisonCap: 1,
+    expansion: 1,
+    aggression: 1,
+    fortBuild: 1,
+    fleetCap: 1,
+  };
+  const customIdentity = {
+    originId: "custom-origin",
+    origin: "Custom Origin",
+    civics: ["Custom Civic"],
+    traits: ["Custom Trait"],
+    doctrine: "swarm",
+    techDeck: ["Custom Tech"],
+  };
+  raw.factions[1].identity = customIdentity;
+
+  // Almanac: out-of-range/non-integer faction ids dropped, capped at 600.
+  raw.almanac = Array.from({ length: 610 }, (_, i) => ({
+    id: 1000 + i,
+    year: 2200 + i,
+    kind: "event",
+    headline: `Headline ${i}`,
+    text: "text",
+    factionIds: [0, 1, -1, 2, 99, 1.5],
+    importance: 5,
+  }));
+
+  const leader = (
+    id: number,
+    factionId: number,
+    role: "ruler" | "admiral" | "governor",
+    alive: boolean,
+    deathYear?: number,
+  ) => ({
+    id,
+    factionId,
+    name: `Leader ${id}`,
+    role,
+    trait: "Bold",
+    ambition: "Glory",
+    stress: 20,
+    age: 40,
+    bornYear: 2200,
+    fame: 0,
+    deeds: [] as string[],
+    alive,
+    ...(deathYear !== undefined ? { deathYear, cause: "test" } : {}),
+  });
+  raw.leaders = [
+    leader(900, 99, "ruler", true), // out-of-range faction
+    leader(1, 0, "admiral", true),
+    leader(2, 0, "governor", true),
+    leader(3, 0, "ruler", true),
+    leader(4, 0, "admiral", true),
+    leader(5, 0, "admiral", true),
+    ...[11, 12, 13, 14, 15].map((id) =>
+      leader(id, 0, "admiral", false, 2300 + (id - 11)),
+    ),
+  ];
+
+  const site = (
+    id: string,
+    overrides: Record<string, unknown> = {},
+  ) => ({
+    id,
+    starId: "sol",
+    owner: 0,
+    kind: "dig",
+    title: `Site ${id}`,
+    chapter: 0,
+    chapters: 3,
+    startedYear: 2200,
+    lastYear: 2200,
+    ...overrides,
+  });
+  raw.sites = [
+    site("bad-owner", { owner: 99 }),
+    site("bad-star", { starId: "no-such-star" }),
+    site("myth-a", { kind: "myth", chapters: 5, lastYear: 2400, startedYear: 2400 }),
+    site("myth-b", {
+      kind: "myth",
+      chapters: 5,
+      chapter: 5,
+      outcome: "The Silence answered",
+      lastYear: 2410,
+      startedYear: 2400,
+    }),
+    ...Array.from({ length: 15 }, (_, i) =>
+      site(`active-${i}`, {
+        startedYear: 2200 + i,
+        lastYear: 2200 + i,
+      }),
+    ),
+    ...Array.from({ length: 10 }, (_, i) =>
+      site(`done-${i}`, {
+        chapter: 3,
+        outcome: "Recovered relic: Brass Heart",
+        startedYear: 2200 + i,
+        lastYear: 2300 + i,
+      }),
+    ),
+  ];
+
+  raw.wars = [
+    {
+      id: 500,
+      name: "Active War",
+      attackerId: 0,
+      defenderId: 1,
+      startYear: 2200,
+      battles: 0,
+      captures: 0,
+      aims: [],
+      aimProgress: 0,
+    },
+    {
+      id: 501,
+      name: "Corrupt War",
+      attackerId: 99,
+      defenderId: 1,
+      startYear: 2200,
+      battles: 0,
+      captures: 0,
+      aims: [],
+      aimProgress: 0,
+    },
+    ...Array.from({ length: 45 }, (_, i) => ({
+      id: 600 + i,
+      name: `Ended War ${i}`,
+      attackerId: 0,
+      defenderId: 1,
+      startYear: 2200,
+      endYear: 2250 + i,
+      battles: 0,
+      captures: 0,
+      aims: [],
+      aimProgress: 0,
+    })),
+  ];
+
+  const battle = (id: number, year: number, overrides: Record<string, unknown> = {}) => ({
+    id,
+    name: `Battle ${id}`,
+    year,
+    starId: "sol",
+    attackerId: 0,
+    defenderId: 1,
+    kind: "orbital",
+    hullsLostAttacker: 0,
+    hullsLostDefender: 0,
+    troopsLostAttacker: 0,
+    troopsLostDefender: 0,
+    civilians: 0,
+    salvage: 0,
+    outcome: "ongoing",
+    ...overrides,
+  });
+  raw.battles = [
+    battle(9001, 2500, { attackerId: 99 }),
+    battle(9002, 2500, { defenderId: 2 }),
+    ...Array.from({ length: 250 }, (_, i) =>
+      battle(i + 1, 2200 + i),
+    ),
+  ];
+
+  const loaded = loadSimulation(JSON.stringify(raw));
+  assert.ok(loaded, "corrupt-but-recoverable save migrates");
+
+  // Placeholder identity upgraded with matching non-neutral mods; valid identity kept.
+  assert.notEqual(loaded.factions[0].identity!.originId, "neutral");
+  assert.notEqual(loaded.factions[0].identity!.origin, "Unwritten Origin");
+  assert.ok(loaded.factions[0].identity!.civics.length > 0);
+  assert.ok(loaded.factions[0].mods!.mineOutput > 1);
+  assert.deepEqual(loaded.factions[1].identity, customIdentity);
+
+  // Almanac filters faction ids and keeps the newest 600 entries.
+  assert.equal(loaded.almanac.length, 600);
+  assert.equal(loaded.almanac[0].id, 1010);
+  assert.equal(loaded.almanac[599].id, 1609);
+  assert.deepEqual(loaded.almanac[0].factionIds, [0, 1]);
+
+  // Leaders reject out-of-range faction ids and cap alive/dead per faction.
+  assert.equal(loaded.leaders.some((entry) => entry.factionId === 99), false);
+  const alive0 = loaded.leaders
+    .filter((entry) => entry.factionId === 0 && entry.alive)
+    .map((entry) => entry.id)
+    .sort((a, b) => a - b);
+  assert.deepEqual(alive0, [1, 3, 4]);
+  const dead0 = loaded.leaders
+    .filter((entry) => entry.factionId === 0 && !entry.alive)
+    .map((entry) => entry.id)
+    .sort((a, b) => a - b);
+  assert.deepEqual(dead0, [13, 14, 15]);
+  assert.equal(loaded.leaders.length, 6);
+
+  // Sites drop invalid owner/star and cap to 1 myth + 12 active + 8 completed.
+  assert.equal(loaded.sites.some((entry) => entry.id === "bad-owner"), false);
+  assert.equal(loaded.sites.some((entry) => entry.id === "bad-star"), false);
+  const myths = loaded.sites.filter((entry) => entry.kind === "myth");
+  assert.equal(myths.length, 1);
+  assert.equal(myths[0].id, "myth-b");
+  const activeSitesLoaded = loaded.sites.filter(
+    (entry) => entry.kind !== "myth" && !entry.outcome,
+  );
+  assert.equal(activeSitesLoaded.length, 12);
+  assert.equal(loaded.sites.some((entry) => entry.id === "active-0"), false);
+  assert.equal(loaded.sites.some((entry) => entry.id === "active-14"), true);
+  const doneSites = loaded.sites.filter(
+    (entry) => entry.kind !== "myth" && entry.outcome,
+  );
+  assert.equal(doneSites.length, 8);
+  assert.equal(loaded.sites.some((entry) => entry.id === "done-0"), false);
+  assert.equal(loaded.sites.some((entry) => entry.id === "done-1"), false);
+  assert.equal(loaded.sites.some((entry) => entry.id === "done-9"), true);
+  assert.equal(loaded.sites.length, 21);
+
+  // Wars keep all active wars plus the 40 most recently ended.
+  assert.equal(loaded.wars.some((war) => war.id === 501), false);
+  assert.equal(loaded.wars.some((war) => war.id === 500), true);
+  const endedWars = loaded.wars.filter((war) => war.endYear !== undefined);
+  assert.equal(endedWars.length, 40);
+  assert.equal(endedWars.some((war) => war.id === 604), false);
+  assert.equal(endedWars.some((war) => war.id === 644), true);
+  assert.equal(loaded.wars.length, 41);
+
+  // Battles reject out-of-range factions and keep the newest 240.
+  assert.equal(loaded.battles.some((entry) => entry.id >= 9000), false);
+  assert.equal(loaded.battles.length, 240);
+  assert.equal(loaded.battles.some((entry) => entry.id <= 10), false);
+  assert.equal(loaded.battles[0].id, 11);
+  assert.equal(loaded.battles[239].id, 250);
+});
 
 console.log(
   "Simulation checks passed: deterministic stepping, local research inventory, dispatch and arrival cargo conservation, colonization, friendly fleets, long-run autonomy, interventions.",

@@ -213,16 +213,18 @@ function reviewSeason(sim: Simulation, api: SimApi): void {
     return;
 
   const counts = ownedCounts(sim);
+  const isLiving = (faction: Faction) => (counts.get(faction.id) ?? 0) > 0;
   const plagueFactions = sim.factions.filter(
     (faction) => (counts.get(faction.id) ?? 0) >= 2,
   );
   const rulers: Array<{ faction: Faction; ruler: Leader }> = [];
   for (const faction of sim.factions) {
+    if (!isLiving(faction)) continue;
     const ruler = rulerOf(sim, faction.id);
     if (ruler) rulers.push({ faction, ruler });
   }
   const boomFactions = sim.factions.filter(
-    (faction) => faction.mods !== undefined,
+    (faction) => faction.mods !== undefined && isLiving(faction),
   );
   let golden: Faction | undefined;
   let goldenCount = 0;
@@ -317,6 +319,7 @@ function reviewSeason(sim: Simulation, api: SimApi): void {
 
   if (chosen === "war surge") {
     for (const faction of sim.factions) {
+      if (!isLiving(faction)) continue;
       // War fervour lifts public support for the fight (exhaustion is
       // 100 - warSupport, so higher support means a more willing empire).
       faction.warSupport = clamp(

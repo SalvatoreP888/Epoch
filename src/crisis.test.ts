@@ -478,6 +478,120 @@ test("season: war surge raises war support and militarization and clamps both", 
   assert.equal(rival.warSupport, 68);
 });
 
+test("season pools exclude extinct factions from succession and trade boom", () => {
+  let successionChecked = 0;
+  let boomChecked = 0;
+  for (let seed = 1; seed <= 500 && (successionChecked < 2 || boomChecked < 2); seed++) {
+    for (const index of [1, 2] as const) {
+      if (index === 1 && successionChecked >= 2) continue;
+      if (index === 2 && boomChecked >= 2) continue;
+      let year = -1;
+      for (let y = 2500; y < 2590; y++) {
+        if (hashInt(seed, 5, y, 0x5ea50) === index) {
+          year = y;
+          break;
+        }
+      }
+      if (year < 0) continue;
+      // Choose fixtures where an unfiltered count=2 pool would pick faction 1.
+      if (hashInt(seed, 2, year, 0x5ea51) !== 1) continue;
+      const sim = seasonFixture(seed, year);
+      const [terran, rival] = sim.factions;
+      for (const star of sim.stars) {
+        if (star.owner === rival.id) star.owner = -1;
+      }
+      const rivalRuler: Leader = {
+        id: 2,
+        factionId: rival.id,
+        name: "Ghost Premier",
+        role: "ruler",
+        trait: "Just",
+        ambition: "Endure",
+        stress: 40,
+        age: 50,
+        bornYear: year - 50,
+        fame: 0,
+        deeds: [],
+        alive: true,
+      };
+      sim.leaders.push(rivalRuler);
+      const rivalModsBefore = { ...rival.mods! };
+      const terranModsBefore = { ...terran.mods! };
+      const terranRuler = sim.leaders.find(
+        (leader) => leader.factionId === terran.id && leader.role === "ruler",
+      )!;
+      const terranStressBefore = terranRuler.stress;
+      const eventIdsBefore = new Set(sim.events.map((event) => event.id));
+
+      reviewCrisis(sim, fakeApi());
+      const newEvents = sim.events.filter(
+        (event) => !eventIdsBefore.has(event.id),
+      );
+
+      if (index === 1) {
+        assert.equal(
+          terranRuler.stress,
+          Math.min(100, terranStressBefore + 30),
+          "living faction ruler is targeted by succession",
+        );
+        assert.equal(rivalRuler.stress, 40, "extinct faction ruler is excluded");
+        assert.equal(
+          newEvents.some((event) => event.message.includes(rival.name)),
+          false,
+        );
+        successionChecked++;
+      } else {
+        assert.deepEqual(
+          rival.mods,
+          rivalModsBefore,
+          "extinct faction is excluded from trade boom",
+        );
+        assert.notDeepEqual(
+          terran.mods,
+          terranModsBefore,
+          "living faction receives the trade boom",
+        );
+        assert.equal(
+          newEvents.some((event) => event.message.includes(rival.name)),
+          false,
+        );
+        boomChecked++;
+      }
+    }
+  }
+  assert.ok(successionChecked >= 2, "checked succession crisis exclusion");
+  assert.ok(boomChecked >= 2, "checked trade boom exclusion");
+});
+
+test("season: war surge boosts only living factions", () => {
+  const seed = 7;
+  const year = yearForSeasonIndex(seed, 3);
+  const sim = seasonFixture(seed, year);
+  const [terran, rival] = sim.factions;
+  for (const star of sim.stars) {
+    if (star.owner === rival.id) star.owner = -1;
+  }
+  terran.warSupport = 60;
+  terran.militarization = 0.3;
+  rival.warSupport = 60;
+  rival.militarization = 0.2;
+  const eventIdsBefore = new Set(sim.events.map((event) => event.id));
+
+  reviewCrisis(sim, fakeApi());
+
+  assert.equal(terran.warSupport, 68);
+  close(terran.militarization, 0.35);
+  assert.equal(rival.warSupport, 60, "extinct faction war support unchanged");
+  close(rival.militarization, 0.2);
+  assert.equal(
+    sim.events.some(
+      (event) =>
+        !eventIdsBefore.has(event.id) && event.message.includes(rival.name),
+    ),
+    false,
+  );
+});
+
 test("season: golden age picks the largest peaceful faction and boosts growth", () => {
   const seed = 7;
   const year = yearForSeasonIndex(seed, 4);
