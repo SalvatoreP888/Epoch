@@ -1460,8 +1460,9 @@ export function resolveOrbitalBattle(
     sim,
     attackerFactionId,
     defenderId,
-    defenderSuppressed ||
-      (defenderHullsLost > 0 && stationedHulls(target) === 0),
+    !attackerDefeated &&
+      (defenderSuppressed ||
+        (defenderHullsLost > 0 && stationedHulls(target) === 0)),
     target.id,
   );
   return result;

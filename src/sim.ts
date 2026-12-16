@@ -534,6 +534,7 @@ function consume(
   sim.ledger.consumed[resource] += v;
   return v;
 }
+let storyNoteActive = false;
 function log(
   sim: Simulation,
   type: EventType,
@@ -553,8 +554,16 @@ function log(
   };
   sim.events.unshift(event);
   if (sim.events.length > 120) sim.events.length = 120;
-  // Story hook: noteEvent must never call api.log (it runs inside log).
-  noteEvent(sim, event);
+  // Story hook: noteEvent must never call api.log (it runs inside log). The
+  // re-entrancy guard also skips nested hook calls if a module logs anyway.
+  if (!storyNoteActive) {
+    storyNoteActive = true;
+    try {
+      noteEvent(sim, event);
+    } finally {
+      storyNoteActive = false;
+    }
+  }
   return event;
 }
 function facilities(id: string, developed = false): Facility[] {
@@ -3534,6 +3543,9 @@ function foundCivilization(
   options: FoundCivilizationOptions = {},
 ) {
   const id = sim.factions.length;
+  const kind = options.kind;
+  // Legacy random draws remain unconditional so existing save/seed streams
+  // stay bit-identical even when a module supplies option overrides.
   const charter = charters[Math.floor(rnd(sim) * charters.length)];
   const alienNames = ["Ithari", "Nacrean", "Ossari", "Khelt", "Uruun", "Vellari", "Tavren", "Iskari", "Sevrin"];
   const people = parent ? star.name : alienNames[Math.floor(rnd(sim) * alienNames.length)];
@@ -3542,25 +3554,51 @@ function foundCivilization(
     ? `${people} ${star.name} ${charter.title}`
     : title);
   const age = star.settlement && Math.floor(sim.year - star.settlement.event.year);
-  const message = parent
-    ? intervention
-      ? `An intervention granted ${star.name} independence from the ${parent.name}. The ${name} took control of its orbital port.`
-      : `After ${age} years of settlement, ${star.name} declared independence from the ${parent.name} and founded the ${name}.`
-    : `An intervention founded the ${name}, an alien empire with its first inhabited worlds in ${star.name}.`;
-  const event = log(sim, intervention || !parent ? "god" : "founding", message, star.id, "settlement");
+  const message =
+    kind === "revolt"
+      ? `After years under foreign rule, the people of ${star.name} rose in revolt and founded the ${name}.`
+      : kind === "crisis"
+        ? `${name} emerged from the dark at ${star.name}.`
+        : parent
+          ? intervention
+            ? `An intervention granted ${star.name} independence from the ${parent.name}. The ${name} took control of its orbital port.`
+            : `After ${age} years of settlement, ${star.name} declared independence from the ${parent.name} and founded the ${name}.`
+          : `An intervention founded the ${name}, an alien empire with its first inhabited worlds in ${star.name}.`;
+  const eventType: EventType =
+    kind === "crisis"
+      ? "crisis"
+      : kind === "revolt"
+        ? "founding"
+        : intervention || !parent
+          ? "god"
+          : "founding";
+  const event = log(sim, eventType, message, star.id, "settlement");
   const hue = (164 + 137.508 * id + Math.floor(rnd(sim) * 15)) % 360;
-  const disposition = options.disposition ?? charter.disposition;
+  const disposition =
+    options.disposition ??
+    (kind === "crisis"
+      ? "Militarist"
+      : kind === "revolt"
+        ? (parent?.disposition ?? "Cooperative")
+        : charter.disposition);
   const faction: Faction = {
     id,
     name,
     color: options.color ?? `hsl(${hue.toFixed(1)}, 52%, 69%)`,
-    description: options.description ?? (parent
-      ? `An independent civilization founded by the settlers of ${star.name}.`
-      : `An alien civilization whose first orbital port opened in ${star.name}.`),
+    description: options.description ?? (
+      kind === "crisis"
+        ? `A hostile power that emerged from the dark at ${star.name}.`
+        : kind === "revolt"
+          ? `An independent civilization born from a revolt in ${star.name}.`
+          : parent
+            ? `An independent civilization founded by the settlers of ${star.name}.`
+            : `An alien civilization whose first orbital port opened in ${star.name}.`),
     home: star.id,
     disposition,
     militarization: dispositionMilitarizationFloor(disposition),
-    lineage: options.lineage ?? parent?.lineage ?? "alien",
+    lineage:
+      options.lineage ??
+      (parent?.lineage ?? (kind === "revolt" ? "human" : "alien")),
     drive: options.drive ?? (parent ? shipSpeed(sim, parent.id) : 120),
     founding: parent ? { parentId: parent.id, event } : { event },
   };
@@ -4374,10 +4412,13 @@ function autonomy(sim: Simulation) {
     if (
       free.length &&
       rnd(sim) <
-        Math.min(
-          0.95,
-          (faction.disposition === "Expansionist" ? 0.83 : 0.65) *
-            (faction.mods?.expansion ?? 1),
+        Math.max(
+          0,
+          Math.min(
+            0.95,
+            (faction.disposition === "Expansionist" ? 0.83 : 0.65) *
+              (faction.mods?.expansion ?? 1),
+          ),
         ) &&
       (colonies?.count ?? 0) < 4
     ) {
@@ -4546,6 +4587,20 @@ export function tick(
           star.id,
           "engagement",
         );
+        if (!star.destroyed) {
+          // Recapture of the prior ruler's world is a liberation, not a new
+          // occupation; every other capture installs the default occupation.
+          if (star.occupation?.formerOwner === star.owner) delete star.occupation;
+          else
+            star.occupation = {
+              by: star.owner,
+              since: sim.year,
+              resistance: 35,
+              compliance: 10,
+              policy: "lenient",
+              formerOwner: ownerBefore,
+            };
+        }
         onCapture(sim, star, ownerBefore, star.owner, {
           invaderLoss: (siegeBefore?.casualtiesTaken ?? 0) + summary.invaderLoss,
           defenderLoss: (siegeBefore?.defenderLossesDealt ?? 0) + summary.defenderLoss,
@@ -4554,15 +4609,6 @@ export function tick(
           siegeYears,
         });
         onLeaderCapture(sim, star.owner, ownerBefore, star.id);
-        if (!star.destroyed)
-          star.occupation = {
-            by: star.owner,
-            since: sim.year,
-            resistance: 35,
-            compliance: 10,
-            policy: "lenient",
-            formerOwner: ownerBefore,
-          };
       }
     }
     let completed: Ship[] | undefined;
@@ -4667,6 +4713,10 @@ export function tick(
     for (const star of inhabited) star.stocks = getInventory(star);
   }
   if (Math.abs(sim.remainder) < 1e-8) sim.remainder = 0;
+  // Keep the season schedule from lagging behind the calendar (migration
+  // clamps stale values upward the same way as nextWarReview).
+  if (!Number.isFinite(sim.nextSeasonYear) || sim.nextSeasonYear < sim.year)
+    sim.nextSeasonYear = sim.year;
   // No tick-end syncWorlds batch (derive-on-read, Task 4): world shares are
   // derived from star.population/facilities on demand at the App render site
   // for the selected star; placeFacilities/migration/arrivals still sync.
@@ -4880,6 +4930,286 @@ export function getStats(sim: Simulation): Stats {
 export function saveSimulation(sim: Simulation): string {
   return JSON.stringify(sim);
 }
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+const isIntegerNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value);
+const sanitizedStringArray = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+const DOCTRINE_IDS: readonly FactionIdentity["doctrine"][] = [
+  "swarm",
+  "elite",
+  "fortress",
+  "mercantile",
+  "raider",
+];
+function sanitizedIdentity(raw: unknown): FactionIdentity | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const identity = raw as Record<string, unknown>;
+  return {
+    originId:
+      typeof identity.originId === "string" ? identity.originId : "neutral",
+    origin:
+      typeof identity.origin === "string"
+        ? identity.origin
+        : "Unwritten Origin",
+    civics: sanitizedStringArray(identity.civics),
+    traits: sanitizedStringArray(identity.traits),
+    doctrine:
+      typeof identity.doctrine === "string" &&
+      DOCTRINE_IDS.includes(identity.doctrine as FactionIdentity["doctrine"])
+        ? (identity.doctrine as FactionIdentity["doctrine"])
+        : "mercantile",
+    techDeck: sanitizedStringArray(identity.techDeck),
+  };
+}
+const sanitizedStatMod = (value: unknown): number =>
+  isFiniteNumber(value) ? Math.min(3, Math.max(0.1, value)) : 1;
+function sanitizedMods(raw: unknown): IdentityModifiers {
+  const mods =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    mineOutput: sanitizedStatMod(mods.mineOutput),
+    farmOutput: sanitizedStatMod(mods.farmOutput),
+    growth: sanitizedStatMod(mods.growth),
+    shipStrength: sanitizedStatMod(mods.shipStrength),
+    garrisonCap: sanitizedStatMod(mods.garrisonCap),
+    expansion: sanitizedStatMod(mods.expansion),
+    aggression: sanitizedStatMod(mods.aggression),
+    fortBuild: sanitizedStatMod(mods.fortBuild),
+    fleetCap: sanitizedStatMod(mods.fleetCap),
+  };
+}
+function sanitizedLeaderMods(raw: unknown): LeaderMods {
+  const mods =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    aggression: sanitizedStatMod(mods.aggression),
+    garrisonCap: sanitizedStatMod(mods.garrisonCap),
+    shipStrength: sanitizedStatMod(mods.shipStrength),
+  };
+}
+function sanitizedAlmanac(raw: unknown): AlmanacEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AlmanacEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      !isFiniteNumber(entry.id) ||
+      !isFiniteNumber(entry.year) ||
+      typeof entry.kind !== "string" ||
+      typeof entry.headline !== "string" ||
+      typeof entry.text !== "string" ||
+      !isFiniteNumber(entry.importance)
+    )
+      continue;
+    const cleaned: AlmanacEntry = {
+      id: entry.id,
+      year: entry.year,
+      kind: entry.kind,
+      headline: entry.headline,
+      text: entry.text,
+      factionIds: Array.isArray(entry.factionIds)
+        ? entry.factionIds.filter(isFiniteNumber)
+        : [],
+      importance: Math.min(10, Math.max(1, entry.importance)),
+    };
+    if (typeof entry.starId === "string") cleaned.starId = entry.starId;
+    result.push(cleaned);
+  }
+  return result;
+}
+function sanitizedLeaders(raw: unknown): Leader[] {
+  if (!Array.isArray(raw)) return [];
+  const roles: readonly Leader["role"][] = ["ruler", "admiral", "governor"];
+  const result: Leader[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      !isFiniteNumber(entry.id) ||
+      !isFiniteNumber(entry.factionId) ||
+      typeof entry.name !== "string" ||
+      typeof entry.role !== "string" ||
+      !roles.includes(entry.role as Leader["role"]) ||
+      typeof entry.trait !== "string" ||
+      typeof entry.ambition !== "string" ||
+      !isFiniteNumber(entry.stress) ||
+      !isFiniteNumber(entry.age) ||
+      entry.age < 0 ||
+      !isFiniteNumber(entry.bornYear) ||
+      !isFiniteNumber(entry.fame)
+    )
+      continue;
+    const leader: Leader = {
+      id: entry.id,
+      factionId: entry.factionId,
+      name: entry.name,
+      role: entry.role as Leader["role"],
+      trait: entry.trait,
+      ambition: entry.ambition,
+      stress: Math.min(100, Math.max(0, entry.stress)),
+      age: entry.age,
+      bornYear: entry.bornYear,
+      fame: entry.fame,
+      deeds: sanitizedStringArray(entry.deeds),
+      alive: !!entry.alive,
+    };
+    if (isFiniteNumber(entry.deathYear)) leader.deathYear = entry.deathYear;
+    if (typeof entry.cause === "string") leader.cause = entry.cause;
+    result.push(leader);
+  }
+  return result;
+}
+function sanitizedSites(raw: unknown): Site[] {
+  if (!Array.isArray(raw)) return [];
+  const kinds: readonly Site["kind"][] = ["anomaly", "dig", "myth"];
+  const result: Site[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      typeof entry.id !== "string" ||
+      typeof entry.starId !== "string" ||
+      !isIntegerNumber(entry.owner) ||
+      typeof entry.kind !== "string" ||
+      !kinds.includes(entry.kind as Site["kind"]) ||
+      typeof entry.title !== "string" ||
+      !isIntegerNumber(entry.chapter) ||
+      !isIntegerNumber(entry.chapters) ||
+      entry.chapters < 1 ||
+      !isFiniteNumber(entry.startedYear) ||
+      !isFiniteNumber(entry.lastYear)
+    )
+      continue;
+    const site: Site = {
+      id: entry.id,
+      starId: entry.starId,
+      owner: entry.owner,
+      kind: entry.kind as Site["kind"],
+      title: entry.title,
+      chapter: Math.min(entry.chapters, Math.max(1, entry.chapter)),
+      chapters: entry.chapters,
+      startedYear: entry.startedYear,
+      lastYear: entry.lastYear,
+    };
+    if (typeof entry.outcome === "string") site.outcome = entry.outcome;
+    result.push(site);
+  }
+  return result;
+}
+function sanitizedWars(raw: unknown, factionCount: number): WarRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const result: WarRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      !isFiniteNumber(entry.id) ||
+      typeof entry.name !== "string" ||
+      !isIntegerNumber(entry.attackerId) ||
+      !isIntegerNumber(entry.defenderId) ||
+      entry.attackerId < 0 ||
+      entry.attackerId >= factionCount ||
+      entry.defenderId < 0 ||
+      entry.defenderId >= factionCount ||
+      !isFiniteNumber(entry.startYear) ||
+      !isFiniteNumber(entry.battles) ||
+      entry.battles < 0 ||
+      !isFiniteNumber(entry.captures) ||
+      entry.captures < 0 ||
+      !isFiniteNumber(entry.aimProgress) ||
+      entry.aimProgress < 0 ||
+      (entry.endYear !== undefined && !isFiniteNumber(entry.endYear))
+    )
+      continue;
+    const war: WarRecord = {
+      id: entry.id,
+      name: entry.name,
+      attackerId: entry.attackerId,
+      defenderId: entry.defenderId,
+      startYear: entry.startYear,
+      battles: entry.battles,
+      captures: entry.captures,
+      aims: sanitizedStringArray(entry.aims),
+      aimProgress: entry.aimProgress,
+    };
+    if (isFiniteNumber(entry.endYear)) war.endYear = entry.endYear;
+    result.push(war);
+  }
+  return result;
+}
+function sanitizedBattles(raw: unknown): BattleRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const kinds: readonly BattleRecord["kind"][] = [
+    "orbital",
+    "siege",
+    "capture",
+    "landing",
+    "crisis",
+  ];
+  const outcomes: readonly BattleRecord["outcome"][] = [
+    "attacker",
+    "defender",
+    "ongoing",
+  ];
+  const numericFields = [
+    "year",
+    "hullsLostAttacker",
+    "hullsLostDefender",
+    "troopsLostAttacker",
+    "troopsLostDefender",
+    "civilians",
+    "salvage",
+  ] as const;
+  const result: BattleRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    if (
+      !isFiniteNumber(entry.id) ||
+      typeof entry.name !== "string" ||
+      typeof entry.starId !== "string" ||
+      !isIntegerNumber(entry.attackerId) ||
+      !isIntegerNumber(entry.defenderId) ||
+      typeof entry.kind !== "string" ||
+      !kinds.includes(entry.kind as BattleRecord["kind"]) ||
+      typeof entry.outcome !== "string" ||
+      !outcomes.includes(entry.outcome as BattleRecord["outcome"]) ||
+      numericFields.some(
+        (field) => !isFiniteNumber(entry[field]) || (entry[field] as number) < 0,
+      )
+    )
+      continue;
+    const battle: BattleRecord = {
+      id: entry.id,
+      name: entry.name,
+      year: entry.year as number,
+      starId: entry.starId,
+      attackerId: entry.attackerId,
+      defenderId: entry.defenderId,
+      kind: entry.kind as BattleRecord["kind"],
+      hullsLostAttacker: entry.hullsLostAttacker as number,
+      hullsLostDefender: entry.hullsLostDefender as number,
+      troopsLostAttacker: entry.troopsLostAttacker as number,
+      troopsLostDefender: entry.troopsLostDefender as number,
+      civilians: entry.civilians as number,
+      salvage: entry.salvage as number,
+      outcome: entry.outcome as BattleRecord["outcome"],
+    };
+    if (typeof entry.commander === "string") battle.commander = entry.commander;
+    result.push(battle);
+  }
+  return result;
+}
+
 /** Bring older saves forward while preserving material and scheduled crossings. */
 export function migrateSimulation(value: unknown): Simulation | null {
   const sim = value as Simulation;
@@ -4928,15 +5258,16 @@ export function migrateSimulation(value: unknown): Simulation | null {
   }
   if (sim.stars.length < PRIMARY_SYSTEM_COUNT) return null;
   // Fun-pass state backfill (no RNG draws): arrays exist before faction/star
-  // initialization so module helpers can append safely.
-  if (!Array.isArray(sim.almanac)) sim.almanac = [];
-  if (!Array.isArray(sim.leaders)) sim.leaders = [];
-  if (!Array.isArray(sim.sites)) sim.sites = [];
-  if (!Array.isArray(sim.wars)) sim.wars = [];
-  if (!Array.isArray(sim.battles)) sim.battles = [];
+  // initialization so module helpers can append safely. Malformed entries are
+  // dropped or sanitized so older/corrupt saves cannot break readers.
+  sim.almanac = sanitizedAlmanac(sim.almanac);
+  sim.leaders = sanitizedLeaders(sim.leaders);
+  sim.sites = sanitizedSites(sim.sites);
+  sim.wars = sanitizedWars(sim.wars, sim.factions.length);
+  sim.battles = sanitizedBattles(sim.battles);
   sim.era = Number.isFinite(sim.era) ? Math.max(0, Math.floor(sim.era)) : 0;
   sim.nextSeasonYear = Number.isFinite(sim.nextSeasonYear)
-    ? sim.nextSeasonYear
+    ? Math.max(sim.year, sim.nextSeasonYear)
     : sim.year + 150;
   if (sim.crisis !== undefined) {
     const crisis = sim.crisis as unknown as Record<string, unknown> | null;
@@ -4965,8 +5296,28 @@ export function migrateSimulation(value: unknown): Simulation | null {
     faction.militarization = Number.isFinite(faction.militarization)
       ? Math.min(1, Math.max(0, faction.militarization))
       : dispositionMilitarizationFloor(faction.disposition);
-    if (!faction.identity || !faction.mods) initIdentity(sim, faction);
-    if (!faction.leaderMods) initLeaders(sim, faction);
+    const cleanedIdentity = sanitizedIdentity(faction.identity);
+    if (cleanedIdentity) faction.identity = cleanedIdentity;
+    else delete faction.identity;
+    if (!faction.identity) initIdentity(sim, faction);
+    if (
+      !faction.mods ||
+      typeof faction.mods !== "object" ||
+      Array.isArray(faction.mods)
+    ) {
+      delete faction.mods;
+      initIdentity(sim, faction);
+    }
+    faction.mods = sanitizedMods(faction.mods);
+    if (
+      !faction.leaderMods ||
+      typeof faction.leaderMods !== "object" ||
+      Array.isArray(faction.leaderMods)
+    ) {
+      delete faction.leaderMods;
+      initLeaders(sim, faction);
+    }
+    faction.leaderMods = sanitizedLeaderMods(faction.leaderMods);
     faction.warSupport = Number.isFinite(faction.warSupport)
       ? Math.min(100, Math.max(0, faction.warSupport!))
       : 60;
@@ -5049,33 +5400,42 @@ export function migrateSimulation(value: unknown): Simulation | null {
       }
     }
     if (!Array.isArray(star.receipts)) star.receipts = [];
+    if (star.fleetHonors !== undefined) {
+      if (Array.isArray(star.fleetHonors))
+        star.fleetHonors = sanitizedStringArray(star.fleetHonors);
+      else delete star.fleetHonors;
+    }
+    if (
+      star.fleetVeterancy !== undefined &&
+      (!isFiniteNumber(star.fleetVeterancy) || star.fleetVeterancy < 0)
+    )
+      delete star.fleetVeterancy;
     if (star.occupation !== undefined) {
       const occ = star.occupation as unknown as Record<string, unknown> | null;
+      const validFactionId = (value: unknown): value is number =>
+        isIntegerNumber(value) && value >= 0 && value < sim.factions.length;
       if (
         !occ ||
         typeof occ !== "object" ||
-        !Number.isInteger(occ.by) ||
-        (occ.by as number) < 0 ||
-        !Number.isFinite(occ.since) ||
-        (occ.policy !== "harsh" && occ.policy !== "lenient")
+        Array.isArray(occ) ||
+        !validFactionId(occ.by) ||
+        !isFiniteNumber(occ.since) ||
+        (occ.policy !== "harsh" && occ.policy !== "lenient") ||
+        (occ.formerOwner !== undefined && !validFactionId(occ.formerOwner))
       )
         delete star.occupation;
       else {
         const clampPct = (value: unknown) =>
-          Number.isFinite(value)
-            ? Math.min(100, Math.max(0, value as number))
-            : 0;
-        const formerOwner =
-          Number.isInteger(occ.formerOwner) && (occ.formerOwner as number) >= 0
-            ? (occ.formerOwner as number)
-            : undefined;
+          isFiniteNumber(value) ? Math.min(100, Math.max(0, value)) : 0;
         star.occupation = {
-          by: occ.by as number,
-          since: occ.since as number,
+          by: occ.by,
+          since: occ.since,
           resistance: clampPct(occ.resistance),
           compliance: clampPct(occ.compliance),
           policy: occ.policy as "harsh" | "lenient",
-          ...(formerOwner !== undefined && { formerOwner }),
+          ...(occ.formerOwner !== undefined && {
+            formerOwner: occ.formerOwner as number,
+          }),
         };
       }
     }
