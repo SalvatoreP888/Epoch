@@ -1,5 +1,5 @@
 import {
-  createSimulation,
+  createNewGalaxy,
   createUnclaimedSystem,
   migrateSimulation,
   RESOURCES,
@@ -80,7 +80,7 @@ export function loadGame(): Simulation {
   } catch {
     /* Start a fresh universe if storage is unavailable or invalid. */
   }
-  return createSimulation(randomGalaxySeed());
+  return createNewGalaxy(randomGalaxySeed());
 }
 export function randomGalaxySeed() {
   return crypto.getRandomValues(new Uint32Array(1))[0];
