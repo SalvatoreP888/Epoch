@@ -3553,7 +3553,11 @@ function foundCivilization(
   const name = options.name ?? (sim.factions.some((faction) => faction.name === title)
     ? `${people} ${star.name} ${charter.title}`
     : title);
-  const age = star.settlement && Math.floor(sim.year - star.settlement.event.year);
+  // Periphery breakaways can be founded on stars without a recorded
+  // settlement event; avoid interpolating `undefined` into the message.
+  const age = star.settlement
+    ? Math.max(0, Math.floor(sim.year - star.settlement.event.year))
+    : undefined;
   const message =
     kind === "revolt"
       ? `After years under foreign rule, the people of ${star.name} rose in revolt and founded the ${name}.`
@@ -3562,7 +3566,9 @@ function foundCivilization(
         : parent
           ? intervention
             ? `An intervention granted ${star.name} independence from the ${parent.name}. The ${name} took control of its orbital port.`
-            : `After ${age} years of settlement, ${star.name} declared independence from the ${parent.name} and founded the ${name}.`
+            : age !== undefined
+              ? `After ${age} years of settlement, ${star.name} declared independence from the ${parent.name} and founded the ${name}.`
+              : `${star.name} declared independence from the ${parent.name} and founded the ${name}.`
           : `An intervention founded the ${name}, an alien empire with its first inhabited worlds in ${star.name}.`;
   const eventType: EventType =
     kind === "crisis"
@@ -4705,6 +4711,13 @@ export function tick(
     if (sim.year + 1e-8 >= sim.nextAutonomy) {
       autonomy(sim);
       sim.nextAutonomy += 12;
+      // Autonomy hooks (crisis spawns, revolts, breakaways) can found factions
+      // on previously unclaimed stars. Refresh the tick-hoisted lists so a
+      // single long tick() and chunked ticks simulate the new holdings
+      // identically.
+      inhabited = sim.stars.filter((s) => s.owner >= 0 && !s.destroyed);
+      labTarget = researchLabTarget(sim);
+      instituteLabId = researchInstitute(sim)?.lab.id;
     }
   }
   // Budget truncation leaves pending steps (lastStep never fired), so refresh
@@ -5095,7 +5108,7 @@ function sanitizedSites(raw: unknown): Site[] {
       owner: entry.owner,
       kind: entry.kind as Site["kind"],
       title: entry.title,
-      chapter: Math.min(entry.chapters, Math.max(1, entry.chapter)),
+      chapter: Math.min(entry.chapters, Math.max(0, entry.chapter)),
       chapters: entry.chapters,
       startedYear: entry.startedYear,
       lastYear: entry.lastYear,
@@ -5274,13 +5287,18 @@ export function migrateSimulation(value: unknown): Simulation | null {
     if (
       !crisis ||
       typeof crisis !== "object" ||
+      Array.isArray(crisis) ||
       !Number.isInteger(crisis.factionId) ||
-      (crisis.factionId as number) < 0 ||
-      (crisis.factionId as number) >= sim.factions.length ||
       typeof crisis.kind !== "string" ||
       !Number.isFinite(crisis.startedYear) ||
       !Number.isFinite(crisis.warned) ||
-      typeof crisis.active !== "boolean"
+      typeof crisis.active !== "boolean" ||
+      // Warning-phase records keep factionId -1 until the crisis spawns;
+      // spawned and defeated records must point at a real faction.
+      (crisis.factionId === -1
+        ? crisis.active !== false || crisis.defeatedYear !== undefined
+        : (crisis.factionId as number) < 0 ||
+          (crisis.factionId as number) >= sim.factions.length)
     )
       delete sim.crisis;
     else {
