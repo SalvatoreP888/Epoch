@@ -81,7 +81,9 @@ def build():
         write_zip(RELEASE / "EPOCH-macOS.zip", mac + licenses)
 
         paths = [ROOT / n for n in (".gitignore", "README.md", "index.html", "package.json",
-                                    "package-lock.json", "tsconfig.json", "launcher/main.go", "launcher/package.py")]
+                                    "package-lock.json", "tsconfig.json", "vite.config.ts",
+                                    ".github/workflows/deploy-pages.yml",
+                                    "launcher/main.go", "launcher/package.py")]
         for name in ("src", "public"):
             paths.extend(sorted(p for p in (ROOT / name).rglob("*") if p.is_file()))
         source = [(p, p.relative_to(ROOT).as_posix(), False) for p in paths]

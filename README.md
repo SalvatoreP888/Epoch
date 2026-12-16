@@ -2,6 +2,10 @@
 
 A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch humanity depart Sol, follow colonies as they form new civilizations, and see their fleets trade and fight shifting, endless wars of counted garrisons, transports, fleets and supply convoys. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2. Epoch is an observer simulation with no win/lose ending: fronts move, empires rise and fade, and the wars go on.
 
+## Play in your browser
+
+**https://salvatorep888.github.io/Epoch/** — the current build is hosted on GitHub Pages. It runs entirely in your browser; progress saves in that browser's local storage (and each address keeps its own saves, separate from the desktop launchers). Every push to `main` is tested, built and deployed automatically by the workflow in `.github/workflows/deploy-pages.yml`.
+
 ## Desktop launchers
 
 Download a launcher for your platform from the [EPOCH v1.1.0 release](https://github.com/SalvatoreP888/Epoch/releases/tag/v1.1.0), then extract the entire ZIP before playing. You can also rebuild them locally into `release/` with the packaging step below (`EPOCH-Windows.zip` and `EPOCH-macOS.zip`, plus `EPOCH-source.zip` in this folder).
