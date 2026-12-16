@@ -5,9 +5,12 @@ import {
   ArrowDown,
   ArrowRight,
   Box,
+  Camera,
   Check,
   ChevronDown,
+  Clapperboard,
   Crosshair,
+  Download,
   FlaskConical,
   Fuel,
   Flag,
@@ -48,6 +51,23 @@ import Almanac from "./observatory/Almanac";
 import StoryDirector from "./observatory/StoryDirector";
 import WarBoard from "./observatory/WarBoard";
 import ObservatoryDialog from "./observatory/ObservatoryDialog";
+import BattleDispatch from "./observatory/BattleDispatch";
+import PhotoModeOverlay from "./observatory/PhotoMode";
+import Timelapse from "./observatory/Timelapse";
+import StreamerOverlay, {
+  type StreamerNudgeKind,
+} from "./observatory/StreamerOverlay";
+import {
+  primeSound,
+  readSoundEnabled,
+  setSoundEnabled as persistSoundEnabled,
+} from "./observatory/audio";
+import { downloadShareCard } from "./observatory/shareCard";
+import {
+  recordTimelapseFrame,
+  type TimelapseFrame,
+} from "./observatory/timelapseBuffer";
+import type { AlmanacEntry } from "./simApi";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
 import { getWorlds, syncWorlds } from "./worlds";
 import type {
@@ -131,8 +151,12 @@ type Modal =
   | "system"
   | "dispatch"
   | "warboard"
+  | "timelapse"
   | null;
 const CHAMPION_KEY = "epoch-champion";
+const DIRECTOR_FOCUS_KEY = "epoch-director-focus";
+const STREAMER_KEY = "epoch-streamer";
+const AUTO_FOCUS_COOLDOWN_MS = 15000;
 function readChampion(): number | null {
   try {
     const raw = localStorage.getItem(CHAMPION_KEY);
@@ -142,6 +166,27 @@ function readChampion(): number | null {
   } catch {
     return null;
   }
+}
+function readFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+function writeFlag(key: string, on: boolean): void {
+  try {
+    localStorage.setItem(key, on ? "1" : "0");
+  } catch {
+    /* Storage may be unavailable; the toggle still works for this session. */
+  }
+}
+function maxAlmanacId(sim: Simulation): number {
+  let max = 0;
+  for (const entry of sim.almanac ?? []) {
+    if (Number.isFinite(entry.id) && entry.id > max) max = entry.id;
+  }
+  return max;
 }
 const compactLayout = "(max-width: 820px)";
 const godTools = {
@@ -177,31 +222,31 @@ const godTools = {
   },
   omen: {
     name: "Send omen",
-    description: "Stir militarization and war support",
+    description: "Rally the people and stir war fever",
     prompt: "Choose a system for an omen",
     icon: Sparkles,
   },
   relic: {
     name: "Plant relic",
-    description: "Start an archaeology dig",
+    description: "Bury a lost relic to spark a dig",
     prompt: "Choose a system for a relic",
     icon: Box,
   },
   plague: {
     name: "Send plague",
-    description: "Reduce population and troops",
+    description: "Sicken the people and thin the garrison",
     prompt: "Choose a system for a plague",
     icon: FlaskConical,
   },
   blockade: {
     name: "Impose blockade",
-    description: "Half port stocks and damage the fleet",
+    description: "Cut port stocks and cripple the fleet",
     prompt: "Choose a system to blockade",
     icon: Truck,
   },
   whisper: {
     name: "Whisper",
-    description: "Raise ruler stress and push for peace",
+    description: "Shake the ruler and push for peace",
     prompt: "Choose a system for a whisper",
     icon: Users,
   },
@@ -331,6 +376,38 @@ export default function App() {
       /* Storage may be unavailable; champion still works for this session. */
     }
   };
+  const [photoMode, setPhotoMode] = useState(false);
+  const [soundEnabled, setSoundEnabledState] = useState<boolean>(() =>
+    readSoundEnabled(),
+  );
+  const [autoFocusStories, setAutoFocusStories] = useState<boolean>(() =>
+    readFlag(DIRECTOR_FOCUS_KEY),
+  );
+  const [streamerMode, setStreamerMode] = useState<boolean>(() =>
+    readFlag(STREAMER_KEY),
+  );
+  const timelapseFramesRef = useRef<TimelapseFrame[]>([]);
+  const autoFocusSeenRef = useRef(0);
+  const autoFocusInitRef = useRef(false);
+  if (!autoFocusInitRef.current) {
+    autoFocusInitRef.current = true;
+    autoFocusSeenRef.current = maxAlmanacId(sim);
+  }
+  const autoFocusLastAtRef = useRef(0);
+  const autoFocusFocusedIdRef = useRef<number | null>(null);
+  const changeSound = (on: boolean) => {
+    setSoundEnabledState(on);
+    persistSoundEnabled(on);
+    if (on) primeSound();
+  };
+  const changeAutoFocus = (on: boolean) => {
+    setAutoFocusStories(on);
+    writeFlag(DIRECTOR_FOCUS_KEY, on);
+  };
+  const changeStreamer = (on: boolean) => {
+    setStreamerMode(on);
+    writeFlag(STREAMER_KEY, on);
+  };
   const sheetOpen = view === "Galaxy" && compact && mobileInspector;
 
   useEffect(() => {
@@ -342,6 +419,24 @@ export default function App() {
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, []);
+
+  // Unlock WebAudio quietly on the first user gesture while sound is enabled.
+  useEffect(() => {
+    if (!soundEnabled) return;
+    const prime = () => primeSound();
+    window.addEventListener("pointerdown", prime, { once: true, passive: true });
+    window.addEventListener("keydown", prime, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", prime);
+      window.removeEventListener("keydown", prime);
+    };
+  }, [soundEnabled]);
+
+  // Capture a compact ownership snapshot every 5 simulation years into a ref
+  // ring buffer (no extra React state churn per snapshot).
+  useEffect(() => {
+    recordTimelapseFrame(timelapseFramesRef.current, sim);
+  }, [sim.year, sim]);
 
   const notice = (s: string) => {
     setToast(s);
@@ -773,6 +868,10 @@ export default function App() {
     const fn = (e: KeyboardEvent) => {
       if (modal || sheetOpen || e.defaultPrevented) return;
       if (e.key === "Escape") {
+        if (photoMode) {
+          setPhotoMode(false);
+          return;
+        }
         if (mapMenu) setMapMenu(null);
         else if (toolsOpen) {
           setToolsOpen(false);
@@ -810,7 +909,7 @@ export default function App() {
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
-  }, [modal, sheetOpen, mapMenu, toolsOpen, shipViewId, view, tool]);
+  }, [modal, sheetOpen, mapMenu, toolsOpen, shipViewId, view, tool, photoMode]);
   const force = () => {
     dirtyRef.current = true;
     render((n) => n + 1);
@@ -888,6 +987,11 @@ export default function App() {
     setInspected(null);
     setMobileInspector(false);
     setModal(null);
+    setPhotoMode(false);
+    timelapseFramesRef.current = [];
+    autoFocusSeenRef.current = maxAlmanacId(next);
+    autoFocusLastAtRef.current = 0;
+    autoFocusFocusedIdRef.current = null;
     cancelPendingAutosave();
     saveGame(next);
     dirtyRef.current = false;
@@ -935,6 +1039,101 @@ export default function App() {
   }, [shipOrigin, shipKind, modal]);
 
   const observeSystem = (id: string) => navigate("system", id);
+
+  // Streamer-mode god nudges (keys 1–5 or overlay buttons) act on the
+  // currently selected star and reuse the normal notice/toast + refresh flow.
+  const streamerNudge = (kind: StreamerNudgeKind) => {
+    const current = simRef.current;
+    const targetId = selectedId || "sol";
+    const result = intervene(current, targetId, kind);
+    notice(result.message);
+    if (result.ok) dirtyRef.current = true;
+    force();
+  };
+  const streamerNudgeRef = useRef(streamerNudge);
+  streamerNudgeRef.current = streamerNudge;
+
+  useEffect(() => {
+    if (!streamerMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.repeat ||
+        modal ||
+        sheetOpen ||
+        photoMode ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      )
+        return;
+      if (
+        e.target instanceof HTMLElement &&
+        e.target.closest(
+          "input, select, textarea, [contenteditable='true']",
+        )
+      )
+        return;
+      const map: Record<string, StreamerNudgeKind> = {
+        "1": "omen",
+        "2": "relic",
+        "3": "plague",
+        "4": "blockade",
+        "5": "whisper",
+      };
+      const kind = map[e.key];
+      if (!kind) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      streamerNudgeRef.current(kind);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [streamerMode, modal, sheetOpen, photoMode]);
+
+  // Auto-focus big stories: when enabled and on the Galaxy view, jump to a
+  // newly logged importance ≥ 8 almanac entry with a star, at most once every
+  // 15s. The seen id always advances so old entries never retrigger.
+  useEffect(() => {
+    const entries = sim.almanac ?? [];
+    const seen = autoFocusSeenRef.current;
+    let newest = seen;
+    let candidate: AlmanacEntry | undefined;
+    for (const entry of entries) {
+      if (!Number.isFinite(entry.id) || entry.id <= seen) continue;
+      if (entry.id > newest) newest = entry.id;
+      if (entry.importance >= 8 && entry.starId) {
+        if (
+          !candidate ||
+          entry.importance > candidate.importance ||
+          (entry.importance === candidate.importance && entry.id > candidate.id)
+        )
+          candidate = entry;
+      }
+    }
+    if (newest < seen) {
+      // The galaxy was reset to an older almanac id range.
+      autoFocusSeenRef.current = maxAlmanacId(sim);
+      return;
+    }
+    autoFocusSeenRef.current = newest;
+    if (!candidate) return;
+    if (
+      !autoFocusStories ||
+      view !== "Galaxy" ||
+      modal !== null ||
+      photoMode ||
+      sheetOpen
+    )
+      return;
+    if (autoFocusFocusedIdRef.current === candidate.id) return;
+    const now = Date.now();
+    if (now - autoFocusLastAtRef.current < AUTO_FOCUS_COOLDOWN_MS) return;
+    autoFocusLastAtRef.current = now;
+    autoFocusFocusedIdRef.current = candidate.id;
+    observeSystem(candidate.starId!);
+  });
+
   function trackShip(ship: Ship) {
     follow(
       { kind: "ship", id: ship.id, label: ship.name, x: 0, y: 0, r: 0 },
@@ -950,6 +1149,15 @@ export default function App() {
     setToolsOpen(false);
     setTool("observe");
     setView(next);
+  }
+  function enterPhotoMode() {
+    setModal(null);
+    setMapMenu(null);
+    setToolsOpen(false);
+    setMobileInspector(false);
+    setTool("observe");
+    if (view !== "Galaxy") switchView("Galaxy");
+    setPhotoMode(true);
   }
 
   const detailLabel = viewedShip
@@ -976,6 +1184,8 @@ export default function App() {
       onSpeed={setSpeed}
       onSave={save}
       onHelp={() => openDialog("help")}
+      onPhoto={enterPhotoMode}
+      onTimelapse={() => openDialog("timelapse")}
     />
   );
   const openWarBoard = () => openDialog("warboard");
@@ -1021,7 +1231,10 @@ export default function App() {
   );
 
   return (
-    <div className="observatory">
+    <div
+      className={"observatory" + (photoMode ? " obs-photo-mode" : "")}
+      data-photo-mode={photoMode ? "true" : undefined}
+    >
       <div className="obs-screen">
         <Header
           view={view}
@@ -1360,6 +1573,28 @@ export default function App() {
         </main>
         {view !== "Galaxy" && timeControls}
       </div>
+      {streamerMode && view === "Galaxy" && !photoMode && (
+        <StreamerOverlay
+          sim={sim}
+          championId={championId}
+          selectedName={selected.name}
+          onNudge={streamerNudge}
+        />
+      )}
+      {photoMode && (
+        <PhotoModeOverlay
+          sim={sim}
+          championId={championId}
+          onExit={() => setPhotoMode(false)}
+        />
+      )}
+      <BattleDispatch
+        sim={sim}
+        active={!photoMode && !modal}
+        soundEnabled={soundEnabled}
+        resetKey={focusKey}
+        onLocateStar={observeSystem}
+      />
       {toast && !modal && (
         <div className="toast" role="status">
           <Activity size={16} />
@@ -1393,12 +1628,15 @@ export default function App() {
                   ? "Observatory settings"
                   : modal === "warboard"
                     ? "War board"
-                    : "Field guide"
+                    : modal === "timelapse"
+                      ? "Timelapse studio"
+                      : "Field guide"
           }
           className={
             "modal obs-dialog" +
             (modal === "system" ? " system-modal" : "") +
-            (modal === "warboard" ? " warboard-modal" : "")
+            (modal === "warboard" ? " warboard-modal" : "") +
+            (modal === "timelapse" ? " timelapse-modal" : "")
           }
           onDismiss={() => setModal(null)}
         >
@@ -1550,6 +1788,93 @@ export default function App() {
                   session. In Observer mode, Sol researches propulsion
                   automatically.
                 </p>
+              </div>
+              <div className="settings-block obs-extras-settings">
+                <h3>Galaxy extras</h3>
+                <p>
+                  Optional viewing tools for watching and sharing your galaxy.
+                </p>
+                <label className="obs-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={soundEnabled}
+                    onChange={(e) => changeSound(e.target.checked)}
+                  />
+                  <span>
+                    <b>Sound alerts</b>
+                    <small>
+                      Play soft chimes when a big event happens.
+                    </small>
+                  </span>
+                </label>
+                <label className="obs-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={autoFocusStories}
+                    onChange={(e) => changeAutoFocus(e.target.checked)}
+                  />
+                  <span>
+                    <b>Auto-focus big stories</b>
+                    <small>
+                      When a huge event breaks, jump the map to that star (at
+                      most once every 15 seconds).
+                    </small>
+                  </span>
+                </label>
+                <label className="obs-toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={streamerMode}
+                    onChange={(e) => changeStreamer(e.target.checked)}
+                  />
+                  <span>
+                    <b>Streamer mode</b>
+                    <small>
+                      Show a big overlay for viewers with “Who will win?”
+                      predictions and god nudges (keys 1–5).
+                    </small>
+                  </span>
+                </label>
+                <div className="obs-extra-actions">
+                  <button
+                    type="button"
+                    className="outline-button"
+                    onClick={() => {
+                      setModal(null);
+                      enterPhotoMode();
+                    }}
+                  >
+                    <Camera size={15} aria-hidden="true" />
+                    Enter photo mode
+                  </button>
+                  <button
+                    type="button"
+                    className="outline-button"
+                    onClick={() => {
+                      setModal(null);
+                      window.setTimeout(() => openDialog("timelapse"), 0);
+                    }}
+                  >
+                    <Clapperboard size={15} aria-hidden="true" />
+                    Open timelapse studio
+                  </button>
+                  <button
+                    type="button"
+                    className="outline-button"
+                    onClick={() => {
+                      void downloadShareCard(sim, championId).then((ok) =>
+                        notice(
+                          ok
+                            ? "Share card saved."
+                            : "Could not save the share card.",
+                        ),
+                      );
+                    }}
+                  >
+                    <Download size={15} aria-hidden="true" />
+                    Save share card
+                  </button>
+                </div>
               </div>
               <div className="settings-block">
                 <h3>The current universe</h3>
@@ -1751,6 +2076,12 @@ export default function App() {
           )}
           {modal === "warboard" && (
             <WarBoard sim={sim} onLocateStar={locateFromDialog} />
+          )}
+          {modal === "timelapse" && (
+            <Timelapse
+              sim={sim}
+              getFrames={() => timelapseFramesRef.current}
+            />
           )}
           {modal === "dispatch" && (
             <>

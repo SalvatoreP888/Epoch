@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   Circle,
+  Share2,
   Swords,
 } from "lucide-react";
 import type { Simulation } from "../sim";
@@ -18,6 +19,7 @@ import {
   starName,
   wholeFormat,
 } from "./almanacShared";
+import { downloadBattleReportCard } from "./shareCard";
 
 function SideName({
   sim,
@@ -346,6 +348,17 @@ export default function AlmanacWars({
                           Commanded by {battle.commander}
                         </span>
                       )}
+                      <button
+                        type="button"
+                        className="obs-battle-share"
+                        onClick={() => {
+                          void downloadBattleReportCard(sim, battle);
+                        }}
+                        title="Save this battle report as a share card (PNG)"
+                      >
+                        <Share2 size={13} aria-hidden="true" />
+                        Share report
+                      </button>
                       <button
                         type="button"
                         className="obs-battle-link"

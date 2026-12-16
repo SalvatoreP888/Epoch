@@ -1,6 +1,8 @@
 import {
   BookMarked,
   BookOpen,
+  Camera,
+  Clapperboard,
   Eye,
   FlaskConical,
   History,
@@ -98,6 +100,8 @@ export function TimeControls({
   onSave,
   onHelp,
   sim,
+  onPhoto,
+  onTimelapse,
 }: {
   year: number;
   paused: boolean;
@@ -108,6 +112,10 @@ export function TimeControls({
   onHelp: () => void;
   /** Optional simulation: when present, the real era name/blurb is shown. */
   sim?: Simulation;
+  /** Optional: enter photo mode (hides the HUD). */
+  onPhoto?: () => void;
+  /** Optional: open the timelapse studio modal. */
+  onTimelapse?: () => void;
 }) {
   const realEra = sim ? eraOf(sim) : undefined;
   const era =
@@ -164,6 +172,26 @@ export function TimeControls({
         </div>
       </div>
       <div className="obs-utilities">
+        {onPhoto && (
+          <button
+            onClick={onPhoto}
+            aria-label="Photo mode"
+            title="Photo mode — hide the HUD"
+          >
+            <Camera size={16} />
+            <span>Photo mode</span>
+          </button>
+        )}
+        {onTimelapse && (
+          <button
+            onClick={onTimelapse}
+            aria-label="Timelapse studio"
+            title="Timelapse studio"
+          >
+            <Clapperboard size={16} />
+            <span>Timelapse</span>
+          </button>
+        )}
         <button onClick={onSave} aria-label="Save" title="Save universe">
           <Save size={15} />
           <span>Save</span>
