@@ -6,12 +6,14 @@ import {
   intervene,
   materialTotals,
   RESOURCES,
+  surveySystem,
   tick,
   type SimEvent,
   type Simulation,
   type Star,
 } from "./sim";
 import { hashInt, type Leader, type SimApi } from "./simApi";
+import { preferredWorld } from "./worlds";
 import { crisisOf, eraOf, reviewCrisis } from "./crisis";
 
 // ---------------------------------------------------------------------------
@@ -182,6 +184,14 @@ const CRISIS_LEADER_MODS = {
   aggression: 1.2,
   garrisonCap: 1.2,
   shipStrength: 1.2,
+};
+const CRISIS_IDENTITY = {
+  originId: "beyond-the-rim",
+  origin: "Beyond the Rim",
+  civics: ["Endless Hunger"],
+  traits: ["Unknowable", "Relentless"],
+  doctrine: "raider",
+  techDeck: ["Void-Tech"],
 };
 
 function endgameFixture(seed = 7): Simulation {
@@ -426,15 +436,15 @@ test("season: trade boom multiplies and clamps faction modifiers", () => {
   assert.ok(clamped.mods!.expansion <= 1.5);
 });
 
-test("season: war surge lowers war support, raises militarization and clamps both", () => {
+test("season: war surge raises war support and militarization and clamps both", () => {
   const seed = 7;
   const year = yearForSeasonIndex(seed, 3);
   const sim = seasonFixture(seed, year);
   const api = fakeApi();
   const [terran, rival] = sim.factions;
-  terran.warSupport = 110; // ceiling check: 102 -> 95
+  terran.warSupport = 110; // ceiling check: 118 -> 95
   terran.militarization = 0.98;
-  rival.warSupport = 8; // floor check: 0 -> 5
+  rival.warSupport = -10; // floor check: -2 -> 5
   rival.militarization = 0.5;
   const eventsBefore = sim.events.length;
 
@@ -453,15 +463,15 @@ test("season: war surge lowers war support, raises militarization and clamps bot
   assert.equal(sim.events.length, eventsBefore + 1);
   assert.equal(sim.nextSeasonYear, year + 120);
 
-  // Typical values: 60 -> 52.
+  // Typical values: 60 -> 68.
   terran.warSupport = 60;
   rival.warSupport = 60;
   const nextYear = yearForSeasonIndex(seed, 3, year + 1);
   sim.year = nextYear;
   sim.nextSeasonYear = nextYear - 1;
   reviewCrisis(sim, api);
-  assert.equal(terran.warSupport, 52);
-  assert.equal(rival.warSupport, 52);
+  assert.equal(terran.warSupport, 68);
+  assert.equal(rival.warSupport, 68);
 });
 
 test("season: golden age picks the largest peaceful faction and boosts growth", () => {
@@ -520,7 +530,7 @@ test("season: war surge is the fallback when no other season is available", () =
   );
   assert.ok(log);
   assert.equal(sim.events.length, eventsBefore + 1);
-  assert.equal(sim.factions[0].warSupport, 52);
+  assert.equal(sim.factions[0].warSupport, 68);
   assert.equal(sim.nextSeasonYear, 2500 + 120);
   assert.equal(sim.rng, rngBefore);
 });
@@ -556,28 +566,53 @@ test("seasons are deterministic across identical runs", () => {
 // Endgame crisis: trigger and warning phase
 // ---------------------------------------------------------------------------
 
-test("a dominant empire triggers the warning phase before year 3000", () => {
+test("an infant galaxy with one empire holding every colony does not trigger the crisis", () => {
   const sim = createSimulation(7);
   const api = fakeApi();
-  sim.year = 2210;
+  sim.year = 2280;
+  sim.nextSeasonYear = 9999;
+  // 3 of 3 owned systems (100% share) in the Age of Sail: below the maturity
+  // guard (year >= 2600 and at least 8 owned systems).
+  sim.stars[1].owner = 0;
+  sim.stars[2].owner = 0;
+  reviewCrisis(sim, api);
+  assert.equal(sim.crisis, undefined);
+  assert.equal(sim.factions.length, 1);
+});
+
+test("a mature dominant empire triggers the warning phase before year 3000", () => {
+  const sim = createSimulation(7);
+  const api = fakeApi();
+  sim.year = 2620;
+  sim.era = eraOf(sim).index; // Age of Iron: isolate crisis events
   sim.nextSeasonYear = 9999;
 
-  // Two systems is below the minimum of three: no trigger yet.
+  // Three factions: faction 0 owns 3 systems, faction 1 owns 3, faction 2 owns 1
+  // -> 7 owned systems total, below the minimum of 8: no trigger yet.
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  assert.ok(intervene(sim, sim.stars[4].id, "seed").ok);
   sim.stars[1].owner = 0;
+  sim.stars[3].owner = 0; // faction 0: sol, star 1, star 3 = 3
+  sim.stars[5].owner = 1;
+  sim.stars[6].owner = 1; // faction 1: star 2, star 5, star 6 = 3
+  // faction 2 owns only its seeded home (star 4) = 1; total 7
+  const ownedBefore = sim.stars.filter((star) => !star.destroyed && star.owner >= 0).length;
+  assert.equal(ownedBefore, 7);
   reviewCrisis(sim, api);
   assert.equal(sim.crisis, undefined);
 
-  // Three owned systems (100% share) triggers the warning phase.
-  sim.stars[2].owner = 0;
+  // An eighth owned system appears: largest holds 3 of 8 (37.5% >= 30%),
+  // year >= 2600 and >= 3 owned -> the warning phase starts.
+  sim.stars[7].owner = 2;
   const rngBefore = sim.rng;
   reviewCrisis(sim, api);
   assert.ok(sim.crisis);
   assert.equal(sim.crisis!.factionId, -1);
   assert.equal(sim.crisis!.active, false);
   assert.equal(sim.crisis!.warned, 1);
-  assert.equal(sim.crisis!.startedYear, 2210);
+  assert.equal(sim.crisis!.startedYear, 2620);
   assert.equal(sim.crisis!.defeatedYear, undefined);
-  const kind = CRISIS_KINDS[hashInt(sim.seed, 3, 2210, 0xc7151)];
+  const kind = CRISIS_KINDS[hashInt(sim.seed, 3, 2620, 0xc7151)];
   assert.equal(sim.crisis!.kind, kind);
   assert.ok(CRISIS_KINDS.includes(sim.crisis!.kind));
   const warning = eventWith(
@@ -588,7 +623,7 @@ test("a dominant empire triggers the warning phase before year 3000", () => {
   assert.equal(warning!.type, "crisis");
   assert.equal(crisisOf(sim), sim.crisis);
   assert.equal(sim.rng, rngBefore, "warning phase must not consume rng");
-  assert.equal(sim.factions.length, 1, "no faction spawns during warnings");
+  assert.equal(sim.factions.length, 3, "no faction spawns during warnings");
 
   // Second review: warned 2, second warning line, still no faction.
   reviewCrisis(sim, api);
@@ -600,7 +635,7 @@ test("a dominant empire triggers the warning phase before year 3000", () => {
   );
   assert.ok(warningTwo);
   assert.equal(warningTwo!.type, "crisis");
-  assert.equal(sim.factions.length, 1);
+  assert.equal(sim.factions.length, 3);
   assert.equal(sim.rng, rngBefore);
 });
 
@@ -654,6 +689,7 @@ test("the endgame crisis warns three times, then spawns a warring crisis faction
   assert.equal(faction.color, "#c0392b");
   assert.equal(faction.lineage, "alien");
   assert.equal(faction.disposition, "Militarist");
+  assert.deepEqual(faction.identity, CRISIS_IDENTITY);
   assert.deepEqual(faction.mods, CRISIS_MODS);
   assert.equal(faction.militarization, 1);
   assert.equal(faction.warSupport, 95);
@@ -674,12 +710,21 @@ test("the endgame crisis warns three times, then spawns a warring crisis faction
     ["mine", "refinery", "farm", "port", "lab"],
   );
   for (const facility of home.facilities) {
-    assert.equal(facility.worldIndex, 0);
+    assert.equal(
+      facility.worldIndex,
+      preferredWorld(home, facility.kind),
+      `${facility.kind} sits on its preferred world`,
+    );
     assert.equal(
       facility.location,
       facility.kind === "port" ? "orbit" : "surface",
     );
   }
+  assert.ok(
+    home.worlds.some((world) => world.population > 0),
+    "syncWorlds spread the beachhead population across its worlds",
+  );
+  assert.ok(home.worlds.some((world) => world.settled));
   const port = home.facilities.find((facility) => facility.kind === "port")!;
   assert.equal(port.inventory.metal, 5000);
   assert.equal(port.inventory.fuel, 2000);
@@ -715,14 +760,21 @@ test("the endgame crisis warns three times, then spawns a warring crisis faction
     );
   }
 
-  // Spawn headline.
-  const headline = eventWith(
-    sim,
-    `${kind} emerges from the dark at ${home.name}.`,
+  // Exactly one spawn log: foundation's foundCivilization line. The crisis
+  // module adds no duplicate headline on the normal path (the import-10
+  // almanac entry comes from the onCrisisSpawned story hook after merge).
+  const foundationLine = `${kind} emerged from the dark at ${home.name}.`;
+  const spawnLogs = sim.events.filter(
+    (event) => event.type === "crisis" && event.message === foundationLine,
   );
-  assert.ok(headline, "spawn headline logged");
-  assert.equal(headline!.type, "crisis");
-  assert.equal(headline!.starId, home.id);
+  assert.equal(spawnLogs.length, 1, "one foundation spawn log");
+  assert.equal(spawnLogs[0].starId, home.id);
+  assert.equal(spawnLogs[0].phenomenon, "settlement");
+  assert.equal(
+    sim.events.some((event) => event.message.includes("emerges from the dark")),
+    false,
+    "no duplicate spawn headline from the crisis module",
+  );
   assert.equal(crisisOf(sim), sim.crisis);
   assert.equal(rival.home, sim.stars[5].id);
 });
@@ -754,26 +806,31 @@ test("crisis spawn is deterministic for the same seed and history", () => {
   );
 });
 
-test("with no unclaimed stars, the crisis tears a rim world from the weakest empire", () => {
-  const sim = createSimulation(7);
-  sim.year = 3000;
-  sim.nextAutonomy = 3000;
-  sim.nextWarReview = 1e9;
-  sim.nextSeasonYear = 1e9;
-  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
-  const weak = sim.factions[1];
-  const weakStar = sim.stars.find((star) => star.id === weak.home)!;
-  // Give faction 0 a second system, destroy every other unclaimed primary.
-  const secondStar = sim.stars[3];
+function destroyAllUnclaimedPrimaries(sim: Simulation, keep: Set<string>) {
   for (const star of sim.stars) {
-    if (star.id === "sol" || star.id === weakStar.id) continue;
-    if (star.id === secondStar.id) {
-      star.owner = 0;
-    } else if (!star.id.startsWith("survey-")) {
+    if (star.id.startsWith("survey-") || keep.has(star.id)) continue;
+    if (star.owner < 0) {
       star.destroyed = true;
       star.owner = -1;
     }
   }
+}
+
+test("with no unclaimed stars, the crisis tears a non-capital world from a multi-system empire and never takes a last world", () => {
+  const sim = createSimulation(7);
+  sim.year = 3000;
+  sim.era = eraOf(sim).index;
+  sim.nextAutonomy = 3000;
+  sim.nextWarReview = 1e9;
+  sim.nextSeasonYear = 1e9;
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  const rival = sim.factions[1];
+  const rivalHome = sim.stars.find((star) => star.id === rival.home)!;
+  // Faction 0 owns Sol + a second (non-capital) system; destroy every other
+  // unclaimed primary. The rival owns only its single home world.
+  const secondStar = sim.stars[3];
+  secondStar.owner = 0;
+  destroyAllUnclaimedPrimaries(sim, new Set(["sol", rivalHome.id, secondStar.id]));
   assert.equal(
     sim.stars.some(
       (star) =>
@@ -795,38 +852,238 @@ test("with no unclaimed stars, the crisis tears a rim world from the weakest emp
   assert.equal(sim.crisis.active, true);
   const faction = sim.factions[sim.crisis.factionId];
   assert.equal(faction.name, "The Hollow Tide");
-  assert.equal(faction.home, weakStar.id);
-  assert.equal(weakStar.owner, faction.id);
-  // Existing developed facilities are kept, not duplicated, and the port is topped up.
+  // Took the multi-system empire's non-capital rim system.
+  assert.equal(faction.home, secondStar.id);
+  assert.equal(secondStar.owner, faction.id);
+  // The one-system rival keeps its only world; Terran Union keeps Sol.
+  assert.equal(rivalHome.owner, rival.id);
+  assert.equal(sim.stars.find((star) => star.id === "sol")!.owner, 0);
+  assert.equal(faction.home === rivalHome.id, false);
+  // Both empires still hold worlds and are at war with the crisis.
+  for (const other of [sim.factions[0], rival]) {
+    const relation = sim.relations.find(
+      (r) => r.factions.includes(faction.id) && r.factions.includes(other.id),
+    )!;
+    assert.equal(relation.status, "war", `at war with ${other.name}`);
+  }
+  // Fresh facilities on the taken world, stocked and ledgered.
   assert.deepEqual(
-    weakStar.facilities.map((facility) => facility.kind),
+    secondStar.facilities.map((facility) => facility.kind),
     ["mine", "refinery", "farm", "port", "lab"],
   );
-  const port = weakStar.facilities.find((facility) => facility.kind === "port")!;
+  for (const facility of secondStar.facilities) {
+    assert.equal(facility.worldIndex, preferredWorld(secondStar, facility.kind));
+  }
+  const port = secondStar.facilities.find((facility) => facility.kind === "port")!;
   assert.equal(port.inventory.metal, 5000);
   assert.equal(port.inventory.fuel, 2000);
   assert.equal(port.inventory.food, 3000);
-  assert.ok(sim.ledger.produced.metal - producedBefore.metal >= 5000 - 1450);
+  assert.ok(sim.ledger.produced.metal - producedBefore.metal >= 5000);
+  // Exactly one theft log with "erupts from"; the foundation spawn log stays.
+  const theftLogs = sim.events.filter(
+    (event) => event.type === "crisis" && event.message.includes("erupts from"),
+  );
+  assert.equal(theftLogs.length, 1);
+  assert.equal(
+    theftLogs[0].message,
+    `The Hollow Tide erupts from ${secondStar.name}, tearing the world from Terran Union.`,
+  );
+  assert.equal(theftLogs[0].starId, secondStar.id);
+  assert.equal(theftLogs[0].phenomenon, "settlement");
   assert.ok(
     eventWith(
       sim,
-      `The Hollow Tide erupts from ${weakStar.name}, tearing the world from ${weak.name}.`,
+      `The Hollow Tide emerged from the dark at ${secondStar.name}.`,
     ),
   );
-  // Faction 0 still holds worlds and is at war; the landless former owner is not.
-  const relationsOfCrisis = sim.relations.filter((relation) =>
-    relation.factions.includes(faction.id),
+  assertMaterials(sim);
+});
+
+test("stolen path prefers a non-capital world and keeps its existing facilities", () => {
+  const sim = createSimulation(7);
+  sim.year = 3000;
+  sim.era = eraOf(sim).index;
+  sim.nextAutonomy = 3000;
+  sim.nextWarReview = 1e9;
+  sim.nextSeasonYear = 1e9;
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  assert.ok(intervene(sim, sim.stars[4].id, "seed").ok);
+  const second = sim.factions[1];
+  const landless = sim.factions[2];
+  const seededSecond = sim.stars[4];
+  // Hand faction 2's seeded world to faction 1: faction 1 now owns its capital
+  // (stars[2], with facilities) plus a non-capital seeded world (stars[4]).
+  seededSecond.owner = second.id;
+  assert.equal(landless.id, 2);
+  const home = sim.stars.find((star) => star.id === second.home)!;
+  destroyAllUnclaimedPrimaries(sim, new Set(["sol", home.id, seededSecond.id]));
+  const facilityIdsBefore = seededSecond.facilities.map(
+    (facility) => facility.id,
   );
-  for (const relation of relationsOfCrisis) {
-    const otherId = relation.factions[0] === faction.id
-      ? relation.factions[1]
-      : relation.factions[0];
+  sim.crisis = {
+    factionId: -1,
+    kind: "The Devouring Swarm",
+    startedYear: 2990,
+    warned: 2,
+    active: false,
+  };
+
+  reviewViaTick(sim);
+
+  assert.equal(sim.crisis.active, true);
+  const crisisFaction = sim.factions[sim.crisis.factionId];
+  // Only faction 1 has >= 2 systems; its non-capital world is taken, not its home.
+  assert.equal(crisisFaction.home, seededSecond.id);
+  assert.equal(seededSecond.owner, crisisFaction.id);
+  assert.equal(home.owner, second.id);
+  // Existing developed facilities are kept, not duplicated; the port is topped up.
+  assert.deepEqual(
+    seededSecond.facilities.map((facility) => facility.id),
+    facilityIdsBefore,
+  );
+  assert.deepEqual(
+    seededSecond.facilities.map((facility) => facility.kind),
+    ["mine", "refinery", "farm", "port", "lab"],
+  );
+  const port = seededSecond.facilities.find(
+    (facility) => facility.kind === "port",
+  )!;
+  assert.equal(port.inventory.metal, 5000);
+  assert.equal(port.inventory.fuel, 2000);
+  assert.equal(port.inventory.food, 3000);
+  assert.ok(
+    eventWith(
+      sim,
+      `The Devouring Swarm erupts from ${seededSecond.name}, tearing the world from ${second.name}.`,
+    ),
+  );
+  // Faction 0 and faction 1 hold worlds (war); the landless empire is ignored.
+  for (const other of sim.factions) {
+    if (other.id === crisisFaction.id) continue;
+    const relation = sim.relations.find(
+      (r) => r.factions.includes(crisisFaction.id) && r.factions.includes(other.id),
+    )!;
     assert.equal(
       relation.status,
-      otherId === 0 ? "war" : "neutral",
-      `relation with faction ${otherId}`,
+      (other.id === 0 || other.id === second.id) ? "war" : "neutral",
+      `relation with ${other.name}`,
     );
   }
+  assertMaterials(sim);
+});
+
+test("with no safe world the spawn waits silently without repeating the warning or taking a last world", () => {
+  const sim = createSimulation(7);
+  sim.year = 3000;
+  sim.era = eraOf(sim).index;
+  sim.nextWarReview = 1e9;
+  sim.nextSeasonYear = 1e9;
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  const rival = sim.factions[1];
+  const rivalHome = sim.stars.find((star) => star.id === rival.home)!;
+  destroyAllUnclaimedPrimaries(sim, new Set(["sol", rivalHome.id]));
+  sim.crisis = {
+    factionId: -1,
+    kind: "The Iron Choir",
+    startedYear: 2990,
+    warned: 2,
+    active: false,
+  };
+
+  // Final warning is spoken, but no empire has >= 2 systems: spawn waits.
+  reviewViaTick(sim);
+  assert.equal(sim.crisis.warned, 3);
+  assert.equal(sim.crisis.active, false);
+  assert.equal(sim.factions.length, 2);
+  assert.equal(sim.stars[0].owner, 0);
+  assert.equal(rivalHome.owner, rival.id);
+  assert.equal(
+    sim.events.filter((event) => event.message === "The Iron Choir is coming.")
+      .length,
+    1,
+  );
+  const eventsAfterWarning = sim.events.length;
+
+  // Next review retries silently: no repeated warning line, still no theft.
+  reviewViaTick(sim);
+  assert.equal(sim.events.length, eventsAfterWarning);
+  assert.equal(sim.crisis.warned, 3);
+  assert.equal(sim.crisis.active, false);
+  assert.equal(sim.factions.length, 2);
+  assert.equal(sim.stars[0].owner, 0);
+  assert.equal(rivalHome.owner, rival.id);
+
+  // Once the rival owns a second system, the next review spawns silently on
+  // its non-capital world; the warning line is still not repeated.
+  const secondStar = sim.stars[1];
+  secondStar.destroyed = false;
+  secondStar.owner = rival.id;
+  reviewViaTick(sim);
+  assert.equal(sim.crisis.active, true);
+  const crisisFaction = sim.factions[sim.crisis.factionId];
+  assert.equal(crisisFaction.home, secondStar.id);
+  assert.equal(secondStar.owner, crisisFaction.id);
+  assert.equal(rivalHome.owner, rival.id);
+  assert.equal(
+    sim.events.filter((event) => event.message === "The Iron Choir is coming.")
+      .length,
+    1,
+  );
+});
+
+test("unclaimed survey stars are used only when no other world can be taken", () => {
+  const sim = createSimulation(7);
+  sim.year = 3000;
+  sim.era = eraOf(sim).index;
+  sim.nextAutonomy = 3000;
+  sim.nextWarReview = 1e9;
+  sim.nextSeasonYear = 1e9;
+  assert.ok(intervene(sim, sim.stars[2].id, "seed").ok);
+  const rival = sim.factions[1];
+  const rivalHome = sim.stars.find((star) => star.id === rival.home)!;
+  destroyAllUnclaimedPrimaries(sim, new Set(["sol", rivalHome.id]));
+  const sol = sim.stars[0];
+  const surveyStar = surveySystem(sim, {
+    id: "survey-rim-test",
+    name: "Far Rim Survey",
+    x: sol.x + 400,
+    y: sol.y,
+    type: "K-type orange dwarf",
+    planets: 2,
+    richness: 1,
+    habitability: 0.5,
+  });
+  assert.equal(surveyStar.owner, -1);
+  sim.crisis = {
+    factionId: -1,
+    kind: "The Hollow Tide",
+    startedYear: 2990,
+    warned: 2,
+    active: false,
+  };
+
+  reviewViaTick(sim);
+
+  assert.equal(sim.crisis.active, true);
+  const crisisFaction = sim.factions[sim.crisis.factionId];
+  assert.equal(crisisFaction.home, surveyStar.id);
+  assert.equal(surveyStar.owner, crisisFaction.id);
+  assert.equal(rivalHome.owner, rival.id);
+  assert.equal(
+    sim.events.some((event) => event.message.includes("erupts from")),
+    false,
+    "survey fallback is not the theft path",
+  );
+  assert.ok(
+    eventWith(
+      sim,
+      `The Hollow Tide emerged from the dark at ${surveyStar.name}.`,
+    ),
+  );
+  assert.deepEqual(
+    surveyStar.facilities.map((facility) => facility.kind),
+    ["mine", "refinery", "farm", "port", "lab"],
+  );
   assertMaterials(sim);
 });
 

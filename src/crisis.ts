@@ -20,8 +20,16 @@ import {
   type Simulation,
   type Star,
 } from "./sim";
-import { hashInt, type CrisisState, type Leader, type SimApi } from "./simApi";
+import {
+  hashInt,
+  type CrisisState,
+  type FactionIdentity,
+  type Leader,
+  type SimApi,
+} from "./simApi";
 import { leaderOf } from "./leaders";
+import { onCrisisDefeated, onCrisisSpawned } from "./story";
+import { preferredWorld, syncWorlds } from "./worlds";
 
 // ---------------------------------------------------------------------------
 // Eras
@@ -309,8 +317,10 @@ function reviewSeason(sim: Simulation, api: SimApi): void {
 
   if (chosen === "war surge") {
     for (const faction of sim.factions) {
+      // War fervour lifts public support for the fight (exhaustion is
+      // 100 - warSupport, so higher support means a more willing empire).
       faction.warSupport = clamp(
-        finiteOr(faction.warSupport, 60) - 8,
+        finiteOr(faction.warSupport, 60) + 8,
         5,
         95,
       );
@@ -364,6 +374,14 @@ const CRISIS_LEADER_MODS = {
   garrisonCap: 1.2,
   shipStrength: 1.2,
 };
+const crisisIdentity = (): FactionIdentity => ({
+  originId: "beyond-the-rim",
+  origin: "Beyond the Rim",
+  civics: ["Endless Hunger"],
+  traits: ["Unknowable", "Relentless"],
+  doctrine: "raider",
+  techDeck: ["Void-Tech"],
+});
 
 const WARNING_LINES = [
   "Strange gravitic readings bloom at the galactic rim...",
@@ -433,7 +451,7 @@ function ensureCrisisFacilities(sim: Simulation, star: Star): void {
       name: base.name,
       inventory,
       production: base.production,
-      worldIndex: 0,
+      worldIndex: preferredWorld(star, kind),
       location: kind === "port" ? "orbit" : "surface",
     };
     if (base.reserves !== undefined) facility.reserves = base.reserves;
@@ -455,11 +473,12 @@ function ensureCrisisFacilities(sim: Simulation, star: Star): void {
     }
   }
   star.stocks = getInventory(star);
+  syncWorlds(star);
 }
 
 interface SpawnPick {
   star: Star;
-  /** Set when no unclaimed world existed and the crisis had to take one. */
+  /** Set when no unclaimed world existed and the crisis took a rim system. */
   stolenFrom?: Faction;
 }
 
@@ -489,38 +508,42 @@ function pickSpawnStar(
   };
 
   // Preferred: an unclaimed, undestroyed primary star at the galactic rim.
-  let candidates = sim.stars.filter(
+  const unclaimedPrimaries = sim.stars.filter(
     (star) =>
       !star.destroyed &&
       star.owner < 0 &&
       !star.id.startsWith("survey-"),
   );
-  // Fallback: any unclaimed, undestroyed star (including survey entries).
-  if (!candidates.length) {
-    candidates = sim.stars.filter(
-      (star) => !star.destroyed && star.owner < 0,
-    );
-  }
-  if (candidates.length) return { star: farthest(candidates) };
+  if (unclaimedPrimaries.length) return { star: farthest(unclaimedPrimaries) };
 
-  // No unclaimed world left: tear one rim system from the weakest empire.
+  // No unclaimed primary world left: tear a non-capital rim system from the
+  // smallest empire that still owns at least two systems. A one-system empire
+  // is never stripped of its last world.
   let weakest: Faction | undefined;
   let weakestCount = Infinity;
   for (const faction of sim.factions) {
     const count = counts.get(faction.id) ?? 0;
-    if (count > 0 && count < weakestCount) {
+    if (count >= 2 && count < weakestCount) {
       weakest = faction;
       weakestCount = count;
     }
   }
-  if (!weakest) return undefined;
-  const owned = ownedStarsOf(sim, weakest.id);
-  if (!owned.length) return undefined;
-  const unbesieged = owned.filter((star) => !star.invasion);
-  return {
-    star: farthest(unbesieged.length ? unbesieged : owned),
-    stolenFrom: weakest,
-  };
+  if (weakest) {
+    const owned = ownedStarsOf(sim, weakest.id);
+    const nonHome = owned.filter((star) => star.id !== weakest.home);
+    const preferred = nonHome.length ? nonHome : owned;
+    const unbesieged = preferred.filter((star) => !star.invasion);
+    const pool = unbesieged.length ? unbesieged : preferred;
+    if (pool.length) return { star: farthest(pool), stolenFrom: weakest };
+  }
+
+  // Survey entries are used only when nothing else exists at all.
+  const surveyStars = sim.stars.filter(
+    (star) => !star.destroyed && star.owner < 0 && star.id.startsWith("survey-"),
+  );
+  if (surveyStars.length) return { star: farthest(surveyStars) };
+
+  return undefined;
 }
 
 function spawnCrisis(sim: Simulation, api: SimApi, crisis: CrisisState): void {
@@ -541,18 +564,36 @@ function spawnCrisis(sim: Simulation, api: SimApi, crisis: CrisisState): void {
 
   // Identity/leader initialization ran inside foundFaction; override with the
   // crisis profile so the endgame threat is consistent.
+  faction.identity = crisisIdentity();
   faction.mods = { ...CRISIS_MODS };
+  faction.leaderMods = { ...CRISIS_LEADER_MODS };
   faction.militarization = 1;
   faction.warSupport = 95;
-  faction.leaderMods = { ...CRISIS_LEADER_MODS };
 
-  star.population = Math.max(finiteOr(star.population, 0), 400);
-  star.troops = Math.min(400, star.population * 0.5);
-  star.warships = 8;
-  star.fleetHealth = 800;
-  star.defense = 200;
-  star.fortifications = 100;
+  const population = Math.max(finiteOr(star.population, 0), 400);
+  star.population = population;
+  star.troops = Math.max(
+    finiteOr(star.troops, 0),
+    Math.min(400, population * 0.5),
+  );
+  star.warships = Math.max(finiteOr(star.warships, 0), 8);
+  star.fleetHealth = Math.max(finiteOr(star.fleetHealth, 0), 800);
+  star.defense = Math.max(finiteOr(star.defense, 0), 200);
+  star.fortifications = Math.max(finiteOr(star.fortifications, 0), 100);
   delete star.occupation;
+  if (stolenFrom) {
+    // A stolen world drops any siege in progress; its landed supplies leave
+    // the material ledger the same way a consumed invasion does.
+    if (star.invasion) {
+      for (const resource of RESOURCES) {
+        sim.ledger.consumed[resource] += finiteOr(
+          star.invasion.supplies?.[resource],
+          0,
+        );
+      }
+      delete star.invasion;
+    }
+  }
   ensureCrisisFacilities(sim, star);
 
   sim.crisis = {
@@ -562,11 +603,20 @@ function spawnCrisis(sim: Simulation, api: SimApi, crisis: CrisisState): void {
     warned: 3,
     active: true,
   };
+  onCrisisSpawned(sim, faction, kind);
 
-  const headline = stolenFrom
-    ? `${kind} erupts from ${star.name}, tearing the world from ${stolenFrom.name}.`
-    : `${kind} emerges from the dark at ${star.name}.`;
-  api.log(sim, "crisis", headline, star.id, "settlement");
+  // foundation's foundCivilization already logged the normal spawn headline
+  // ("<kind> emerged from the dark at <star>."). Only the theft path adds a
+  // distinct line, and exactly one of it.
+  if (stolenFrom) {
+    api.log(
+      sim,
+      "crisis",
+      `${kind} erupts from ${star.name}, tearing the world from ${stolenFrom.name}.`,
+      star.id,
+      "settlement",
+    );
+  }
 
   // Total war: every other empire that still holds a world is at war at once.
   for (const other of sim.factions) {
@@ -592,7 +642,11 @@ function reviewEndgame(sim: Simulation, api: SimApi): void {
     const totalOwned = [...counts.values()].reduce((sum, n) => sum + n, 0);
     const largest = largestFaction(sim, counts);
     const largestCount = largest ? counts.get(largest.id) ?? 0 : 0;
+    // Maturity guard: an infant galaxy where one empire happens to hold the
+    // first three colonies is not a dominant hegemony yet.
     const dominant =
+      sim.year >= 2600 &&
+      totalOwned >= 8 &&
       largestCount >= 3 &&
       totalOwned > 0 &&
       largestCount / totalOwned >= 0.3;
@@ -613,13 +667,22 @@ function reviewEndgame(sim: Simulation, api: SimApi): void {
   if (!crisis.active) {
     // A finished record of a defeated crisis stays in the save for the almanac.
     if (crisis.defeatedYear !== undefined) return;
-    crisis.warned = Math.max(0, Math.floor(finiteOr(crisis.warned, 0))) + 1;
-    const lineIndex = Math.min(crisis.warned - 1, WARNING_LINES.length);
-    const line =
-      lineIndex < WARNING_LINES.length
-        ? WARNING_LINES[lineIndex]
-        : `${crisis.kind} is coming.`;
-    api.log(sim, "crisis", line);
+    const warned = Math.max(0, Math.floor(finiteOr(crisis.warned, 0)));
+    if (warned < 3) {
+      const next = warned + 1;
+      crisis.warned = next;
+      const line =
+        next === 1
+          ? WARNING_LINES[0]
+          : next === 2
+            ? WARNING_LINES[1]
+            : `${crisis.kind} is coming.`;
+      api.log(sim, "crisis", line);
+    } else if (crisis.warned !== 3) {
+      crisis.warned = 3;
+    }
+    // Once the final warning has been spoken, every review retries the spawn
+    // silently until a valid world exists — the warning line never repeats.
     if (crisis.warned >= 3) spawnCrisis(sim, api, crisis);
     return;
   }
@@ -635,6 +698,7 @@ function reviewEndgame(sim: Simulation, api: SimApi): void {
       "crisis",
       `${faction?.name ?? crisis.kind} has been broken; the galaxy endures.`,
     );
+    onCrisisDefeated(sim);
   }
 }
 
