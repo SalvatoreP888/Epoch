@@ -58,6 +58,11 @@ function phaseFor(text: string) {
   return (hash % 628) / 100;
 }
 
+/** Diameter in CSS pixels of the war ring drawn over an invaded system. */
+function invasionRingSize(troops: number) {
+  return clamp(12 + Math.sqrt(Math.max(0, troops)) * 5, 14, 34);
+}
+
 function curvePoint(
   position: THREE.Vector3,
   from: THREE.Vector3,
@@ -115,6 +120,13 @@ interface RelationLinkCache {
   position: THREE.Vector3;
 }
 
+interface StoryPulse {
+  starId: string;
+  kind: string;
+  importance: number;
+  color: string;
+}
+
 interface ChartFrame {
   sim: Simulation;
   center: THREE.Vector3;
@@ -163,6 +175,12 @@ export class GalacticScene {
   private frontlineCache: Array<[Star, Star]> = [];
   private frontlineSignature = "";
   private frontlineSim: Simulation | undefined;
+  private readonly storyPulses: StoryPulse[] = [];
+  private storySim: Simulation | undefined;
+  private storyLength = -1;
+  private storyFirstId = -1;
+  private storyLastId = -1;
+  private storyYear = NaN;
 
   constructor(sim: Simulation) {
     const { seed } = sim;
@@ -604,11 +622,7 @@ export class GalacticScene {
         0,
         0.55 + 0.35 * Math.sin(frame.motion * 5 + this.phaseOf(star.id)),
       );
-      const size = clamp(
-        12 + Math.sqrt(Math.max(0, invasion.troops)) * 5,
-        14,
-        34,
-      );
+      const size = invasionRingSize(invasion.troops);
       this.markers.add(position, ink, size, flicker, 1);
       this.markers.add(position, ink, size * 0.55, flicker * 0.5, 0);
     }
@@ -635,11 +649,11 @@ export class GalacticScene {
     for (const target of sim.stars) {
       const invasion = target.invasion;
       if (!invasion || target.destroyed) continue;
-      if (arrows >= 12) break;
       const attacker = sim.factions[invasion.factionId];
       if (!attacker || target.owner === invasion.factionId) continue;
       const to = this.positions.get(target.id);
-      if (!to) continue;
+      if (!to || !this.onScreen(to, frame)) continue;
+      if (arrows >= 12) break;
       // Nearest owned, undestroyed system of the attacker — usually a short
       // scan (<=160 stars) and only a handful of invasions exist at once.
       let from: THREE.Vector3 | undefined;
@@ -674,11 +688,7 @@ export class GalacticScene {
         line = minLine;
       }
       const lift = Math.min(line * 0.22, 44);
-      const ring = clamp(
-        12 + Math.sqrt(Math.max(0, invasion.troops)) * 5,
-        14,
-        34,
-      );
+      const ring = invasionRingSize(invasion.troops);
       // Stop the arrow outside the target's invasion ring, then point an
       // open arrowhead at the system.
       const gap = clamp((worldPerPixel * (ring * 0.5 + 7)) / line, 0.04, 0.34);
@@ -735,40 +745,79 @@ export class GalacticScene {
   }
 
   /**
-   * Pulsing story rings ("look here") for recent high-importance almanac
-   * entries. storiesForMap is empty in the foundation stub; entries are
-   * filtered to the last 10 sim years, must name a star, and are capped at 6.
+   * Recompute the compact story-pulse list only when the almanac or the sim
+   * year changes. `storiesForMap` filters/sorts the almanac, so calling it per
+   * frame would allocate on every rendered frame. Tracks sim identity,
+   * almanac length, both ends' entry ids (append, growth and prune) and the
+   * floored year (the 10-year expiry only changes on a year boundary).
    */
-  private addStoryPulses(frame: ChartFrame) {
-    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
-    const stories = storiesForMap(frame.sim);
+  private refreshStoryPulses(sim: Simulation) {
+    const almanac = Array.isArray(sim.almanac) ? sim.almanac : [];
+    const year = Math.floor(sim.year);
+    const firstId = almanac.length ? (almanac[0]?.id ?? -1) : -1;
+    const lastId = almanac.length
+      ? (almanac[almanac.length - 1]?.id ?? -1)
+      : -1;
+    if (
+      sim === this.storySim &&
+      almanac.length === this.storyLength &&
+      firstId === this.storyFirstId &&
+      lastId === this.storyLastId &&
+      year === this.storyYear
+    )
+      return;
+    this.storySim = sim;
+    this.storyLength = almanac.length;
+    this.storyFirstId = firstId;
+    this.storyLastId = lastId;
+    this.storyYear = year;
+    this.storyPulses.length = 0;
+    const stories = storiesForMap(sim);
     if (!stories || !stories.length) return;
-    let shown = 0;
     for (const story of stories) {
-      if (shown >= 6) break;
+      if (this.storyPulses.length >= 6) break;
       if (!story || !story.starId) continue;
-      const age = frame.sim.year - story.year;
+      const age = sim.year - story.year;
       if (!(age >= 0 && age <= 10)) continue;
-      const position = this.positions.get(story.starId);
-      if (!position || !this.onScreen(position, frame)) continue;
       const color =
         story.kind === "crisis"
           ? "#ff4030"
-          : story.kind === "conflict"
+          : story.kind === "capture" || story.kind === "conflict"
             ? "#ff7a3c"
             : story.kind === "event"
               ? "#6fe0ff"
               : story.kind === "leader"
                 ? "#c89bff"
                 : "#ffd36b";
-      const importance = Number.isFinite(story.importance)
-        ? story.importance
-        : 6;
-      const size = clamp(18 + (importance - 6) * 3.5, 18, 32);
+      this.storyPulses.push({
+        starId: story.starId,
+        kind: story.kind,
+        importance: Number.isFinite(story.importance) ? story.importance : 6,
+        color,
+      });
+    }
+  }
+
+  /**
+   * Pulsing story rings ("look here") for recent high-importance almanac
+   * entries, iterated from the compact cache with zero per-frame allocation.
+   */
+  private addStoryPulses(frame: ChartFrame) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    this.refreshStoryPulses(frame.sim);
+    const pulses = this.storyPulses;
+    for (let i = 0; i < pulses.length; i++) {
+      const pulse = pulses[i];
+      const position = this.positions.get(pulse.starId);
+      if (!position || !this.onScreen(position, frame)) continue;
+      const size = clamp(18 + (pulse.importance - 6) * 3.5, 18, 32);
       const alpha =
-        0.35 + 0.45 * (0.5 + 0.5 * Math.sin(frame.motion * 3 + shown));
-      this.markers.add(position, this.ink(color), size, alpha, 1);
-      shown++;
+        0.35 +
+        0.45 *
+          (0.5 +
+            0.5 *
+              Math.sin(frame.motion * 3 + this.phaseOf(pulse.starId)));
+      this.markers.add(position, this.ink(pulse.color), size, alpha, 1);
     }
   }
 
@@ -798,6 +847,7 @@ export class GalacticScene {
   update(frame: ChartFrame): Contact[] {
     const { sim, span, band, width, height, center } = frame;
     const wide = band === "galaxy";
+    if (this.phases.size > 512) this.phases.clear();
     this.updateStarlight(frame);
     this.catalog.update(
       center,
@@ -937,16 +987,17 @@ export class GalacticScene {
           2,
         );
         // Supply/convoy beads trailing a freighter or troop transport along
-        // its lane (political + diplomacy only). Two glow dots a hair behind
-        // and ahead of the hull pulse in the owner's colour.
+        // its lane (political + diplomacy, sector/neighbourhood zooms only —
+        // the galaxy band stays uncluttered). Two glow dots a hair behind and
+        // ahead of the hull pulse in the owner's colour.
         if (
+          !wide &&
           routeDrawn &&
           (frame.layer === "political" || frame.layer === "diplomacy") &&
           (ship.kind === "freighter" || ship.kind === "troopTransport") &&
           !this.markers.isFull
         ) {
           const phase = this.phaseOf(ship.id);
-          const beadSize = wide ? 2.5 : 4.4;
           for (let bead = 0; bead < 2; bead++) {
             const t = clamp(
               progress + (bead === 0 ? -0.015 : 0.015),
@@ -958,7 +1009,7 @@ export class GalacticScene {
               0.55 +
               0.4 *
                 (0.5 + 0.5 * Math.sin(frame.motion * 4.5 + phase + bead * Math.PI));
-            this.markers.add(this.beadPosition, color, beadSize, pulse, 0);
+            this.markers.add(this.beadPosition, color, 4.4, pulse, 0);
           }
         }
       }
