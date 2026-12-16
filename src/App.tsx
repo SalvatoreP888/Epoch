@@ -70,7 +70,8 @@ import {
 } from "./observatory/timelapseBuffer";
 import type { AlmanacEntry } from "./simApi";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
-import { getWorlds, syncWorlds } from "./worlds";
+import { getWorlds, shipActiveLeg, syncWorlds } from "./worlds";
+import { previewVoyage } from "./hyperlanes";
 import type {
   AtlasLevel,
   AtlasTarget,
@@ -89,9 +90,6 @@ import {
   getStats,
   resourceLabels,
   RESOURCES,
-  travelYears,
-  distanceLY,
-  shipSpeed,
 } from "./sim";
 import type { CrossingOutcome, Intervention, Ship, Simulation } from "./sim";
 import {
@@ -115,9 +113,6 @@ const yearsDecimalFormat = new Intl.NumberFormat("en-US", {
 });
 const yearsWholeFormat = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 0,
-});
-const speedFormat = new Intl.NumberFormat("en-US", {
-  maximumFractionDigits: 2,
 });
 function lightYears(value: number) {
   return value >= 1000
@@ -268,6 +263,9 @@ export default function App() {
   // smoothed per-step cost that sets each frame's step budget (starts at the
   // 200-step initial budget: 8 ms / 200 = 0.04 ms).
   const backlogRef = useRef(0);
+  // Fractional year between fixed 0.1y steps, read by the atlas renderer to
+  // keep ships, planets and haulers moving smoothly at 1x playback.
+  const visualClockRef = useRef({ extraYears: 0 });
   const msPerStepRef = useRef(SIM_FRAME_BUDGET_MS / SIM_INITIAL_BUDGET_STEPS);
   const pendingAutosaveRef = useRef<PendingAutosave | null>(null);
   const atlasCacheRef = useRef<ReturnType<typeof presentAtlas> | null>(null);
@@ -441,6 +439,15 @@ export default function App() {
   const viewedShip = shipViewId
     ? sim.ships.find((ship) => ship.id === shipViewId)
     : undefined;
+  const starName = (id: string) =>
+    sim.stars.find((star) => star.id === id)?.name ?? id;
+  const viewedShipLeg = viewedShip
+    ? shipActiveLeg(viewedShip, viewedShip.progress)
+    : null;
+  const viewedShipHops =
+    viewedShip && Array.isArray(viewedShip.route?.hops)
+      ? viewedShip.route.hops
+      : [];
   // Derive-on-read: ticks no longer sync every inhabited star, so refresh
   // the selected star's world shares here, before presentAtlas/getWorlds
   // read them for the inspector (Task 8 render-order fix).
@@ -614,7 +621,8 @@ export default function App() {
       : transfer?.mode === "interplanetary"
         ? "system"
         : "world";
-    const starId = vessel ? vessel.origin : source.id;
+    const leg = vessel ? shipActiveLeg(vessel, vessel.progress) : null;
+    const starId = vessel ? leg!.from || vessel.origin : source.id;
     setView("Galaxy");
     if (view !== "Galaxy") focusAtlasHeading();
     setSelectedId(starId);
@@ -627,7 +635,13 @@ export default function App() {
       key: (n?.key || 0) + 1,
       level,
       starId,
-      worldIndex: transfer?.originWorld ?? vessel?.originWorld ?? 0,
+      worldIndex:
+        transfer?.originWorld ??
+        (vessel && leg
+          ? leg.index === 0
+            ? (vessel.route?.origin.worldIndex ?? vessel.originWorld)
+            : 0
+          : 0),
     }));
   }
   function openShip(ship: Ship) {
@@ -660,7 +674,7 @@ export default function App() {
       y: 0,
       r: 0,
     });
-    setSelectedId(ship.origin);
+    setSelectedId(shipActiveLeg(ship, ship.progress).from || ship.origin);
     setFollowId(null);
     setView("Galaxy");
     setMobileInspector(false);
@@ -726,6 +740,7 @@ export default function App() {
     // Pausing, changing speed or toggling sandbox restarts the loop; drop
     // any pending catch-up backlog so a new playback session starts fresh.
     backlogRef.current = 0;
+    visualClockRef.current.extraYears = 0;
     if (paused) return;
     let last = performance.now();
     let lastHud = last;
@@ -782,6 +797,10 @@ export default function App() {
         SIM_BACKLOG_CAP_YEARS,
         Math.max(0, years - consumed),
       );
+      visualClockRef.current.extraYears =
+        backlogRef.current >= 0 && backlogRef.current < SIM_STEP_MS
+          ? backlogRef.current
+          : 0;
       if (now - lastHud >= 140 && !document.hidden) {
         lastHud = now;
         render((n) => n + 1);
@@ -988,6 +1007,7 @@ export default function App() {
     const next = createSimulation(Math.floor(n));
     setSim(next);
     simRef.current = next;
+    visualClockRef.current.extraYears = 0;
     setSelectedId("sol");
     setFactionId(0);
     setAlmanacFocusId(undefined);
@@ -1026,7 +1046,13 @@ export default function App() {
   const localShips =
     modal === "system"
       ? sim.ships.filter(
-          (s) => s.origin === selected.id || s.destination === selected.id,
+          (s) =>
+            s.origin === selected.id ||
+            s.destination === selected.id ||
+            (Array.isArray(s.route?.hops) &&
+              s.route.hops.some(
+                (hop) => hop.from === selected.id || hop.to === selected.id,
+              )),
         )
       : [];
   const canApplyToolHere =
@@ -1056,6 +1082,10 @@ export default function App() {
               Math.hypot(b.x - (origin?.x || 0), b.y - (origin?.y || 0)),
           )
       : [];
+  const voyagePlan =
+    modal === "dispatch"
+      ? previewVoyage(sim, shipOrigin, shipDestination, shipKind)
+      : null;
   useEffect(() => {
     if (
       modal === "dispatch" &&
@@ -1365,6 +1395,7 @@ export default function App() {
               <Galaxy
                 hudRef={hudRef}
                 simulation={sim}
+                clock={visualClockRef}
                 navigation={exploration}
                 paused={paused}
                 selectedId={selectedId}
@@ -1401,18 +1432,28 @@ export default function App() {
                       </div>
                       <h1 tabIndex={-1}>{viewedShip.name}</h1>
                       <p>
-                        {
-                          sim.stars.find(
-                            (star) => star.id === viewedShip.origin,
-                          )?.name
-                        }{" "}
-                        →{" "}
-                        {
-                          sim.stars.find(
-                            (star) => star.id === viewedShip.destination,
-                          )?.name
-                        }
+                        {starName(viewedShip.origin)} →{" "}
+                        {starName(viewedShip.destination)}
                       </p>
+                      {viewedShipHops.length > 1 && (
+                        <p className="obs-ship-waypoints">
+                          Via {viewedShipHops.length - 1} waypoint
+                          {viewedShipHops.length - 1 === 1 ? "" : "s"} · Hops:{" "}
+                          {[
+                            viewedShipHops[0].from,
+                            ...viewedShipHops.map((hop) => hop.to),
+                          ]
+                            .slice(0, 4)
+                            .map(starName)
+                            .join(" → ")}
+                          {viewedShipHops.length + 1 > 4 ? " → …" : ""}
+                        </p>
+                      )}
+                      {viewedShip.waitingForFuel && viewedShipLeg && (
+                        <p className="obs-ship-fuel">
+                          Waiting for fuel at {starName(viewedShipLeg.from)}
+                        </p>
+                      )}
                     </div>
                     <div className="obs-ship-controls" data-atlas-obstacle>
                       <button onClick={closeShip}>
@@ -1792,9 +1833,14 @@ export default function App() {
                   <span>
                     <b>Follow a crossing</b>
                     <p>
-                      Choose Hyperlanes in Map layers to see the network. Scroll
-                      in over a ship marker or choose Inspect ship in Fleets to
-                      orbit its hull in deep space.
+                      Ships travel only along hyperlanes, star to star. Choose
+                      Hyperlanes in Map layers to see the lane network. Ships
+                      carry limited jump fuel (colony and transport ships 3
+                      jumps; freighters and warships 4) and refuel
+                      automatically at your ports or accord partners' ports,
+                      using 5 kt deuterium per jump. A ship that runs dry waits
+                      at a waypoint. Scroll in over a ship marker or choose
+                      Inspect ship in Fleets to orbit its hull in deep space.
                     </p>
                   </span>
                 </div>
@@ -2030,8 +2076,9 @@ export default function App() {
               <div className="settings-block">
                 <h3>Generate a new galaxy</h3>
                 <p>
-                  Every new galaxy begins with humanity in Sol. Leave the seed
-                  blank for a new history, or enter a seed to replay it.
+                  Every new galaxy begins with humanity in Sol alongside nine
+                  alien civilizations. Leave the seed blank for a new history,
+                  or enter a seed to replay it.
                 </p>
                 <label htmlFor="seed-input">PROCEDURAL SEED</label>
                 <input
@@ -2266,38 +2313,83 @@ export default function App() {
                   </select>
                 </label>
               </div>
-              <div className="crossing-estimate">
-                <Orbit size={24} strokeWidth={1} />
-                <div>
-                  <span>CROSSING ESTIMATE</span>
-                  <b>
-                    {(() => {
-                      const a = sim.stars.find((s) => s.id === shipOrigin),
-                        b = sim.stars.find((s) => s.id === shipDestination);
-                      return a && b
-                        ? `${lightYears(distanceLY(a, b))} · ${numberFormat.format(Math.ceil(travelYears(sim, a, b)))} years`
-                        : "Select a destination";
-                    })()}
-                  </b>
+              {voyagePlan && (
+                <div
+                  className="crossing-estimate obs-dispatch-preview"
+                  data-ok={voyagePlan.ok}
+                >
+                  <Orbit size={24} strokeWidth={1} />
+                  <div>
+                    <span>HYPERLANE ROUTE</span>
+                    {voyagePlan.ok && voyagePlan.hops.length > 0 ? (
+                      <>
+                        <b className="obs-dispatch-route">
+                          {[
+                            voyagePlan.hops[0].from,
+                            ...voyagePlan.hops.map((hop) => hop.to),
+                          ]
+                            .slice(0, 5)
+                            .map(
+                              (id) =>
+                                sim.stars.find((s) => s.id === id)?.name ?? id,
+                            )
+                            .join(" → ")}
+                          {voyagePlan.hops.length + 1 > 5 ? " → …" : ""}
+                        </b>
+                        <small className="obs-dispatch-fuel">
+                          Tank {voyagePlan.fuelCapacity} jumps
+                        </small>
+                        {voyagePlan.refuelStops.length > 0 && (
+                          <small className="obs-dispatch-refuel">
+                            Refuel at{" "}
+                            {voyagePlan.refuelStops
+                              .map(
+                                (id) =>
+                                  sim.stars.find((s) => s.id === id)?.name ??
+                                  id,
+                              )
+                              .join(", ")}
+                          </small>
+                        )}
+                      </>
+                    ) : (
+                      <p className="obs-dispatch-warning" role="status">
+                        {voyagePlan.reason ||
+                          "No hyperlane route to this destination."}
+                      </p>
+                    )}
+                  </div>
+                  {voyagePlan.ok && voyagePlan.hops.length > 0 && (
+                    <span>
+                      {numberFormat.format(
+                        Math.ceil(voyagePlan.totalYears),
+                      )}{" "}
+                      years
+                      <br />
+                      <small>
+                        {voyagePlan.hops.length} hop
+                        {voyagePlan.hops.length === 1 ? "" : "s"}
+                      </small>
+                    </span>
+                  )}
                 </div>
-                <span>
-                  {speedFormat.format(
-                    shipSpeed(
-                      sim,
-                      sim.stars.find((s) => s.id === shipOrigin)?.owner,
-                    ),
-                  )}{" "}
-                  ly/yr
-                  <br />
-                  <small>current propulsion</small>
-                </span>
-              </div>
+              )}
               <p className="dispatch-note">
-                Shipbuilding needs alloys and fuel at the port. Colonies need
-                food and settlers. Launch is blocked if local supplies are
-                insufficient.
+                Ships travel star to star along hyperlanes and refuel at
+                friendly ports. Shipbuilding needs alloys and fuel at the port.
+                Colonies need food and settlers. Launch is blocked if local
+                supplies are insufficient or no fuelled route exists.
               </p>
-              <button className="primary-button full-width" onClick={launch}>
+              <button
+                className="primary-button full-width"
+                onClick={launch}
+                disabled={
+                  !voyagePlan ||
+                  !voyagePlan.ok ||
+                  voyagePlan.hops.length === 0 ||
+                  shipOrigin === shipDestination
+                }
+              >
                 <Rocket size={16} />
                 Commit to the crossing <ArrowRight size={16} />
               </button>

@@ -49,6 +49,11 @@ export default function Fleets({
     0,
   );
   const names = new Map(sim.stars.map((star) => [star.id, star.name]));
+  const waypointNames = (ship: Ship) =>
+    (Array.isArray(ship.route?.hops) ? ship.route.hops : [])
+      .slice(0, -1)
+      .map((hop) => names.get(hop.to))
+      .filter((name): name is string => !!name);
   const search = filters.query.trim().toLowerCase();
   const filtering = filters.kind !== "all" || search.length > 0;
   const ships = sim.ships.filter(
@@ -57,9 +62,12 @@ export default function Fleets({
         ? !!ship.trade
         : filters.kind === "all" || ship.kind === filters.kind) &&
       (!search ||
-        [ship.name, names.get(ship.origin), names.get(ship.destination)].some(
-          (value) => value?.toLowerCase().includes(search),
-        )),
+        [
+          ship.name,
+          names.get(ship.origin),
+          names.get(ship.destination),
+          ...waypointNames(ship),
+        ].some((value) => value?.toLowerCase().includes(search))),
   );
 
   useLayoutEffect(() => {
@@ -179,6 +187,18 @@ export default function Fleets({
                 0,
                 (1 - ship.progress) * ship.totalYears,
               );
+              const hops = Array.isArray(ship.route?.hops)
+                ? ship.route.hops
+                : [];
+              const fuelCapacity =
+                ship.fuelCapacity !== undefined &&
+                Number.isFinite(ship.fuelCapacity)
+                  ? ship.fuelCapacity
+                  : undefined;
+              const fuelStatus =
+                fuelCapacity !== undefined
+                  ? `Fuel ${Math.round(ship.fuel ?? 0)}/${fuelCapacity} jumps`
+                  : null;
               return (
                 <tr key={ship.id} data-trade={trade?.leg}>
                   <td data-column="vessel">
@@ -215,6 +235,12 @@ export default function Fleets({
                         {names.get(ship.destination)}
                       </button>
                     </div>
+                    {hops.length > 1 && (
+                      <small className="fleet-via">
+                        via {hops.length - 1} waypoint
+                        {hops.length - 1 === 1 ? "" : "s"} · {hops.length} hops
+                      </small>
+                    )}
                   </td>
                   <td className="obs-cargo" data-column="cargo">
                     {trade ? (
@@ -259,6 +285,16 @@ export default function Fleets({
                     <span>
                       {eta(remaining)} <small>sim.</small>
                     </span>
+                    {fuelStatus && (
+                      <small
+                        className={
+                          "fleet-fuel" + (ship.waitingForFuel ? " waiting" : "")
+                        }
+                      >
+                        {fuelStatus}
+                        {ship.waitingForFuel ? " · waiting for fuel" : ""}
+                      </small>
+                    )}
                     {!paused && (
                       <small className="obs-playback-estimate">
                         {playbackEta(remaining, speed)} at {speed}×
