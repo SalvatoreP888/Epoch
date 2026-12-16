@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { Simulation, Star } from "../../sim";
 import { relationNames, type FactionRelation } from "../../diplomacy";
+import { shipActiveLeg } from "../../worlds";
 import { frontlinePairs } from "../../war";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import {
@@ -141,6 +142,7 @@ interface ChartFrame {
   vesselId: string | null;
   followId: string | null;
   motion: number;
+  extraYears: number;
 }
 
 export class GalacticScene {
@@ -164,6 +166,8 @@ export class GalacticScene {
   private readonly arrowStart = new THREE.Vector3();
   private readonly arrowEnd = new THREE.Vector3();
   private readonly beadPosition = new THREE.Vector3();
+  private readonly routeStart = new THREE.Vector3();
+  private readonly routeEnd = new THREE.Vector3();
   private readonly phases = new Map<string, number>();
   private readonly relationCache = new WeakMap<FactionRelation, RelationLinkCache>();
   private readonly territoryPointPool: THREE.Vector3[] = [];
@@ -962,16 +966,16 @@ export class GalacticScene {
       }
     }
 
-    const routeStart = new THREE.Vector3(),
-      routeEnd = new THREE.Vector3();
     for (const ship of sim.ships) {
-      const from = this.positions.get(ship.origin),
-        to = this.positions.get(ship.destination);
+      const overall = visibleProgress(ship, frame.extraYears);
+      const leg = shipActiveLeg(ship, overall);
+      const from =
+          this.positions.get(leg.from) ?? this.positions.get(ship.origin),
+        to = this.positions.get(leg.to) ?? this.positions.get(ship.destination);
       if (!from || !to) continue;
       const focused = frame.vesselId === ship.id || frame.followId === ship.id;
       const color = this.ink(sim.factions[ship.owner]?.color ?? "#abc7e2");
-      const progress = visibleProgress(ship, sim.remainder);
-      const position = crossingPosition(from, to, progress);
+      const position = crossingPosition(from, to, leg.progress);
       const routeDrawn =
         focused ||
         (frame.layer === "diplomacy"
@@ -980,20 +984,47 @@ export class GalacticScene {
             ship.kind === "troopTransport"
           : frame.layer !== "resources");
       if (routeDrawn) {
-        const steps = 12;
-        routeStart.copy(from);
-        for (let i = 1; i <= steps; i++) {
-          crossingPosition(from, to, i / steps, routeEnd);
-          const intensity = focused
-            ? i / steps < progress
-              ? 0.85
-              : 0.35
-            : frame.layer === "logistics"
-              ? 0.34
-              : 0.17;
-          if (this.routes.isFull) break;
-          this.routes.add(routeStart, routeEnd, color, intensity);
-          routeStart.copy(routeEnd);
+        const hops = ship.route?.hops;
+        if (hops && hops.length > 1) {
+          const hopCount = hops.length;
+          const steps = Math.max(1, Math.min(4, Math.floor(24 / hopCount)));
+          for (let h = 0; h < hopCount; h++) {
+            if (this.routes.isFull) break;
+            const hop = hops[h];
+            const hopFrom = this.positions.get(hop.from);
+            const hopTo = this.positions.get(hop.to);
+            if (!hopFrom || !hopTo) continue;
+            this.routeStart.copy(hopFrom);
+            for (let i = 1; i <= steps; i++) {
+              if (this.routes.isFull) break;
+              crossingPosition(hopFrom, hopTo, i / steps, this.routeEnd);
+              const intensity = focused
+                ? h < leg.index || (h === leg.index && i / steps <= leg.progress)
+                  ? 0.85
+                  : 0.35
+                : frame.layer === "logistics"
+                  ? 0.34
+                  : 0.17;
+              this.routes.add(this.routeStart, this.routeEnd, color, intensity);
+              this.routeStart.copy(this.routeEnd);
+            }
+          }
+        } else {
+          const steps = 12;
+          this.routeStart.copy(from);
+          for (let i = 1; i <= steps; i++) {
+            crossingPosition(from, to, i / steps, this.routeEnd);
+            const intensity = focused
+              ? i / steps < leg.progress
+                ? 0.85
+                : 0.35
+              : frame.layer === "logistics"
+                ? 0.34
+                : 0.17;
+            if (this.routes.isFull) break;
+            this.routes.add(this.routeStart, this.routeEnd, color, intensity);
+            this.routeStart.copy(this.routeEnd);
+          }
         }
       }
       const visible = this.onScreen(position, frame);
@@ -1006,9 +1037,9 @@ export class GalacticScene {
           2,
         );
         // Supply/convoy beads trailing a freighter or troop transport along
-        // its lane (political + diplomacy, sector/neighbourhood zooms only —
-        // the galaxy band stays uncluttered). Two glow dots a hair behind and
-        // ahead of the hull pulse in the owner's colour.
+        // its active lane (political + diplomacy, sector/neighbourhood zooms
+        // only — the galaxy band stays uncluttered). Two glow dots a hair
+        // behind and ahead of the hull pulse in the owner's colour.
         if (
           !wide &&
           routeDrawn &&
@@ -1019,7 +1050,7 @@ export class GalacticScene {
           const phase = this.phaseOf(ship.id);
           for (let bead = 0; bead < 2; bead++) {
             const t = clamp(
-              progress + (bead === 0 ? -0.015 : 0.015),
+              leg.progress + (bead === 0 ? -0.015 : 0.015),
               0,
               1,
             );

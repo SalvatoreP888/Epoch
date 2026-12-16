@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { distanceLY, type Ship, type Simulation } from "../../sim";
+import { distanceLY, type Ship, type Simulation, type Star } from "../../sim";
+import { shipActiveLeg, type ActiveLeg } from "../../worlds";
 import { crossingPosition, starPosition } from "./galacticGeometry";
 import {
   Dots,
@@ -12,6 +13,20 @@ import {
 } from "./rendering";
 
 const forward = new THREE.Vector3(1, 0, 0);
+
+interface VesselLeg {
+  index: number;
+  fromId: string;
+  toId: string;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  neighbors: Array<{
+    star: Star;
+    position: THREE.Vector3;
+    endpoint: boolean;
+  }>;
+  warp: boolean;
+}
 
 type Finish = THREE.MeshStandardMaterial | THREE.MeshBasicMaterial;
 type Palette = ReturnType<typeof finishes>;
@@ -381,8 +396,8 @@ export class VesselScene {
   private readonly color = new THREE.Color();
   private readonly jets;
   private readonly rings?: THREE.Group;
-  private readonly reference: THREE.Quaternion;
-  private currentLeg;
+  private readonly reference = new THREE.Quaternion();
+  private currentLeg: VesselLeg;
 
   constructor(
     readonly ship: Ship,
@@ -409,17 +424,16 @@ export class VesselScene {
           ? freighter(this.hull, palette)
           : warship(this.hull, palette);
     }
-    this.currentLeg = this.leg(ship, sim);
-    const heading = this.currentLeg.to.clone().sub(this.currentLeg.from);
-    this.reference = new THREE.Quaternion().setFromUnitVectors(
-      heading.lengthSq() > 0 ? heading.normalize() : forward,
-      forward,
+    this.currentLeg = this.makeLeg(
+      shipActiveLeg(ship, visibleProgress(ship, 0)),
+      sim,
     );
+    this.orient(this.currentLeg);
   }
 
-  private leg(ship: Ship, sim: Simulation) {
-    const origin = sim.stars.find((star) => star.id === ship.origin);
-    const destination = sim.stars.find((star) => star.id === ship.destination);
+  private makeLeg(active: ActiveLeg, sim: Simulation): VesselLeg {
+    const origin = sim.stars.find((star) => star.id === active.from);
+    const destination = sim.stars.find((star) => star.id === active.to);
     const from = origin ? starPosition(origin) : new THREE.Vector3();
     const to = destination ? starPosition(destination) : forward.clone();
     const middle = from.clone().lerp(to, 0.5);
@@ -439,17 +453,27 @@ export class VesselScene {
     if (destination)
       neighbors.push({ star: destination, position: to, endpoint: true });
     return {
-      origin: ship.origin,
-      destination: ship.destination,
+      index: active.index,
+      fromId: active.from,
+      toId: active.to,
       from,
       to,
       neighbors,
       warp: !!(
         origin &&
         destination &&
-        distanceLY(origin, destination) / ship.totalYears > 1
+        active.years > 0 &&
+        distanceLY(origin, destination) / active.years > 1
       ),
     };
+  }
+
+  private orient(leg: VesselLeg) {
+    const heading = leg.to.clone().sub(leg.from);
+    this.reference.setFromUnitVectors(
+      heading.lengthSq() > 0 ? heading.normalize() : forward,
+      forward,
+    );
   }
 
   update(
@@ -458,14 +482,19 @@ export class VesselScene {
     motion: number,
     reduced: boolean,
     density: number,
+    extraYears = 0,
   ): Contact[] {
+    const active = shipActiveLeg(ship, visibleProgress(ship, extraYears));
     if (
-      ship.origin !== this.currentLeg.origin ||
-      ship.destination !== this.currentLeg.destination
-    )
-      this.currentLeg = this.leg(ship, sim);
+      active.index !== this.currentLeg.index ||
+      active.from !== this.currentLeg.fromId ||
+      active.to !== this.currentLeg.toId
+    ) {
+      this.currentLeg = this.makeLeg(active, sim);
+      this.orient(this.currentLeg);
+    }
     const { from, to, neighbors } = this.currentLeg;
-    const progress = visibleProgress(ship, sim.remainder);
+    const progress = active.progress;
     const position = crossingPosition(from, to, progress);
     const ahead = crossingPosition(from, to, Math.min(1, progress + 0.01));
     const behind = crossingPosition(from, to, Math.max(0, progress - 0.01));

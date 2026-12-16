@@ -6,7 +6,12 @@ import {
   type Simulation,
   type Star,
 } from "../../sim";
-import { worldPhase, type World } from "../../worlds";
+import {
+  getFacilityWorld,
+  shipActiveLeg,
+  worldPhase,
+  type World,
+} from "../../worlds";
 import {
   Dots,
   Routes,
@@ -275,6 +280,7 @@ interface LocalFrame {
   density: number;
   motion: number;
   selectedId: string | null;
+  extraYears: number;
 }
 
 function transport(
@@ -286,7 +292,7 @@ function transport(
   frame: LocalFrame,
   visible: (p: THREE.Vector3) => boolean = () => true,
 ) {
-  const progress = visibleProgress(carrier, frame.sim.remainder);
+  const progress = visibleProgress(carrier, frame.extraYears);
   const focused = frame.selectedId === carrier.id;
   const position = path.getPoint(progress);
   let previous = path.getPoint(0);
@@ -383,7 +389,7 @@ export class SystemScene {
       this.star.destroyed ? 0.13 : 0.56,
     );
     this.starMesh.material.uniforms.drift.value = frame.motion * 0.37;
-    const year = frame.sim.year + frame.sim.remainder;
+    const year = frame.sim.year + frame.extraYears;
     const contacts = this.spheres.map(({ world, sphere, group, radius }) => {
       group.position.copy(
         orbitPoint(world, this.outer, worldPhase(world, year)),
@@ -425,26 +431,47 @@ export class SystemScene {
       );
     }
     for (const ship of frame.sim.ships) {
-      const departing = ship.origin === this.star.id;
-      if (!departing && ship.destination !== this.star.id) continue;
-      const endpoint = departing ? ship.route.origin : ship.route.destination;
-      const local = this.star.worlds[endpoint.worldIndex];
+      const overall = visibleProgress(ship, frame.extraYears);
+      const leg = shipActiveLeg(ship, overall);
+      const departing = leg.from === this.star.id;
+      const arriving = leg.to === this.star.id;
+      if (!departing && !arriving) continue;
+      const hops = ship.route?.hops;
+      const lastIndex = hops && hops.length > 0 ? hops.length - 1 : 0;
+      let worldIndex: number;
+      let phase: number;
+      if (departing && leg.index === 0) {
+        worldIndex = ship.route.origin.worldIndex;
+        phase = ship.route.origin.phase;
+      } else if (arriving && leg.index === lastIndex) {
+        worldIndex = ship.route.destination.worldIndex;
+        phase = ship.route.destination.phase;
+      } else {
+        const portFacility = this.star.facilities.find(
+          (facility) => facility.kind === "port",
+        );
+        worldIndex = portFacility
+          ? getFacilityWorld(this.star, portFacility)
+          : 0;
+        const portWorld = this.star.worlds[worldIndex];
+        phase = portWorld ? worldPhase(portWorld, year) : 0;
+      }
+      const local = this.star.worlds[worldIndex];
       const other = frame.sim.stars.find(
-        (s) => s.id === (departing ? ship.destination : ship.origin),
+        (s) => s.id === (departing ? leg.to : leg.from),
       );
       if (!other || !local) continue;
-      const progress = visibleProgress(ship, frame.sim.remainder);
-      const portion = departing ? progress : 1 - progress;
+      const portion = departing ? leg.progress : 1 - leg.progress;
       if (portion > 0.15) continue;
-      const port = orbitPoint(local, this.outer, endpoint.phase);
+      const portPosition = orbitPoint(local, this.outer, phase);
       const edge = new THREE.Vector3(
         other.x - this.star.x,
         0,
         other.y - this.star.y,
       ).setLength(36);
       const track = new THREE.LineCurve3(
-        departing ? port : edge,
-        departing ? edge : port,
+        departing ? portPosition : edge,
+        departing ? edge : portPosition,
       );
       const lead = {
         ...ship,
@@ -453,6 +480,7 @@ export class SystemScene {
       result.push(
         transport(this.routes, this.dots, track, lead, "ship", {
           ...frame,
+          extraYears: 0,
           sim: { ...frame.sim, remainder: 0 },
         }),
       );
@@ -610,7 +638,7 @@ export class WorldScene {
   }
 
   update(frame: LocalFrame): Contact[] {
-    const year = frame.sim.year + frame.sim.remainder;
+    const year = frame.sim.year + frame.extraYears;
     this.body.sphere.rotation.y = -Math.PI / 2 - surfaceAngle(this.world, year);
     if (this.clouds) {
       this.clouds.rotation.y = this.body.sphere.rotation.y;
