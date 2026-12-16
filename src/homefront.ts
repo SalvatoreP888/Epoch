@@ -32,6 +32,11 @@ const MILITARIZATION_WEIGHT = 10;
 const INVASION_PENALTY = 8;
 const SYSTEM_LOST_PENALTY = 8;
 const BATTLE_PENALTY = 3;
+const WAR_WEAR_CAP = 36;
+const WAR_WEAR_GRACE_YEARS = 2;
+const WAR_WEAR_PER_YEAR = 1.2;
+const WAR_TARGET_MIN = 5;
+const WAR_TARGET_MAX = 95;
 const WAR_DOWN_STEP = 8;
 const WAR_UP_STEP = 4;
 const PEACE_STEP = 3;
@@ -45,7 +50,7 @@ const MUTINY_DESERTION_FRACTION = 0.05;
 const MUTINY_DECADE_SLOT_YEARS = 2;
 
 // --- Occupation ---------------------------------------------------------------
-const OCCUPATION_HARSH_RESISTANCE = 3;
+const OCCUPATION_HARSH_RESISTANCE = 4;
 const OCCUPATION_HARSH_COMPLIANCE = 1;
 const OCCUPATION_LENIENT_RESISTANCE = -4;
 const OCCUPATION_LENIENT_COMPLIANCE = 3;
@@ -92,15 +97,6 @@ function supportOf(faction: Faction | undefined): number {
   return typeof raw === "number" && Number.isFinite(raw)
     ? clamp(raw, 0, 100)
     : WAR_SUPPORT_DEFAULT;
-}
-
-function hasActiveWar(sim: Simulation, factionId: number): boolean {
-  for (const relation of sim.relations) {
-    if (relation.status !== "war") continue;
-    const [first, second] = relation.factions;
-    if (first === factionId || second === factionId) return true;
-  }
-  return false;
 }
 
 function aliveRuler(sim: Simulation, factionId: number): Leader | undefined {
@@ -164,25 +160,6 @@ function chooseOccupationPolicy(
   return "lenient";
 }
 
-function ownerIsDistracted(
-  sim: Simulation,
-  ownerId: number,
-  owner: Faction | undefined,
-): boolean {
-  if (supportOf(owner) < DISTRACTED_SUPPORT) return true;
-  let wars = 0;
-  for (const relation of sim.relations) {
-    if (relation.status !== "war") continue;
-    const [first, second] = relation.factions;
-    if (first === second) continue;
-    if (first === ownerId || second === ownerId) {
-      wars++;
-      if (wars >= 2) return true;
-    }
-  }
-  return false;
-}
-
 interface FactionReviewInfo {
   faction: Faction;
   systems: number;
@@ -221,16 +198,23 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
 
   const warCountByFaction = new Map<number, number>();
   const warBattlesByFaction = new Map<number, number>();
+  const warWearByFaction = new Map<number, number>();
   for (const relation of sim.relations) {
     if (relation.status !== "war") continue;
     const [firstId, secondId] = relation.factions;
     const battles = Number.isFinite(relation.battles)
       ? Math.max(0, relation.battles)
       : 0;
+    const ageYears = Math.max(0, calendarYear - relation.sinceYear);
+    const wear = Math.min(
+      WAR_WEAR_CAP,
+      Math.max(0, ageYears - WAR_WEAR_GRACE_YEARS) * WAR_WEAR_PER_YEAR,
+    );
     const ids = firstId === secondId ? [firstId] : [firstId, secondId];
     for (const id of ids) {
       warCountByFaction.set(id, (warCountByFaction.get(id) ?? 0) + 1);
       warBattlesByFaction.set(id, (warBattlesByFaction.get(id) ?? 0) + battles);
+      warWearByFaction.set(id, (warWearByFaction.get(id) ?? 0) + wear);
     }
   }
 
@@ -278,15 +262,20 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
           WAR_PENALTY_CAP,
           WAR_PENALTY_PER_WAR * warCount,
         );
+        const warWear = Math.min(
+          WAR_WEAR_CAP,
+          warWearByFaction.get(faction.id) ?? 0,
+        );
         const target = clamp(
           WAR_SUPPORT_BASE +
             militarization * MILITARIZATION_WEIGHT -
             warPenalty -
             (invaded ? INVASION_PENALTY : 0) -
             systemsLost * SYSTEM_LOST_PENALTY -
-            (battlesDelta > 0 ? BATTLE_PENALTY : 0),
-          0,
-          100,
+            (battlesDelta > 0 ? BATTLE_PENALTY : 0) -
+            warWear,
+          WAR_TARGET_MIN,
+          WAR_TARGET_MAX,
         );
         const delta = clamp(
           target - supportBefore,
@@ -322,7 +311,7 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
   for (const info of infos) {
     if (info.systems === 0) continue;
     if (info.support > MUTINY_SUPPORT_CEILING) continue;
-    if (!hasActiveWar(sim, info.faction.id)) continue;
+    if ((warCountByFaction.get(info.faction.id) ?? 0) <= 0) continue;
     if (info.systemsLost < 2 && !info.homeInvaded) continue;
     if (decadeSlot >= MUTINY_DECADE_SLOT_YEARS) continue;
     if (hashUnit(sim.seed, info.faction.id, decade) >= 0.5) continue;
@@ -385,9 +374,24 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     );
   }
 
+  // War counts after any armistices just signed: used by the occupation
+  // revolt distraction check and the breakaway pass.
+  const warCountAfterArmistices = new Map<number, number>();
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    const [firstId, secondId] = relation.factions;
+    const ids = firstId === secondId ? [firstId] : [firstId, secondId];
+    for (const id of ids)
+      warCountAfterArmistices.set(
+        id,
+        (warCountAfterArmistices.get(id) ?? 0) + 1,
+      );
+  }
+
   // Occupation: evolve resistance/compliance, integrate willing worlds and
   // let angry ones revolt. Stale occupations (not the current owner) are
   // simply cleared.
+  const revoltTouchedStars = new Set<string>();
   for (const star of sim.stars) {
     const occupation = star.occupation;
     if (!occupation) continue;
@@ -450,7 +454,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
       continue;
     }
     if (resistance < REVOLT_RESISTANCE) continue;
-    const distracted = ownerIsDistracted(sim, owner.id, owner);
+    const distracted =
+      supportOf(owner) < DISTRACTED_SUPPORT ||
+      (warCountAfterArmistices.get(owner.id) ?? 0) >= 2;
     const chance =
       REVOLT_BASE_CHANCE + (distracted ? REVOLT_DISTRACTION_BONUS : 0);
     const roll = hashUnit(
@@ -465,6 +471,7 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     // either returns to its former owner or founds an independent nation.
     const formerOwnerId = occupation.formerOwner;
     const capturer = owner;
+    revoltTouchedStars.add(star.id);
     delete star.occupation;
     const overrun = Number.isFinite(star.troops)
       ? Math.max(0, star.troops)
@@ -495,13 +502,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
         star.id,
       );
     } else {
+      // The foundation's revolt founding logs the "rose in revolt and
+      // founded" event itself; no duplicate narrative is logged here.
       api.foundFaction(sim, star, { kind: "revolt" });
-      api.log(
-        sim,
-        "event",
-        `${star.name} revolts against ${capturer.name} and declares independence.`,
-        star.id,
-      );
     }
   }
 
@@ -520,20 +523,20 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     const owned = ownedNowByFaction.get(faction.id) ?? [];
     if (owned.length < 2) continue;
     const support = supportOf(faction);
-    let wars = 0;
-    for (const relation of sim.relations) {
-      if (relation.status !== "war") continue;
-      const [first, second] = relation.factions;
-      if (first === second) continue;
-      if (first === faction.id || second === faction.id) wars++;
-    }
+    const wars = warCountAfterArmistices.get(faction.id) ?? 0;
     const invaded = owned.some(
       (star) => star.invasion && star.invasion.factionId !== faction.id,
     );
     if (wars < 2 && support >= DISTRACTED_SUPPORT && !invaded) continue;
-    const homeStar = sim.stars.find((star) => star.id === faction.home);
-    const reference =
-      homeStar ?? owned.find((star) => star.id === faction.home) ?? owned[0];
+    // Only measure distance from the home star while it is still ours; a
+    // lost or destroyed capital's coordinates must not anchor the periphery.
+    const homeStar = sim.stars.find(
+      (star) =>
+        star.id === faction.home &&
+        star.owner === faction.id &&
+        !star.destroyed,
+    );
+    const reference = homeStar ?? owned[0];
     if (!reference) continue;
     let maxDistance = 0;
     for (const star of owned) {
@@ -546,8 +549,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     let candidateDistance = -1;
     for (const star of sim.stars) {
       if (star.owner !== faction.id || star.destroyed) continue;
-      if (star.id === faction.home || star === reference) continue;
+      if (star === reference || star.id === faction.home) continue;
       if (star.occupation) continue;
+      if (revoltTouchedStars.has(star.id)) continue;
       const distance = Math.hypot(star.x - reference.x, star.y - reference.y);
       const differentRegion = star.region !== reference.region;
       const distant =
@@ -633,13 +637,29 @@ export function warAimsFor(
     const firstFaction = sim.factions[firstId];
     const secondFaction = sim.factions[secondId];
     const message = relation.lastChange?.message ?? "";
-    if (
-      firstFaction &&
-      secondFaction &&
-      message.startsWith(`${secondFaction.name} `)
-    ) {
-      attackerId = secondId;
-      defenderId = firstId;
+    const standingOrder = message.match(
+      /opening hostilities between (.+?) and (.+?)\.?$/,
+    );
+    if (standingOrder && firstFaction && secondFaction) {
+      // Standing-order war start names the aggressor after "between": the
+      // attacker is the faction matching group A, whichever pair order the
+      // relation happens to use.
+      const aggressorName = standingOrder[1].trim();
+      if (aggressorName === secondFaction.name) {
+        attackerId = secondId;
+        defenderId = firstId;
+      } else if (aggressorName === firstFaction.name) {
+        attackerId = firstId;
+        defenderId = secondId;
+      }
+    } else if (firstFaction && secondFaction) {
+      if (message.startsWith(`${secondFaction.name} `)) {
+        attackerId = secondId;
+        defenderId = firstId;
+      } else if (message.startsWith(`${firstFaction.name} `)) {
+        attackerId = firstId;
+        defenderId = secondId;
+      }
     }
   }
   if (
@@ -660,21 +680,25 @@ export function warAimsFor(
     aimIds.push(starId);
   };
   if (record && Array.isArray(record.aims)) {
+    // Story fix round: record.aimProgress is a 0..1 fraction (held / max(1,
+    // aims.length)), so clamping it to 0..1 below is already the right scale.
     for (const starId of record.aims)
       addAim(typeof starId === "string" ? starId : undefined, Infinity);
   } else {
-    addAim(relation.lastChange?.starId, 3);
+    // Fallback claims only include systems the defender actually owns: the
+    // incident starId counts only when it belongs to the defender, never an
+    // attacker-held or third-party world.
+    const lastChangeStarId = relation.lastChange?.starId;
+    if (lastChangeStarId) {
+      const lastStar = starById.get(lastChangeStarId);
+      if (lastStar && lastStar.owner === defenderId)
+        addAim(lastChangeStarId, 3);
+    }
     for (const star of sim.stars) {
-      if (star.owner === defenderId) {
-        if (!star.destroyed) addAim(star.id, 3);
-      }
+      if (star.owner === defenderId && !star.destroyed) addAim(star.id, 3);
     }
     for (const star of sim.stars) {
       if (star.owner === defenderId) addAim(star.id, 3);
-    }
-    if (aimIds.length === 0) {
-      addAim(relation.ports?.[0], 3);
-      addAim(relation.ports?.[1], 3);
     }
   }
 
@@ -718,23 +742,30 @@ export function warAimsFor(
     else if (star.owner === defenderId) defenderSystems++;
   }
   const defenderFaction = sim.factions[defenderId];
-  const defenderHome = defenderFaction
-    ? starById.get(defenderFaction.home)
+  const defenderHomeId = defenderFaction?.home;
+  const defenderHome = defenderHomeId
+    ? starById.get(defenderHomeId)
     : undefined;
   const defenderHoldsCapital = defenderHome
     ? defenderHome.owner === defenderId
     : defenderSystems > 0;
   let peacePreview: string;
   if (totalAims > 0) {
-    const remaining = totalAims - capturedCount;
-    const capitalNote = defenderHoldsCapital
-      ? `${defenderName} keeps its capital`
-      : `${defenderName} has lost its capital`;
-    peacePreview = `If peace holds now: ${attackerName} keeps ${capturedCount} of ${totalAims} ${
-      totalAims === 1 ? "aim" : "aims"
-    }; ${capitalNote} and ${remaining} claimed ${
-      remaining === 1 ? "system" : "systems"
-    }.`;
+    // Count defender-held aims excluding its capital so a surviving capital
+    // is never double-counted as both "its capital" and a claimed system.
+    let otherDefenderClaims = 0;
+    for (const aim of aims) {
+      if (aim.starId === defenderHomeId) continue;
+      if (starById.get(aim.starId)?.owner === defenderId)
+        otherDefenderClaims++;
+    }
+    const aimWord = totalAims === 1 ? "aim" : "aims";
+    const claimWord = otherDefenderClaims === 1 ? "system" : "systems";
+    if (defenderHoldsCapital) {
+      peacePreview = `If peace holds now: ${attackerName} keeps ${capturedCount} of ${totalAims} ${aimWord}; ${defenderName} keeps its capital and ${otherDefenderClaims} other claimed ${claimWord}.`;
+    } else {
+      peacePreview = `If peace holds now: ${attackerName} keeps ${capturedCount} of ${totalAims} ${aimWord}; ${defenderName} has lost its capital and holds ${otherDefenderClaims} claimed ${claimWord}.`;
+    }
   } else {
     peacePreview = `If peace holds now: ${attackerName} keeps ${attackerSystems} systems and ${defenderName} keeps ${defenderSystems} systems.`;
   }

@@ -291,6 +291,89 @@ test("negotiated peace fires when exhaustion >= 82 and war age >= 8", () => {
   assert.equal(relation.grievance, 17);
 });
 
+test("cumulative war wear drives a long single war to exhaustion and armistice", () => {
+  const sim = createSimulation(7);
+  const rival = addFaction(sim, "Vega Compact", sim.stars[1].id);
+  claimStar(sim, 1, rival.id, 100);
+  const relation = newRelation(0, rival.id, 2165);
+  relation.status = "war";
+  relation.sinceYear = 2165; // 35 years old at first review -> wear cap 36
+  sim.relations.push(relation);
+  const home = sim.factions[0];
+  home.warSupport = 60;
+  rival.warSupport = 60;
+  const { api, calls } = makeApi();
+  let reviews = 0;
+  while (relation.status === "war" && reviews < 12) {
+    reviewHomeFront(sim, api);
+    reviews++;
+    sim.year += 2;
+  }
+  assert.equal(relation.status, "truce");
+  assert.equal(calls.relationChanges.length, 1);
+  assert.equal(reviews, 6, "gradual downward drift, not an instant armistice");
+  assert.equal(home.warSupport, 18);
+  assert.equal(rival.warSupport, 18);
+  assert.equal(warExhaustion(sim, 0), 82);
+  const message = calls.relationChanges[0].message;
+  assert.ok(message.includes("armistice after 45 years of war"));
+  assert.ok(message.includes("war-weary Terran Union sued for peace"));
+});
+
+test("short war does not armistice even once it crosses 8 years", () => {
+  const sim = createSimulation(7);
+  const rival = addFaction(sim, "Vega Compact", sim.stars[1].id);
+  claimStar(sim, 1, rival.id, 100);
+  const relation = newRelation(0, rival.id, 2196);
+  relation.status = "war";
+  relation.sinceYear = 2196; // age 4 at first review
+  sim.relations.push(relation);
+  const home = sim.factions[0];
+  const { api, calls } = makeApi();
+  for (let i = 0; i < 3; i++) {
+    reviewHomeFront(sim, api);
+    sim.year += 2;
+  }
+  // Reviews at ages 4, 6 and 8: wear is small and support drifts gradually.
+  assert.equal(relation.status, "war");
+  assert.equal(calls.relationChanges.length, 0);
+  assert.ok(Math.abs(home.warSupport - 46.8) < 1e-9);
+  assert.ok(warExhaustion(sim, 0) < 82);
+});
+
+test("armistice exhaustion threshold is inclusive at support 18, not 19", () => {
+  function run(supportBefore: number, militarization: number) {
+    const sim = createSimulation(7);
+    const rival = addFaction(sim, "Vega Compact", sim.stars[1].id);
+    claimStar(sim, 1, rival.id, 100);
+    const relation = newRelation(0, rival.id, 2165);
+    relation.status = "war";
+    relation.sinceYear = 2165; // age 35 -> wear 36
+    sim.relations.push(relation);
+    const home = sim.factions[0];
+    home.warSupport = supportBefore;
+    home.militarization = militarization;
+    rival.warSupport = 80;
+    const { api, calls } = makeApi();
+    reviewHomeFront(sim, api);
+    return { sim, relation, home, calls };
+  }
+
+  // target = 65 + 3 - 14 - 36 = 18; support 22 drifts -4 -> 18 -> exhaustion 82.
+  const at82 = run(22, 0.3);
+  assert.equal(at82.home.warSupport, 18);
+  assert.equal(warExhaustion(at82.sim, 0), 82);
+  assert.equal(at82.relation.status, "truce");
+  assert.equal(at82.calls.relationChanges.length, 1);
+
+  // target = 65 + 4 - 14 - 36 = 19; support 23 drifts -4 -> 19 -> exhaustion 81.
+  const at81 = run(23, 0.4);
+  assert.equal(at81.home.warSupport, 19);
+  assert.equal(warExhaustion(at81.sim, 0), 81);
+  assert.equal(at81.relation.status, "war");
+  assert.equal(at81.calls.relationChanges.length, 0);
+});
+
 test("harsh occupation breeds resistance, lenient rule decays it", () => {
   const sim = createSimulation(7);
   const raiders = addFaction(sim, "Raiders", sim.stars[1].id, "raider");
@@ -349,15 +432,79 @@ test("harsh occupation breeds resistance, lenient rule decays it", () => {
   reviewHomeFront(sim, api);
 
   assert.equal(harshSuppressed.occupation?.policy, "harsh");
-  assert.equal(harshSuppressed.occupation?.resistance, 35); // +3 harsh -3 garrison
+  assert.equal(harshSuppressed.occupation?.resistance, 36); // +4 harsh -3 garrison
   assert.equal(harshSuppressed.occupation?.compliance, 11);
-  assert.equal(harshUnpoliced.occupation?.resistance, 41); // +3 harsh +3 unpoliced
+  assert.equal(harshUnpoliced.occupation?.resistance, 42); // +4 harsh +3 unpoliced
   assert.equal(harshUnpoliced.occupation?.compliance, 11);
   assert.equal(lenient.occupation?.policy, "lenient");
   assert.equal(lenient.occupation?.resistance, 28); // -4 lenient -3 garrison
   assert.equal(lenient.occupation?.compliance, 13);
   assert.equal(lenientStarving.occupation?.resistance, 30); // -4 -3 +2 low supply
   assert.equal(lenientStarving.occupation?.compliance, 13);
+});
+
+test("garrisoned harsh occupation climbs +1 per review, crosses 70 and can revolt", () => {
+  let verified = false;
+  for (let seed = 1; seed <= 150 && !verified; seed++) {
+    const sim = createSimulation(seed);
+    const occupiers = addFaction(
+      sim,
+      "Occupiers",
+      sim.stars[1].id,
+      "mercantile",
+    );
+    claimStar(sim, 1, occupiers.id, 100);
+    const occupied = claimStar(sim, 2, occupiers.id, 100, 0.2);
+    occupied.occupation = {
+      by: occupiers.id,
+      since: sim.year,
+      resistance: 30,
+      compliance: 10,
+      policy: "harsh",
+      formerOwner: 0,
+    };
+    const { api, calls } = makeApi();
+    let sawClimb = false;
+    let sawComplianceClimb = false;
+    let crossed70 = false;
+    let reviews = 0;
+    for (let i = 0; i < 65; i++) {
+      if (!occupied.occupation) break;
+      const resistanceBefore = occupied.occupation.resistance;
+      const complianceBefore = occupied.occupation.compliance;
+      reviewHomeFront(sim, api);
+      reviews++;
+      sim.year += 2;
+      if (occupied.occupation) {
+        if (
+          Math.abs(
+            occupied.occupation.resistance - resistanceBefore - 1,
+          ) < 1e-9
+        )
+          sawClimb = true;
+        if (occupied.occupation.compliance - complianceBefore === 1)
+          sawComplianceClimb = true;
+        if (occupied.occupation.resistance >= 70) crossed70 = true;
+      }
+    }
+    const revolted = calls.logs.some(
+      (log) => log.type === "event" && log.message.includes("rises in revolt"),
+    );
+    const integrated = calls.logs.some(
+      (log) =>
+        log.type === "event" && log.message.includes("has been integrated"),
+    );
+    if (revolted && !integrated) {
+      if (revolted) crossed70 = true; // revolt requires resistance >= 70
+      assert.ok(sawClimb, "garrisoned harsh resistance climbs +1 per review");
+      assert.ok(sawComplianceClimb, "harsh compliance climbs +1 per review");
+      assert.ok(crossed70, "harsh resistance crossed the 70 revolt threshold");
+      assert.ok(reviews >= 40 && reviews <= 60, `reviews=${reviews}`);
+      assert.equal(occupied.occupation, undefined);
+      verified = true;
+    }
+  }
+  assert.ok(verified, "expected a seed where harsh rule revolts before integration");
 });
 
 test("occupationOutputFactor spans 0.65..1 and is 1 without occupation", () => {
@@ -505,15 +652,9 @@ test("revolt with no living former owner founds an independent nation", () => {
   assert.ok(Math.abs(captured.population - 98.5) < 1e-9);
   assert.ok(Math.abs(sim.troopsLost - 1.5) < 1e-9);
   assert.equal(captured.owner, 2);
-  assert.ok(
-    calls.logs.some(
-      (log) =>
-        log.type === "event" &&
-        log.message ===
-          `${captured.name} revolts against Occupiers and declares independence.` &&
-        log.starId === captured.id,
-    ),
-  );
+  // The foundation's foundFaction logs the revolt founding; homefront adds
+  // no duplicate narrative event.
+  assert.equal(calls.logs.length, 0);
 });
 
 test("breaking away founds one independence when distracted, none in peace", () => {
@@ -556,7 +697,64 @@ test("breaking away founds one independence when distracted, none in peace", () 
   assert.equal(calm.stars[3].owner, 0);
 });
 
-test("warAimsFor falls back to derived aims, progress and preview", () => {
+test("breakaway skips a star just restored by a revolt this review", () => {
+  const seed = 7;
+  const breakChance = 0.035 * 0.8;
+  let year = -1;
+  for (let y = 2300; y < 60000; y++) {
+    if (hashUnit(seed, y, starHash("vega"), 0x7e007) >= 0.28) continue;
+    if (hashUnit(seed, y, starHash("vega")) >= breakChance) continue;
+    if (hashUnit(seed, y, starHash("tau-ceti")) >= breakChance) continue;
+    year = y;
+    break;
+  }
+  assert.ok(year > 0);
+
+  const sim = createSimulation(seed);
+  const terran = sim.factions[0];
+  const sol = sim.stars[0];
+  const occupiers = addFaction(
+    sim,
+    "Occupiers",
+    sim.stars[1].id,
+    "mercantile",
+  );
+  claimStar(sim, 1, occupiers.id, 100);
+  // Occupied "vega" revolts back to the Terran Union this review; placing it
+  // farthest from Sol makes it the breakaway candidate unless it is skipped.
+  const restored = claimStar(sim, 2, occupiers.id, 100, 0.2);
+  restored.x = sol.x + 100;
+  restored.y = sol.y;
+  restored.region = "rim-test";
+  restored.occupation = {
+    by: occupiers.id,
+    since: sim.year,
+    resistance: 99,
+    compliance: 20,
+    policy: "lenient",
+    formerOwner: 0,
+  };
+  // A nearer periphery (>60% of the empire's radius) remains available.
+  const periphery = claimStar(sim, 3, 0, 100);
+  periphery.x = sol.x + 70;
+  periphery.y = sol.y;
+  periphery.region = "rim-test";
+  terran.warSupport = 25; // drifts to 28, still < 35 -> distracted (factor 0.8)
+  sim.year = year;
+
+  const { api, calls } = makeApi();
+  reviewHomeFront(sim, api);
+
+  assert.equal(calls.found.length, 1);
+  assert.equal(restored.owner, 0, "revolt restored star to former owner");
+  assert.equal(restored.occupation, undefined);
+  assert.equal(calls.found[0].star, periphery);
+  assert.equal(calls.found[0].options?.kind, "independence");
+  assert.equal(calls.found[0].options?.parent, terran);
+  assert.equal(periphery.owner, 2);
+});
+
+test("warAimsFor fallback uses defender-owned aims, progress and preview", () => {
   const sim = createSimulation(7);
   const defender = sim.factions[0];
   const attacker = addFaction(sim, "Vega Compact", sim.stars[2].id);
@@ -572,34 +770,49 @@ test("warAimsFor falls back to derived aims, progress and preview", () => {
   relation.status = "war";
   relation.sinceYear = 2200;
   relation.ports = [sim.stars[2].id, captured.id];
+  // Defender-owned incident star is accepted first in the fallback aims.
   relation.lastChange = {
     id: 1,
     year: 2200,
     type: "diplomacy",
     message: `${attacker.name} declared war against ${defender.name}: test`,
-    starId: captured.id,
+    starId: sim.stars[4].id,
   };
   sim.relations.push(relation);
 
   const info = warAimsFor(sim, relation);
   assert.equal(info.attackerId, attacker.id);
   assert.equal(info.defenderId, defender.id);
-  assert.equal(info.warName, `The ${captured.name} War`);
+  assert.equal(info.warName, `The ${sim.stars[4].name} War`);
   assert.deepEqual(
     info.aims.map((aim) => aim.starId),
-    [captured.id, sim.stars[0].id, sim.stars[3].id],
+    [sim.stars[4].id, sim.stars[0].id, sim.stars[3].id],
   );
   assert.deepEqual(
     info.aims.map((aim) => aim.captured),
-    [true, false, false],
+    [false, false, false],
   );
   assert.equal(info.aims[1].name, sim.stars[0].name);
-  assert.ok(Math.abs(info.progress - 1 / 3) < 1e-9);
+  assert.equal(info.progress, 0);
   assert.equal(info.attackerExhaustion, 20);
   assert.equal(info.defenderExhaustion, 45);
   assert.equal(
     info.peacePreview,
-    "If peace holds now: Vega Compact keeps 1 of 3 aims; Terran Union keeps its capital and 2 claimed systems.",
+    "If peace holds now: Vega Compact keeps 0 of 3 aims; Terran Union keeps its capital and 2 other claimed systems.",
+  );
+
+  // Attacker-held incident star is excluded; defender's first 3 stars fill in.
+  relation.lastChange.starId = captured.id;
+  const attackerHeld = warAimsFor(sim, relation);
+  assert.deepEqual(
+    attackerHeld.aims.map((aim) => aim.starId),
+    [sim.stars[0].id, sim.stars[3].id, sim.stars[4].id],
+  );
+  assert.equal(attackerHeld.warName, `The ${sim.stars[0].name} War`);
+  assert.equal(attackerHeld.progress, 0);
+  assert.equal(
+    attackerHeld.peacePreview,
+    "If peace holds now: Vega Compact keeps 0 of 3 aims; Terran Union keeps its capital and 2 other claimed systems.",
   );
 
   // Non-war and missing-faction inputs still return the full shape.
@@ -636,6 +849,96 @@ test("warAimsFor falls back to derived aims, progress and preview", () => {
   delete defender.warSupport;
   assert.equal(warExhaustion(sim, 0), 40);
   assert.equal(warExhaustion(sim, 99), 40);
+});
+
+test("warAimsFor parses standing-order war starts with either faction order", () => {
+  const sim = createSimulation(7);
+  const terran = sim.factions[0];
+  const vega = addFaction(sim, "Vega Compact", sim.stars[2].id);
+  claimStar(sim, 2, vega.id, 150);
+  claimStar(sim, 6, vega.id, 100);
+  claimStar(sim, 7, vega.id, 100);
+  claimStar(sim, 3, 0, 100);
+  claimStar(sim, 4, 0, 100);
+
+  const relation = newRelation(vega.id, terran.id, 2200); // pair order [1, 0]
+  relation.status = "war";
+  relation.sinceYear = 2200;
+  relation.lastChange = {
+    id: 1,
+    year: 2200,
+    type: "diplomacy",
+    message:
+      "TSS Wayfarer arrived at Sol under a standing military order, opening hostilities between Terran Union and Vega Compact.",
+  };
+  sim.relations.push(relation);
+
+  // Group A names the Terran Union (second in relation.factions) -> attacker 0.
+  const terranAttacks = warAimsFor(sim, relation);
+  assert.equal(terranAttacks.attackerId, terran.id);
+  assert.equal(terranAttacks.defenderId, vega.id);
+  assert.equal(terranAttacks.warName, `The ${sim.stars[2].name} War`);
+  assert.deepEqual(
+    terranAttacks.aims.map((aim) => aim.starId),
+    [sim.stars[2].id, sim.stars[6].id, sim.stars[7].id],
+  );
+  assert.equal(terranAttacks.progress, 0);
+  assert.equal(
+    terranAttacks.peacePreview,
+    "If peace holds now: Terran Union keeps 0 of 3 aims; Vega Compact keeps its capital and 2 other claimed systems.",
+  );
+
+  // Group A names the Vega Compact (first in relation.factions) -> attacker 1.
+  relation.lastChange.message =
+    "TSS Wayfarer arrived at Sol under a standing military order, opening hostilities between Vega Compact and Terran Union.";
+  const vegaAttacks = warAimsFor(sim, relation);
+  assert.equal(vegaAttacks.attackerId, vega.id);
+  assert.equal(vegaAttacks.defenderId, terran.id);
+  assert.equal(vegaAttacks.warName, `The ${sim.stars[0].name} War`);
+  assert.deepEqual(
+    vegaAttacks.aims.map((aim) => aim.starId),
+    [sim.stars[0].id, sim.stars[3].id, sim.stars[4].id],
+  );
+  assert.equal(
+    vegaAttacks.peacePreview,
+    "If peace holds now: Vega Compact keeps 0 of 3 aims; Terran Union keeps its capital and 2 other claimed systems.",
+  );
+});
+
+test("warAimsFor preview reports a lost capital without double-counting", () => {
+  const sim = createSimulation(7);
+  const defender = sim.factions[0];
+  const attacker = addFaction(sim, "Vega Compact", sim.stars[2].id);
+  claimStar(sim, 2, attacker.id, 150);
+  sim.stars[0].owner = attacker.id; // capital Sol has fallen to the attacker
+  claimStar(sim, 3, 0, 100);
+  claimStar(sim, 4, 0, 100);
+  claimStar(sim, 5, 0, 100);
+
+  const relation = newRelation(0, attacker.id, 2200);
+  relation.status = "war";
+  relation.sinceYear = 2200;
+  relation.lastChange = {
+    id: 1,
+    year: 2200,
+    type: "diplomacy",
+    message: `${attacker.name} declared war against ${defender.name}: test`,
+    starId: sim.stars[4].id,
+  };
+  sim.relations.push(relation);
+
+  const info = warAimsFor(sim, relation);
+  assert.equal(info.attackerId, attacker.id);
+  assert.equal(info.defenderId, defender.id);
+  assert.deepEqual(
+    info.aims.map((aim) => aim.starId),
+    [sim.stars[4].id, sim.stars[3].id, sim.stars[5].id],
+  );
+  assert.equal(info.progress, 0);
+  assert.equal(
+    info.peacePreview,
+    "If peace holds now: Vega Compact keeps 0 of 3 aims; Terran Union has lost its capital and holds 3 claimed systems.",
+  );
 });
 
 test("mutiny costs troops and ruler stress, gated to once per decade", () => {
@@ -702,6 +1005,88 @@ test("mutiny costs troops and ruler stress, gated to once per decade", () => {
   assert.ok(Math.abs(sim.troopsLost - 0.5) < 1e-9);
   assert.equal(sim.leaders[0].stress, 50);
   assert.equal(calls.logs.length, 1);
+});
+
+test("mutiny failed roll does not retry in the same decade; next decade rolls fresh", () => {
+  const seed = 7;
+  let failDecade = -1;
+  let passDecade = -1;
+  for (let decade = 222; decade < 400; decade++) {
+    const pass = hashUnit(seed, 0, decade) < 0.5;
+    if (!pass && failDecade < 0) failDecade = decade;
+    else if (pass && failDecade >= 0) {
+      passDecade = decade;
+      break;
+    }
+  }
+  assert.ok(failDecade > 0 && passDecade > failDecade);
+  const failYear = failDecade * 10;
+  const passYear = passDecade * 10;
+
+  const sim = createSimulation(seed);
+  const rival = addFaction(sim, "Vega Compact", sim.stars[1].id);
+  claimStar(sim, 1, rival.id, 100);
+  const relation = newRelation(0, rival.id, failYear);
+  relation.status = "war";
+  relation.sinceYear = failYear;
+  sim.relations.push(relation);
+  const home = sim.factions[0];
+  home.homeFront = { battles: 0, systems: 1 };
+  const sol = sim.stars[0];
+  const populationBefore = sol.population;
+  sol.troops = 10;
+  sol.invasion = { factionId: rival.id, troops: 1, supplies: emptyCargo() };
+  sim.leaders.push({
+    id: 1,
+    factionId: 0,
+    name: "Ada Voss",
+    role: "ruler",
+    trait: "Just",
+    ambition: "Peace",
+    stress: 50,
+    age: 40,
+    bornYear: failYear - 40,
+    fame: 0,
+    deeds: [],
+    alive: true,
+  });
+  const { api, calls } = makeApi();
+  const reset = (year: number) => {
+    home.warSupport = 5;
+    sol.troops = 10;
+    sol.population = populationBefore;
+    sim.leaders[0].stress = 50;
+    sim.year = year;
+  };
+
+  // First eligible review of a failed-roll decade: conditions met, no mutiny.
+  reset(failYear);
+  reviewHomeFront(sim, api);
+  assert.equal(home.warSupport, 9);
+  assert.equal(sol.troops, 10);
+  assert.equal(sim.leaders[0].stress, 50);
+  assert.equal(calls.logs.length, 0);
+
+  // Same decade two years later: the failed gate is not retried.
+  reset(failYear + 2);
+  reviewHomeFront(sim, api);
+  assert.equal(home.warSupport, 9);
+  assert.equal(sol.troops, 10);
+  assert.equal(sim.leaders[0].stress, 50);
+  assert.equal(calls.logs.length, 0);
+
+  // Next decade's roll passes: a fresh mutiny fires.
+  reset(passYear);
+  relation.sinceYear = passYear; // age 0 so armistice cannot interfere
+  reviewHomeFront(sim, api);
+  assert.equal(home.warSupport, 9);
+  assert.ok(Math.abs(sol.troops - 9.5) < 1e-9);
+  assert.equal(sim.leaders[0].stress, 65);
+  assert.equal(calls.logs.length, 1);
+  assert.equal(
+    calls.logs[0].message,
+    "Terran Union troops mutiny: deserters abandon Sol.",
+  );
 });
 
 test("reviewHomeFront is deterministic and never consumes sim.rng", () => {
