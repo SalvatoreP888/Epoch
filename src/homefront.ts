@@ -69,6 +69,10 @@ const OCCUPATION_OUTPUT_PENALTY = 0.35;
 // --- Breaking away ------------------------------------------------------------
 const BREAKAWAY_BASE_CHANCE = 0.035;
 const PERIPHERY_DISTANCE_FRACTION = 0.6;
+// New periphery nations stop forming once the galaxy is already crowded:
+// each new polity adds a relation with every other one, so uncapped foundings
+// make late-game saves grow quadratically (localStorage quota is ~5 MB).
+const BREAKAWAY_FACTION_CAP = 72;
 
 // --- Revolt name generation ---------------------------------------------------
 const REVOLT_NAME_SUFFIXES = [
@@ -569,6 +573,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
 
   // Breaking Away: one periphery system galaxy-wide per review may leave a
   // distracted metropole (>= 2 wars, low war support or a home invasion).
+  // Once the galaxy already holds a healthy crowd of powers, stop founding
+  // more: every new faction adds a relation with every other one, which makes
+  // late-game saves grow quadratically.
   const ownedNowByFaction = new Map<number, Star[]>();
   for (const star of sim.stars) {
     if (star.owner < 0 || star.destroyed) continue;
@@ -579,6 +586,7 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
   let breakawayFounded = false;
   for (const faction of [...sim.factions]) {
     if (breakawayFounded) break;
+    if (sim.factions.length >= BREAKAWAY_FACTION_CAP) break;
     const owned = ownedNowByFaction.get(faction.id) ?? [];
     if (owned.length < 2) continue;
     const support = supportOf(faction);
