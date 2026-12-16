@@ -258,7 +258,8 @@ function updateAimProgress(sim: Simulation, war: WarRecord): void {
     const star = sim.stars?.find((candidate) => candidate.id === aimId);
     if (star && !star.destroyed && star.owner === war.attackerId) held++;
   }
-  war.aimProgress = held;
+  // Stored as a 0..1 share (fraction of aims held), rounded to 4 decimals.
+  war.aimProgress = Math.round((held / Math.max(1, war.aims.length)) * 10000) / 10000;
 }
 
 function commanderFor(sim: Simulation, factionId: number): string | undefined {
@@ -308,7 +309,10 @@ function skipInNoteEvent(event: SimEvent, message: string): boolean {
   // onCrisisSpawned / onCrisisDefeated entries.
   if (
     event.type === "crisis" &&
-    (/emerged from the dark/i.test(message) || /crisis is broken/i.test(message))
+    (/emerged from the dark/i.test(message) ||
+      /has been broken/i.test(message) ||
+      /crisis is broken/i.test(message) ||
+      /erupts from/i.test(message))
   ) {
     return true;
   }
@@ -404,13 +408,39 @@ export function noteEvent(sim: Simulation, event: SimEvent): void {
       ...factionsMentioned(sim, message),
     ]);
   } else if (event.type === "event") {
-    importance = /extinction|endgame|myth|the silence/i.test(message) ? 7 : 6;
+    if (/answers the Silence|Silence answered|is transformed/i.test(message)) {
+      importance = 10;
+    } else if (/was assassinated by agents/i.test(message)) {
+      importance = 8;
+    } else if (
+      /Saboteurs strike|coup attempt|Secrets stolen|botched an attempt|wasting fever sweeps|succession crisis grips|boom in .*workshops blaze|War fervour sweeps|golden age dawns/i.test(
+        message,
+      )
+    ) {
+      importance = 7;
+    } else if (/extinction|endgame|myth|the silence/i.test(message)) {
+      importance = 7;
+    } else {
+      importance = 6;
+    }
     factionIds = numberList([
       ...ownerFactionsAtStar(sim, starId),
       ...factionsMentioned(sim, message),
     ]);
   } else if (event.type === "crisis") {
-    importance = /crisis|extinction|endgame|tide|awaken/i.test(message) ? 10 : 9;
+    if (
+      /enters the Age/i.test(message) ||
+      /Strange gravitic readings|Rim worlds fall silent|is coming/i.test(message)
+    ) {
+      importance = 9;
+    } else if (
+      /broken|endures/i.test(message) ||
+      /crisis|extinction|endgame|tide|awaken/i.test(message)
+    ) {
+      importance = 10;
+    } else {
+      importance = 9;
+    }
     factionIds = numberList([
       ...ownerFactionsAtStar(sim, starId),
       ...factionsMentioned(sim, message),
@@ -555,7 +585,9 @@ export function onCapture(
 
   const war = activeWarForPair(sim, capturerId, formerOwnerId);
   if (war) {
-    war.captures += 1;
+    // Only the war's original attacker scores captures; a defender recapturing
+    // its own world still shifts the aim-progress share back.
+    if (capturerId === war.attackerId) war.captures += 1;
     updateAimProgress(sim, war);
   }
 
@@ -582,6 +614,23 @@ function detectAggressor(sim: Simulation, relation: FactionRelation): [number, n
   const second = relation.factions[1];
   const message = relation.lastChange?.message ?? "";
   if (typeof message === "string" && message) {
+    // Standing military order arrival: "<ship> arrived at <target> under a
+    // standing military order, opening hostilities between <A> and <B>."
+    // A (the ship's owner) is the attacker, B (target owner) the defender.
+    const standing = message.match(
+      /opening hostilities between (.+?) and (.+?)\.?$/,
+    );
+    if (standing) {
+      const attackerName = standing[1].trim();
+      for (const [candidate, other] of [
+        [first, second],
+        [second, first],
+      ] as const) {
+        if (sim.factions?.[candidate]?.name === attackerName) {
+          return [candidate, other];
+        }
+      }
+    }
     for (const [candidate, other] of [
       [first, second],
       [second, first],
@@ -1093,7 +1142,7 @@ export function hallOfFame(sim: Simulation): HallEntry[] {
     });
   }
 
-  // Longest-reigning ruler (oldest living ruler).
+  // Oldest serving ruler (oldest living ruler).
   const rulers = (sim.leaders ?? []).filter(
     (leader) =>
       leader && leader.alive && leader.role === "ruler" && Number.isFinite(leader.age),
@@ -1110,9 +1159,9 @@ export function hallOfFame(sim: Simulation): HallEntry[] {
     }
     const faction = sim.factions?.[oldest.factionId]?.name;
     entries.push({
-      label: "Longest-reigning ruler",
+      label: "Oldest serving ruler",
       holder: faction ? `${oldest.name} (${faction})` : oldest.name,
-      value: `${Math.round(oldest.age)} years`,
+      value: `${Math.round(oldest.age)} years old`,
     });
   }
 

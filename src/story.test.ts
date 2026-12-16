@@ -266,12 +266,28 @@ test("noteEvent skips routine and structured-hook events", () => {
       message: "The crisis is broken.",
     },
     {
+      type: "crisis",
+      message: "The Devouring Tide has been broken at Vega.",
+    },
+    {
+      type: "crisis",
+      message: "A new threat erupts from the Ashen Reach.",
+    },
+    {
       type: "research",
       message: "Ion Drives research initiated. Expected program duration: 5 years.",
     },
   ];
   for (const fields of skipped) note(sim, fields);
   assert.equal(sim.almanac.length, 0);
+
+  // Unrelated crisis-type lines are still recorded.
+  note(sim, {
+    type: "crisis",
+    message: "Dark tidings spread at the rim.",
+  });
+  assert.equal(sim.almanac.length, 1);
+  assert.equal(lastEntry(sim).importance, 9);
 });
 
 test("noteEvent curates recorded events with importance, factions and readable headlines", () => {
@@ -393,6 +409,47 @@ test("noteEvent curates recorded events with importance, factions and readable h
   assert.equal(new Set(ids).size, ids.length);
 });
 
+test("noteEvent importance rubric covers module event and crisis wordings", () => {
+  const sim = cleanSim();
+  const eventCases: Array<[string, number]> = [
+    ["The myth answers the Silence at Sol.", 10],
+    ["Silence answered at Sol.", 10],
+    ["The station is transformed into a ring of light.", 10],
+    ["Chancellor Mira was assassinated by agents of the Vega Compact.", 8],
+    ["Saboteurs strike the Vega shipyards.", 7],
+    ["A coup attempt shakes the Terran Union.", 7],
+    ["Secrets stolen from the Terran lab.", 7],
+    ["Rivals botched an attempt to steal reactor plans.", 7],
+    ["A wasting fever sweeps the colonies.", 7],
+    ["A succession crisis grips the Terran Union.", 7],
+    ["A boom in orbital workshops blazes across Vega.", 7],
+    ["War fervour sweeps the empire.", 7],
+    ["A golden age dawns for the Terran Union.", 7],
+    ["A strange signal echoes from the rim.", 6],
+  ];
+  for (const [message, expected] of eventCases) {
+    note(sim, { type: "event", message });
+    assert.equal(lastEntry(sim).importance, expected, message);
+  }
+
+  const crisisCases: Array<[string, number]> = [
+    ["The galaxy enters the Age of Iron.", 9],
+    ["The galaxy enters the Age of Fire.", 9],
+    ["Strange gravitic readings ripple at the rim.", 9],
+    ["Rim worlds fall silent.", 9],
+    ["The Devouring Tide is coming.", 9],
+    ["Dark tidings spread at the rim.", 9],
+    ["The Devouring Tide is broken at last.", 10],
+    ["The galaxy endures.", 10],
+    ["A new threat awakens at the rim.", 10],
+    ["The crisis deepens.", 10],
+  ];
+  for (const [message, expected] of crisisCases) {
+    note(sim, { type: "crisis", message });
+    assert.equal(lastEntry(sim).importance, expected, message);
+  }
+});
+
 test("almanac cap 600 prunes earliest low-importance entries first", () => {
   const sim = cleanSim();
   const colonyStar = sim.stars[2];
@@ -473,6 +530,28 @@ test("onRelationChange detects the declaring side from the message and renewed w
   assert.equal(war.name, "The Sol War");
   assert.deepEqual(war.aims, ["sol"]);
   assert.equal(lastEntry(sim).headline, `${enemy.name} renews war on Terran Union`);
+});
+
+test("onRelationChange detects the attacker from a standing-order hostilities message", () => {
+  const { sim, altair, vega, rigel, enemy } = warFixture();
+  const relation = newRelation(0, enemy.id, sim.year);
+  relation.status = "war";
+  relation.lastChange = diplomacyEvent(
+    sim,
+    `TSS Wayfarer arrived at ${altair.name} under a standing military order, opening hostilities between Terran Union and ${enemy.name}.`,
+    "war",
+    [0, enemy.id],
+    altair.id,
+  );
+  // Relation lists the pair in reversed order to prove detection uses the message.
+  relation.factions = [enemy.id, 0];
+  onRelationChange(sim, relation, "neutral", "war");
+  const war = sim.wars[0];
+  assert.equal(war.attackerId, 0);
+  assert.equal(war.defenderId, enemy.id);
+  assert.equal(war.name, `The ${altair.name} War`);
+  assert.deepEqual(war.aims, [altair.id, vega.id, rigel.id]);
+  assert.equal(lastEntry(sim).headline, `Terran Union declares war on ${enemy.name}`);
 });
 
 test("onRelationChange truce and lapse close the war record and slot subsequent wars", () => {
@@ -571,7 +650,7 @@ test("onCapture records the fall, updates the war and clears fleet honors", () =
   assert.equal(battle.salvage, 10.33);
 
   assert.equal(war.captures, 1);
-  assert.equal(war.aimProgress, 1);
+  assert.equal(war.aimProgress, 0.3333);
   assert.deepEqual(altair.fleetHonors, []);
   assert.equal(altair.fleetVeterancy, 0);
 
@@ -586,34 +665,53 @@ test("onCapture records the fall, updates the war and clears fleet honors", () =
   assert.deepEqual(battleReports(sim, 1), [battle]);
 });
 
-test("onCapture only counts held aims in aimProgress", () => {
-  const { sim, vega, altair, enemy } = warFixture();
+test("onCapture tracks aimProgress as a share and ignores defender recaptures", () => {
+  const { sim, vega, altair, rigel, enemy } = warFixture();
   declareWar(sim, enemy, altair);
   const war = sim.wars[0];
-  // Capture an aim star, then also capture a non-aim star.
+  assert.deepEqual(war.aims, [altair.id, vega.id, rigel.id]);
+  const info = {
+    invaderLoss: 1,
+    defenderLoss: 1,
+    collateral: 0,
+    salvageMetal: 0,
+    siegeYears: 1,
+  };
+
+  // Capture first aim star -> 1/3.
   altair.owner = 0;
-  onCapture(sim, altair, enemy.id, 0, {
-    invaderLoss: 1,
-    defenderLoss: 1,
-    collateral: 0,
-    salvageMetal: 0,
-    siegeYears: 1,
-  });
-  assert.equal(war.aimProgress, 1);
+  onCapture(sim, altair, enemy.id, 0, info);
+  assert.equal(war.captures, 1);
+  assert.equal(war.aimProgress, 0.3333);
+
+  // Capture second aim star -> 2/3.
   vega.owner = 0;
-  onCapture(sim, vega, enemy.id, 0, {
-    invaderLoss: 1,
-    defenderLoss: 1,
-    collateral: 0,
-    salvageMetal: 0,
-    siegeYears: 1,
-  });
+  onCapture(sim, vega, enemy.id, 0, info);
   assert.equal(war.captures, 2);
-  assert.equal(war.aimProgress, 2);
-  // Recomputing later reflects current ownership too.
+  assert.equal(war.aimProgress, 0.6667);
+
+  // Defender recaptures Altair: no capture credit, share recomputed back to 1/3.
   altair.owner = enemy.id;
-  const before = war.aimProgress;
-  assert.equal(before, 2);
+  onCapture(sim, altair, 0, enemy.id, info);
+  assert.equal(war.captures, 2);
+  assert.equal(war.aimProgress, 0.3333);
+  assert.equal(sim.battles.length, 3);
+  const recapture = sim.battles[sim.battles.length - 1];
+  assert.equal(recapture.attackerId, enemy.id);
+  assert.equal(recapture.defenderId, 0);
+  assert.equal(recapture.kind, "capture");
+  assert.equal(recapture.name, `Fall of ${altair.name}`);
+  assert.equal(lastEntry(sim).headline, `${enemy.name} captures ${altair.name}`);
+
+  // Attacker retakes Altair (2/3) and takes Rigel (3/3 = 1).
+  altair.owner = 0;
+  onCapture(sim, altair, enemy.id, 0, info);
+  assert.equal(war.captures, 3);
+  assert.equal(war.aimProgress, 0.6667);
+  rigel.owner = 0;
+  onCapture(sim, rigel, enemy.id, 0, info);
+  assert.equal(war.captures, 4);
+  assert.equal(war.aimProgress, 1);
 });
 
 test("onOrbitalBattle records decisive and ongoing battles, honors and almanac entries", () => {
@@ -1028,8 +1126,9 @@ test("hallOfFame reports records and is non-empty for a fresh simulation", () =>
     byLabel.get("Deadliest battle")?.value,
     "7 hulls, 3 troops, 5 civilians",
   );
-  assert.equal(byLabel.get("Longest-reigning ruler")?.holder, "Elena (Terran Union)");
-  assert.equal(byLabel.get("Longest-reigning ruler")?.value, "72 years");
+  assert.equal(byLabel.get("Oldest serving ruler")?.holder, "Elena (Terran Union)");
+  assert.equal(byLabel.get("Oldest serving ruler")?.value, "72 years old");
+  assert.equal(byLabel.has("Longest-reigning ruler"), false);
   assert.equal(
     byLabel.get("Worlds broken down")?.value,
     "1 world, 1234.5 kt ore",
