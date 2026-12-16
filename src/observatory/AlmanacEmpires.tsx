@@ -137,7 +137,23 @@ export default function AlmanacEmpires({
 }) {
   const presence = factionPresence(sim);
   const alive = aliveFactions(sim, presence);
-  const roster = alive.length ? alive : sim.factions;
+  const championFaction =
+    championId !== null
+      ? (sim.factions.find((f) => f.id === championId) ??
+        sim.factions[championId])
+      : undefined;
+  const championAlive = championFaction
+    ? alive.some((f) => f.id === championFaction.id)
+    : false;
+  const fallenChampion =
+    championFaction && !championAlive ? championFaction : undefined;
+  const rosterBase = alive.length ? alive : sim.factions;
+  // Keep a fallen champion visible in the roster so they can be inspected or
+  // cleared even after their empire is gone.
+  const roster =
+    fallenChampion && !rosterBase.some((f) => f.id === fallenChampion.id)
+      ? [...rosterBase, fallenChampion]
+      : rosterBase;
   const ranked = roster
     .slice()
     .sort(
@@ -185,13 +201,17 @@ export default function AlmanacEmpires({
         <div className="obs-almanac-section-head">
           <h2>Empires</h2>
           <small>
-            {roster.length} {roster.length === 1 ? "civilization" : "civilizations"}
+            {alive.length || roster.length}{" "}
+            {(alive.length || roster.length) === 1
+              ? "civilization"
+              : "civilizations"}
           </small>
         </div>
         <div className="obs-almanac-factions">
           {roster.map((entry) => {
             const count = presence.systems.get(entry.id) ?? 0;
             const entryIsChampion = championId === entry.id;
+            const entryIsFallenChampion = fallenChampion?.id === entry.id;
             const entryIsTerran =
               entry.id === 0 || entry.name === "Terran Union";
             return (
@@ -214,14 +234,23 @@ export default function AlmanacEmpires({
                   </b>
                   <small>
                     {count} {count === 1 ? "system" : "systems"}
-                    {entryIsChampion ? " · Champion" : ""}
+                    {entryIsFallenChampion
+                      ? " · Champion · fallen"
+                      : entryIsChampion
+                        ? " · Champion"
+                        : ""}
                   </small>
                 </span>
                 {entryIsChampion && (
                   <Crown
                     size={15}
                     className="obs-almanac-crown"
-                    aria-label="Your champion"
+                    data-fallen={entryIsFallenChampion ? "true" : undefined}
+                    aria-label={
+                      entryIsFallenChampion
+                        ? "Your champion (fallen)"
+                        : "Your champion"
+                    }
                   />
                 )}
               </button>
@@ -247,29 +276,41 @@ export default function AlmanacEmpires({
               <h2>{faction.name}</h2>
             </div>
           </div>
-          <button
-            type="button"
-            className={
-              "obs-champion-button" + (isChampion ? " is-champion" : "")
-            }
-            aria-pressed={isChampion}
-            onClick={() => onChampion(isChampion ? null : faction.id)}
-            title={
-              isChampion
-                ? "Remove champion"
-                : `Follow ${faction.name} as your champion`
-            }
-          >
-            {isChampion ? (
-              <>
-                <Check size={15} aria-hidden="true" /> Champion ✓
-              </>
-            ) : (
-              <>
-                <Crown size={15} aria-hidden="true" /> Make champion
-              </>
+          <div className="obs-almanac-champion-actions">
+            {championId !== null && !isChampion && (
+              <button
+                type="button"
+                className="obs-champion-clear"
+                onClick={() => onChampion(null)}
+                title="Remove your current champion"
+              >
+                Clear champion
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              className={
+                "obs-champion-button" + (isChampion ? " is-champion" : "")
+              }
+              aria-pressed={isChampion}
+              onClick={() => onChampion(isChampion ? null : faction.id)}
+              title={
+                isChampion
+                  ? "Remove champion"
+                  : `Follow ${faction.name} as your champion`
+              }
+            >
+              {isChampion ? (
+                <>
+                  <Check size={15} aria-hidden="true" /> Champion ✓
+                </>
+              ) : (
+                <>
+                  <Crown size={15} aria-hidden="true" /> Make champion
+                </>
+              )}
+            </button>
+          </div>
         </header>
 
         <section className="obs-almanac-origin" aria-label="Origin">

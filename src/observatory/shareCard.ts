@@ -479,14 +479,22 @@ export function buildShareCardCanvas(
     ctx.fillStyle = "#eef3fa";
     ctx.fillText(fitLine(ctx, championFaction.name, 244), 434, cardY + 63);
     ctx.font = `500 12px ${SANS}`;
-    ctx.fillStyle = "#a9b6c8";
+    ctx.fillStyle = championEntry ? "#a9b6c8" : "#e5c697";
     ctx.fillText(
       championEntry
         ? `Rank #${championRank + 1} · ${whole(championEntry.score)} power`
-        : "Champion · not yet ranked",
+        : "Fallen · no longer ranked",
       416,
       cardY + 90,
     );
+    ctx.restore();
+  } else if (championId !== null) {
+    ctx.save();
+    ctx.font = `italic 400 17px ${SERIF}`;
+    ctx.fillStyle = "#93a1b5";
+    ctx.fillText("Champion no longer exists.", 416, cardY + 62);
+    ctx.font = `500 11.5px ${SANS}`;
+    ctx.fillText("Pick a new one in the Almanac.", 416, cardY + 86);
     ctx.restore();
   } else {
     ctx.save();
@@ -603,6 +611,12 @@ export function buildBattleReportCanvas(
   ctx.restore();
 
   const pillsTop = 200 + Math.max(0, nameLines.length - 1) * 56 + 28;
+  // Flow the meta line, side labels and side names below the pills so a long
+  // two-line battle name can never collide with them.
+  const metaY = pillsTop + 62;
+  const sideLabelsY = Math.max(342, metaY + 36);
+  const sidesY = sideLabelsY + 30;
+  const tileY = Math.max(430, sidesY + 24);
   const kindLabel = (BATTLE_KIND_LABELS[battle.kind] ?? battle.kind).toUpperCase();
   const outcomeLabel = (OUTCOME_LABELS[battle.outcome] ?? battle.outcome).toUpperCase();
   const outcomeColor =
@@ -644,7 +658,7 @@ export function buildBattleReportCanvas(
   ctx.fillText(
     fitLine(ctx, metaParts.join(" · "), 1000),
     80,
-    pillsTop + 62,
+    metaY,
   );
   ctx.restore();
 
@@ -655,8 +669,7 @@ export function buildBattleReportCanvas(
   const defender =
     sim.factions.find((faction) => faction.id === battle.defenderId) ??
     sim.factions[battle.defenderId];
-  const sidesY = 372;
-  drawTracked(ctx, "ATTACKER", 80, sidesY - 30, 2, 600, 10, SANS, "#93a1b5");
+  drawTracked(ctx, "ATTACKER", 80, sideLabelsY, 2, 600, 10, SANS, "#93a1b5");
   battleSideLabel(
     ctx,
     80,
@@ -672,7 +685,7 @@ export function buildBattleReportCanvas(
   ctx.textAlign = "center";
   ctx.fillText("vs", 600, sidesY - 4);
   ctx.restore();
-  drawTracked(ctx, "DEFENDER", 1120, sidesY - 30, 2, 600, 10, SANS, "#93a1b5", "right");
+  drawTracked(ctx, "DEFENDER", 1120, sideLabelsY, 2, 600, 10, SANS, "#93a1b5", "right");
   battleSideLabel(
     ctx,
     1120,
@@ -694,7 +707,6 @@ export function buildBattleReportCanvas(
     { label: "CIVILIANS LOST", value: formatTroopsDisplay(battle.civilians ?? 0) },
     { label: "SALVAGE", value: `${formatTonnes(battle.salvage ?? 0)} kt` },
   ];
-  const tileY = 430;
   const tileW = 248;
   const tileH = 118;
   tiles.forEach((tile, index) => {

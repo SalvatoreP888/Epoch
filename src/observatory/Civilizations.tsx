@@ -140,7 +140,36 @@ export default function Civilizations({
   for (const star of sim.stars) starById.set(star.id, star);
   const factionById = new Map<number, Faction>();
   for (const entry of sim.factions) factionById.set(entry.id, entry);
-  const faction = factionById.get(selectedId) ?? sim.factions[0];
+  const presence = factionPresence(sim);
+  const alive = aliveFactions(sim, presence);
+  const aliveById = new Map<number, Faction>();
+  for (const entry of alive) aliveById.set(entry.id, entry);
+  // Saved/selected ids may point at an extinct empire or out of range; always
+  // land on a living civilization (first alive when the old pick is gone).
+  const requested =
+    Number.isFinite(selectedId) && selectedId >= 0
+      ? factionById.get(Math.floor(selectedId))
+      : undefined;
+  const faction =
+    (requested ? aliveById.get(requested.id) : undefined) ?? alive[0] ?? null;
+  const aliveCount = alive.length;
+  const extinctCount = sim.factions.length - aliveCount;
+  if (!faction) {
+    return (
+      <section className="obs-records">
+        <div className="obs-page-heading">
+          <div>
+            <h1>Civilizations</h1>
+            <p>No living civilizations remain under observation.</p>
+          </div>
+        </div>
+        <p className="obs-empty" role="status">
+          Every empire in this galaxy has gone quiet. Begin a new epoch to
+          watch new civilizations rise.
+        </p>
+      </section>
+    );
+  }
   const systems = sim.stars.filter(
     (star) => star.owner === faction.id && !star.destroyed,
   );
@@ -155,10 +184,6 @@ export default function Civilizations({
   const relations = sim.relations
     .filter((relation) => relation.factions.includes(faction.id))
     .sort((a, b) => relationOrder[a.status] - relationOrder[b.status]);
-  const presence = factionPresence(sim);
-  const alive = aliveFactions(sim, presence);
-  const aliveCount = alive.length;
-  const extinctCount = sim.factions.length - aliveCount;
   const identity = identityOf(sim, faction.id);
   const doctrineInfo = DOCTRINES[identity.doctrine];
   const ruler = leaderOf(sim, faction.id, "ruler");

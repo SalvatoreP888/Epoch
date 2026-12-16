@@ -159,28 +159,37 @@ function WarBoardCard({
         </div>
         {info.aims.length ? (
           <ul className="obs-warboard-aims">
-            {info.aims.map((aim) => (
-              <li key={aim.starId} data-captured={aim.captured}>
-                {aim.captured ? (
-                  <Check size={15} aria-label="Captured" />
-                ) : (
-                  <Circle size={13} aria-label="Not captured" />
-                )}
-                <button
-                  type="button"
-                  onClick={() => onLocateStar(aim.starId)}
-                  title={`Jump to ${aim.name}`}
-                >
-                  {aim.name}
-                  <ArrowUpRight size={13} aria-hidden="true" />
-                </button>
-                <small>
-                  {aim.captured
-                    ? `${attacker.name} holds it`
-                    : `${defender.name} still holds it`}
-                </small>
-              </li>
-            ))}
+            {info.aims.map((aim) => {
+              const star = sim.stars.find(
+                (candidate) => candidate.id === aim.starId,
+              );
+              let holder: string;
+              if (!star || star.destroyed) holder = "world destroyed";
+              else if (star.owner < 0) holder = "unclaimed now";
+              else if (star.owner === attacker.id)
+                holder = `${attacker.name} holds it`;
+              else if (star.owner === defender.id)
+                holder = `${defender.name} still holds it`;
+              else holder = `${factionName(sim, star.owner)} holds it now`;
+              return (
+                <li key={aim.starId} data-captured={aim.captured}>
+                  {aim.captured ? (
+                    <Check size={15} aria-label="Captured" />
+                  ) : (
+                    <Circle size={13} aria-label="Not captured" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onLocateStar(aim.starId)}
+                    title={`Jump to ${aim.name}`}
+                  >
+                    {aim.name}
+                    <ArrowUpRight size={13} aria-hidden="true" />
+                  </button>
+                  <small>{holder}</small>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="obs-almanac-muted">

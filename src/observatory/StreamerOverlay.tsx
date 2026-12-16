@@ -138,7 +138,9 @@ export default function StreamerOverlay({
             <p className="obs-stream-champ">
               <Crown size={12} aria-hidden="true" />
               Your champion: {championFaction.name}
-              {championEntry ? ` · #${championRank + 1}` : ""}
+              {championEntry
+                ? ` · #${championRank + 1}`
+                : " · fallen / no longer ranked"}
             </p>
           )}
         </section>

@@ -693,6 +693,34 @@ export default function AtlasInspector({
                               star.invasion.supplies,
                             ),
                           )}
+                        {star.occupation && (
+                          <>
+                            <Section>Occupation</Section>
+                            {dataRow(
+                              "Occupied by",
+                              sim.factions[star.occupation.by]?.name ??
+                                "Occupying power",
+                            )}
+                            {dataRow(
+                              "Policy",
+                              star.occupation.policy === "harsh"
+                                ? "Harsh rule"
+                                : "Lenient rule",
+                            )}
+                            {dataRow(
+                              "Resistance",
+                              `${Math.round(Math.max(0, Math.min(100, star.occupation.resistance)))}%`,
+                            )}
+                            {dataRow(
+                              "Compliance",
+                              `${Math.round(Math.max(0, Math.min(100, star.occupation.compliance)))}%`,
+                            )}
+                            <p className="atlas-secondary">
+                              Unrest under occupation cuts this world’s output
+                              until resistance fades or compliance grows.
+                            </p>
+                          </>
+                        )}
                       </>
                     )}
                     <Section count={worlds.length}>Planetary bodies</Section>

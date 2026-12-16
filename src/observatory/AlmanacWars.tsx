@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -8,7 +8,7 @@ import {
   Swords,
 } from "lucide-react";
 import type { Simulation } from "../sim";
-import type { WarRecord } from "../simApi";
+import type { BattleRecord, WarRecord } from "../simApi";
 import { battleReports, warsList } from "../story";
 import { formatTonnes, formatTroopsDisplay } from "../persistence";
 import {
@@ -231,11 +231,43 @@ export default function AlmanacWars({
   onOpenWarBoard?: () => void;
 }) {
   const [reportLimit, setReportLimit] = useState(20);
+  const [shareState, setShareState] = useState<{
+    id: number;
+    status: "saving" | "saved" | "error";
+  } | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+        shareTimerRef.current = null;
+      }
+    },
+    [],
+  );
   const wars = warsList(sim);
   const active = wars.filter((war) => war.endYear === undefined);
   const ended = wars.filter((war) => war.endYear !== undefined);
-  const reports = battleReports(sim, 40);
+  // sim keeps up to 240 battle records; all of them are reachable here.
+  const reports = battleReports(sim, 240);
   const shownReports = reports.slice(0, reportLimit);
+  const shareBattle = (battle: BattleRecord) => {
+    if (shareState?.id === battle.id && shareState.status === "saving") return;
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+      shareTimerRef.current = null;
+    }
+    setShareState({ id: battle.id, status: "saving" });
+    void downloadBattleReportCard(sim, battle).then((ok) => {
+      setShareState({ id: battle.id, status: ok ? "saved" : "error" });
+      shareTimerRef.current = window.setTimeout(() => {
+        shareTimerRef.current = null;
+        setShareState((current) =>
+          current && current.id === battle.id ? null : current,
+        );
+      }, 4500);
+    });
+  };
 
   return (
     <div className="obs-almanac-wars">
@@ -282,7 +314,12 @@ export default function AlmanacWars({
       <section className="obs-almanac-battles" aria-label="Battle reports">
         <div className="obs-almanac-section-head">
           <h2>Battle reports</h2>
-          <small>Newest first{reports.length ? ` · ${reports.length} recorded` : ""}</small>
+          <small>
+            Newest first
+            {reports.length
+              ? ` · showing ${shownReports.length} of ${reports.length} recorded`
+              : ""}
+          </small>
         </div>
         {reports.length ? (
           <>
@@ -351,14 +388,32 @@ export default function AlmanacWars({
                       <button
                         type="button"
                         className="obs-battle-share"
-                        onClick={() => {
-                          void downloadBattleReportCard(sim, battle);
-                        }}
+                        disabled={
+                          shareState?.id === battle.id &&
+                          shareState.status === "saving"
+                        }
+                        onClick={() => shareBattle(battle)}
                         title="Save this battle report as a share card (PNG)"
                       >
                         <Share2 size={13} aria-hidden="true" />
-                        Share report
+                        {shareState?.id === battle.id &&
+                        shareState.status === "saving"
+                          ? "Saving…"
+                          : "Share report"}
                       </button>
+                      {shareState?.id === battle.id && (
+                        <span
+                          className="obs-battle-share-status"
+                          data-status={shareState.status}
+                          role="status"
+                        >
+                          {shareState.status === "saving"
+                            ? "Saving…"
+                            : shareState.status === "saved"
+                              ? "Battle report saved."
+                              : "Could not save battle report."}
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="obs-battle-link"
@@ -378,7 +433,7 @@ export default function AlmanacWars({
                 type="button"
                 className="obs-quiet-button obs-almanac-showmore"
                 onClick={() =>
-                  setReportLimit((limit) => Math.min(reports.length, limit + 20))
+                  setReportLimit((limit) => Math.min(reports.length, limit + 40))
                 }
               >
                 Show more battles ({reports.length - shownReports.length} more)

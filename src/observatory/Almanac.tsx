@@ -54,6 +54,10 @@ export default function Almanac({
     championId !== null
       ? (sim.factions.find((faction) => faction.id === championId) ?? null)
       : null;
+  const championAlive = champion
+    ? sim.stars.some((star) => !star.destroyed && star.owner === champion.id) ||
+      sim.ships.some((ship) => ship.owner === champion.id)
+    : false;
 
   const moveTab = (direction: 1 | -1) => {
     const index = TABS.findIndex((entry) => entry.id === tab);
@@ -96,13 +100,20 @@ export default function Almanac({
               <Crown size={12} aria-hidden="true" /> Your champion
             </small>
             {champion ? (
-              <b>
-                <i
-                  aria-hidden="true"
-                  style={{ "--faction": champion.color } as CSSProperties}
-                />
-                {champion.name}
-              </b>
+              <>
+                <b>
+                  <i
+                    aria-hidden="true"
+                    style={{ "--faction": champion.color } as CSSProperties}
+                  />
+                  {champion.name}
+                </b>
+                {!championAlive && (
+                  <span className="obs-almanac-champion-fallen">
+                    Fallen · no longer ranked
+                  </span>
+                )}
+              </>
             ) : (
               <span>Pick an empire in Empires</span>
             )}

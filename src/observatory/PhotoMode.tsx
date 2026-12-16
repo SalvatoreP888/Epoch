@@ -20,6 +20,7 @@ export default function PhotoModeOverlay({
 }) {
   const [status, setStatus] = useState("");
   const timerRef = useRef<number | null>(null);
+  const exitRef = useRef<HTMLButtonElement>(null);
 
   useEffect(
     () => () => {
@@ -27,6 +28,15 @@ export default function PhotoModeOverlay({
     },
     [],
   );
+
+  // Photo mode should be keyboard-safe: focus lands on the Exit pill (App
+  // restores the previously focused control when photo mode closes).
+  useEffect(() => {
+    const focusExit = () => exitRef.current?.focus({ preventScroll: true });
+    focusExit();
+    const raf = requestAnimationFrame(focusExit);
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
   const showStatus = (message: string) => {
     setStatus(message);
@@ -70,7 +80,13 @@ export default function PhotoModeOverlay({
           <Download size={15} aria-hidden="true" />
           Save share card
         </button>
-        <button type="button" className="obs-photo-exit" onClick={onExit}>
+        <button
+          ref={exitRef}
+          type="button"
+          className="obs-photo-exit"
+          onClick={onExit}
+          autoFocus
+        >
           <X size={14} aria-hidden="true" />
           Exit photo mode (Esc)
         </button>

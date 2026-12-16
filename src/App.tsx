@@ -181,13 +181,7 @@ function writeFlag(key: string, on: boolean): void {
     /* Storage may be unavailable; the toggle still works for this session. */
   }
 }
-function maxAlmanacId(sim: Simulation): number {
-  let max = 0;
-  for (const entry of sim.almanac ?? []) {
-    if (Number.isFinite(entry.id) && entry.id > max) max = entry.id;
-  }
-  return max;
-}
+
 const compactLayout = "(max-width: 820px)";
 const godTools = {
   observe: {
@@ -377,6 +371,7 @@ export default function App() {
     }
   };
   const [photoMode, setPhotoMode] = useState(false);
+  const photoReturnFocusRef = useRef<HTMLElement | null>(null);
   const [soundEnabled, setSoundEnabledState] = useState<boolean>(() =>
     readSoundEnabled(),
   );
@@ -387,14 +382,14 @@ export default function App() {
     readFlag(STREAMER_KEY),
   );
   const timelapseFramesRef = useRef<TimelapseFrame[]>([]);
-  const autoFocusSeenRef = useRef(0);
-  const autoFocusInitRef = useRef(false);
-  if (!autoFocusInitRef.current) {
-    autoFocusInitRef.current = true;
-    autoFocusSeenRef.current = maxAlmanacId(sim);
-  }
+  const autoFocusSimRef = useRef<Simulation | null>(null);
+  const autoFocusLastEntryRef = useRef<AlmanacEntry | null>(null);
+  const autoFocusPendingRef = useRef<{
+    entry: AlmanacEntry;
+    since: number;
+  } | null>(null);
   const autoFocusLastAtRef = useRef(0);
-  const autoFocusFocusedIdRef = useRef<number | null>(null);
+  const autoFocusTimerRef = useRef<number | null>(null);
   const changeSound = (on: boolean) => {
     setSoundEnabledState(on);
     persistSoundEnabled(on);
@@ -869,7 +864,7 @@ export default function App() {
       if (modal || sheetOpen || e.defaultPrevented) return;
       if (e.key === "Escape") {
         if (photoMode) {
-          setPhotoMode(false);
+          exitPhotoMode();
           return;
         }
         if (mapMenu) setMapMenu(null);
@@ -880,6 +875,9 @@ export default function App() {
         else if (tool !== "observe") setTool("observe");
         return;
       }
+      // Photo mode is a clean viewfinder: Escape is the only shortcut that
+      // still acts here; map keys (/, +/-, 1–5, Space, Home) are ignored.
+      if (photoMode) return;
       if (
         mapMenu ||
         toolsOpen ||
@@ -907,8 +905,28 @@ export default function App() {
         zoomCamera(e.key === "-" ? -1 : 1);
       }
     };
+    // The atlas renderer listens for 1–5 / Home on window bubble; swallow
+    // those keys in capture phase while photo mode is active.
+    const photoKeyGuard = (e: KeyboardEvent) => {
+      if (!photoMode) return;
+      if (e.key === "Escape" || e.key === "Tab") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "F5" || e.key === "F11" || e.key === "F12") return;
+      if (
+        (e.key === "Enter" || e.key === " ") &&
+        e.target instanceof HTMLElement &&
+        e.target.closest(".obs-photo-overlay button")
+      )
+        return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
     window.addEventListener("keydown", fn);
-    return () => window.removeEventListener("keydown", fn);
+    window.addEventListener("keydown", photoKeyGuard, true);
+    return () => {
+      window.removeEventListener("keydown", fn);
+      window.removeEventListener("keydown", photoKeyGuard, true);
+    };
   }, [modal, sheetOpen, mapMenu, toolsOpen, shipViewId, view, tool, photoMode]);
   const force = () => {
     dirtyRef.current = true;
@@ -988,10 +1006,17 @@ export default function App() {
     setMobileInspector(false);
     setModal(null);
     setPhotoMode(false);
+    photoReturnFocusRef.current = null;
     timelapseFramesRef.current = [];
-    autoFocusSeenRef.current = maxAlmanacId(next);
+    autoFocusSimRef.current = next;
+    autoFocusLastEntryRef.current =
+      next.almanac?.[next.almanac.length - 1] ?? null;
+    autoFocusPendingRef.current = null;
     autoFocusLastAtRef.current = 0;
-    autoFocusFocusedIdRef.current = null;
+    if (autoFocusTimerRef.current !== null) {
+      window.clearTimeout(autoFocusTimerRef.current);
+      autoFocusTimerRef.current = null;
+    }
     cancelPendingAutosave();
     saveGame(next);
     dirtyRef.current = false;
@@ -1056,12 +1081,17 @@ export default function App() {
   useEffect(() => {
     if (!streamerMode) return;
     const onKey = (e: KeyboardEvent) => {
+      // 1–5 only become god nudges on the Galaxy view with no other surface
+      // active; everywhere else they remain the atlas scale shortcuts.
       if (
         e.defaultPrevented ||
         e.repeat ||
-        modal ||
+        view !== "Galaxy" ||
+        modal !== null ||
         sheetOpen ||
         photoMode ||
+        mapMenu !== null ||
+        toolsOpen ||
         e.ctrlKey ||
         e.metaKey ||
         e.altKey
@@ -1089,50 +1119,109 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [streamerMode, modal, sheetOpen, photoMode]);
+  }, [streamerMode, view, modal, sheetOpen, photoMode, mapMenu, toolsOpen]);
 
   // Auto-focus big stories: when enabled and on the Galaxy view, jump to a
   // newly logged importance ≥ 8 almanac entry with a star, at most once every
-  // 15s. The seen id always advances so old entries never retrigger.
+  // 15s. New entries are found relative to the last processed almanac object
+  // (entry ids are not monotonic across log vs structured records), so idle
+  // renders do no array scan. A story blocked only by the cooldown or by the
+  // current view/modal/ship-follow is retried later; it is dropped only when
+  // handled or stale.
   useEffect(() => {
     const entries = sim.almanac ?? [];
-    const seen = autoFocusSeenRef.current;
-    let newest = seen;
-    let candidate: AlmanacEntry | undefined;
-    for (const entry of entries) {
-      if (!Number.isFinite(entry.id) || entry.id <= seen) continue;
-      if (entry.id > newest) newest = entry.id;
-      if (entry.importance >= 8 && entry.starId) {
-        if (
-          !candidate ||
-          entry.importance > candidate.importance ||
-          (entry.importance === candidate.importance && entry.id > candidate.id)
-        )
-          candidate = entry;
+    const lastNow = entries.length ? entries[entries.length - 1] : null;
+    if (autoFocusSimRef.current !== sim) {
+      autoFocusSimRef.current = sim;
+      autoFocusLastEntryRef.current = lastNow;
+      autoFocusPendingRef.current = null;
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+        autoFocusTimerRef.current = null;
       }
-    }
-    if (newest < seen) {
-      // The galaxy was reset to an older almanac id range.
-      autoFocusSeenRef.current = maxAlmanacId(sim);
       return;
     }
-    autoFocusSeenRef.current = newest;
-    if (!candidate) return;
+    if (lastNow !== autoFocusLastEntryRef.current) {
+      const previous = autoFocusLastEntryRef.current;
+      let startIndex = 0;
+      if (previous) {
+        const previousIndex = entries.lastIndexOf(previous);
+        // If the old anchor was pruned away we can't tell which entries are
+        // new; skip this batch rather than jumping to old news.
+        startIndex = previousIndex >= 0 ? previousIndex + 1 : entries.length;
+      }
+      let best: AlmanacEntry | undefined;
+      for (let i = startIndex; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (entry.importance < 8 || !entry.starId) continue;
+        if (!best || entry.importance >= best.importance) best = entry;
+      }
+      autoFocusLastEntryRef.current = lastNow;
+      if (best) {
+        const pending = autoFocusPendingRef.current;
+        if (
+          !pending ||
+          best.importance > pending.entry.importance ||
+          (best.importance === pending.entry.importance &&
+            best.year >= pending.entry.year)
+        ) {
+          autoFocusPendingRef.current = {
+            entry: best,
+            since: pending?.since ?? Date.now(),
+          };
+        }
+      }
+    }
+    const pending = autoFocusPendingRef.current;
+    if (!pending) return;
+    if (!autoFocusStories) {
+      autoFocusPendingRef.current = null;
+      return;
+    }
+    const now = Date.now();
+    if (now - pending.since > 60000) {
+      // Held too long behind another view/cooldown: treat as stale.
+      autoFocusPendingRef.current = null;
+      return;
+    }
     if (
-      !autoFocusStories ||
       view !== "Galaxy" ||
       modal !== null ||
       photoMode ||
-      sheetOpen
+      sheetOpen ||
+      shipViewId ||
+      viewedShip ||
+      followId
     )
       return;
-    if (autoFocusFocusedIdRef.current === candidate.id) return;
-    const now = Date.now();
-    if (now - autoFocusLastAtRef.current < AUTO_FOCUS_COOLDOWN_MS) return;
+    const remaining =
+      AUTO_FOCUS_COOLDOWN_MS - (now - autoFocusLastAtRef.current);
+    if (remaining > 0) {
+      if (autoFocusTimerRef.current === null) {
+        autoFocusTimerRef.current = window.setTimeout(() => {
+          autoFocusTimerRef.current = null;
+          render((n) => n + 1);
+        }, remaining + 40);
+      }
+      return;
+    }
+    if (autoFocusTimerRef.current !== null) {
+      window.clearTimeout(autoFocusTimerRef.current);
+      autoFocusTimerRef.current = null;
+    }
+    autoFocusPendingRef.current = null;
     autoFocusLastAtRef.current = now;
-    autoFocusFocusedIdRef.current = candidate.id;
-    observeSystem(candidate.starId!);
+    observeSystem(pending.entry.starId!);
   });
+  useEffect(
+    () => () => {
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+        autoFocusTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   function trackShip(ship: Ship) {
     follow(
@@ -1151,6 +1240,13 @@ export default function App() {
     setView(next);
   }
   function enterPhotoMode() {
+    const active = document.activeElement;
+    photoReturnFocusRef.current =
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active.isConnected
+        ? active
+        : null;
     setModal(null);
     setMapMenu(null);
     setToolsOpen(false);
@@ -1158,6 +1254,23 @@ export default function App() {
     setTool("observe");
     if (view !== "Galaxy") switchView("Galaxy");
     setPhotoMode(true);
+  }
+  function exitPhotoMode() {
+    setPhotoMode(false);
+    const target = photoReturnFocusRef.current;
+    photoReturnFocusRef.current = null;
+    requestAnimationFrame(() => {
+      if (target && target.isConnected && target.getClientRects().length) {
+        target.focus({ preventScroll: true });
+        return;
+      }
+      focusAtlasHeading();
+      const fallback =
+        document.querySelector<HTMLElement>(
+          ".obs-map .obs-utilities button[aria-label='Photo mode']",
+        ) ?? document.querySelector<HTMLElement>(".obs-settings");
+      fallback?.focus({ preventScroll: true });
+    });
   }
 
   const detailLabel = viewedShip
@@ -1585,12 +1698,12 @@ export default function App() {
         <PhotoModeOverlay
           sim={sim}
           championId={championId}
-          onExit={() => setPhotoMode(false)}
+          onExit={exitPhotoMode}
         />
       )}
       <BattleDispatch
         sim={sim}
-        active={!photoMode && !modal}
+        active={view === "Galaxy" && !photoMode && !modal}
         soundEnabled={soundEnabled}
         resetKey={focusKey}
         onLocateStar={observeSystem}
@@ -1719,7 +1832,9 @@ export default function App() {
                   <dt>
                     <kbd>1–5</kbd>
                   </dt>
-                  <dd>Choose atlas scale</dd>
+                  <dd>
+                    Choose atlas scale — or god nudges while Streamer mode is on
+                  </dd>
                 </div>
                 <div>
                   <dt>

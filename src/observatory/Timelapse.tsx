@@ -82,6 +82,8 @@ export default function Timelapse({
   const stopTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const canRetryClipRef = useRef(false);
+  const manualStopRef = useRef(false);
+  const revokeTimersRef = useRef<Set<number>>(new Set());
 
   const maxIndex = Math.max(0, frames.length - 1);
   const clampedIndex = Math.min(Math.max(0, index), maxIndex);
@@ -392,10 +394,14 @@ export default function Timelapse({
     return () => cancelAnimationFrame(raf);
   }, [playing, speed]);
 
-  // Cancel any recording and timers when the modal closes/unmounts.
+  // Cancel any recording, tracks and timers when the modal closes/unmounts.
   useEffect(
     () => () => {
       finishRecordingRef.current(true);
+      for (const timer of revokeTimersRef.current) {
+        window.clearTimeout(timer);
+      }
+      revokeTimersRef.current.clear();
     },
     [],
   );
@@ -413,7 +419,10 @@ export default function Timelapse({
     if (!support.ok || !hasFrames || recordingRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (!isRetry) canRetryClipRef.current = true;
+    if (!isRetry) {
+      canRetryClipRef.current = true;
+      manualStopRef.current = false;
+    }
     setClipNote("");
     let stream: MediaStream;
     try {
@@ -450,8 +459,42 @@ export default function Timelapse({
     recorderRef.current = recorder;
     const clipSeed = simRef.current.seed;
     const clipYear = Math.floor(simRef.current.year);
+    // Use the recorder's negotiated MIME when available (support.mime can be
+    // null when the browser only accepts its default container).
+    const clipMime = recorder.mimeType || support.mime || "video/webm";
+    const clipExtension = /mp4/i.test(clipMime) ? "mp4" : "webm";
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) chunksRef.current.push(event.data);
+    };
+    recorder.onerror = () => {
+      if (stopTimerRef.current !== null) {
+        window.clearTimeout(stopTimerRef.current);
+        stopTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      try {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.onerror = null;
+      } catch {
+        /* ignore */
+      }
+      try {
+        stream.getTracks().forEach((track) => track.stop());
+      } catch {
+        /* ignore */
+      }
+      if (streamRef.current === stream) streamRef.current = null;
+      if (recorderRef.current === recorder) recorderRef.current = null;
+      chunksRef.current = [];
+      recordingRef.current = false;
+      canRetryClipRef.current = false;
+      setRecording(false);
+      setPlaying(false);
+      setClipNote("Clip recording failed in this browser.");
     };
     recorder.onstop = () => {
       const chunks = chunksRef.current;
@@ -466,6 +509,11 @@ export default function Timelapse({
       recordingRef.current = false;
       setRecording(false);
       if (!chunks.length) {
+        if (manualStopRef.current) {
+          // Deliberately stopped before the first frame: never auto-retry.
+          setClipNote("Clip stopped before any frames were captured.");
+          return;
+        }
         // Some software/headless encoders fail the very first pass after
         // warm-up; retry once automatically before showing a plain note.
         if (!isRetry && canRetryClipRef.current) {
@@ -486,17 +534,21 @@ export default function Timelapse({
       }
       canRetryClipRef.current = false;
       try {
-        const type = support.mime || "video/webm";
+        const type = clipMime;
         const blob = new Blob(chunks, { type });
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = url;
-        link.download = `epoch-timelapse-${clipSeed}-${clipYear}.webm`;
+        link.download = `epoch-timelapse-${clipSeed}-${clipYear}.${clipExtension}`;
         link.style.display = "none";
         document.body.appendChild(link);
         link.click();
         link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        const revokeTimer = window.setTimeout(() => {
+          revokeTimersRef.current.delete(revokeTimer);
+          URL.revokeObjectURL(url);
+        }, 4000);
+        revokeTimersRef.current.add(revokeTimer);
       } catch {
         setClipNote("Could not save the timelapse clip.");
       }
@@ -525,8 +577,9 @@ export default function Timelapse({
     <div className="obs-timelapse">
       <h2>Timelapse studio</h2>
       <p className="modal-lead">
-        Watch borders redraw across the centuries. A snapshot is saved every 5
-        years while the galaxy runs.
+        Watch borders redraw across the centuries. Snapshots are saved about
+        every 5 years while the galaxy runs — at high speed the timelapse
+        samples the latest frame of each burst.
       </p>
       {!hasFrames ? (
         <div className="obs-timelapse-empty" role="status">
@@ -593,13 +646,14 @@ export default function Timelapse({
               disabled={!support.ok || (!recording && !hasFrames)}
               onClick={() => {
                 if (recording) {
+                  manualStopRef.current = true;
                   setPlaying(false);
                   finishRecordingRef.current(false);
                 } else startRecording();
               }}
               title={
                 support.ok
-                  ? "Record the timelapse from the first frame and download a .webm clip"
+                  ? `Record the timelapse from the first frame and download a ${/mp4/i.test(support.mime ?? "") ? ".mp4" : support.mime ? ".webm" : "video"} clip`
                   : "Clip recording is not supported in this browser"
               }
             >
@@ -608,7 +662,11 @@ export default function Timelapse({
               ) : (
                 <Download size={15} aria-hidden="true" />
               )}
-              {recording ? "Stop & save clip" : "Record clip (.webm)"}
+              {recording
+                ? "Stop & save clip"
+                : support.mime
+                  ? `Record clip (.${/mp4/i.test(support.mime) ? "mp4" : "webm"})`
+                  : "Record clip"}
             </button>
           </div>
           <label className="obs-timelapse-scrub">

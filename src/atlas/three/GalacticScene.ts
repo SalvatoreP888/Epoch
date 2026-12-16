@@ -172,6 +172,8 @@ export class GalacticScene {
   private readonly regionList: TerritoryGroup[] = [];
   private readonly bestByOwner = new Map<number, TerritoryGroup>();
   private readonly previousEvents = new Map<number, number>();
+  private lastSim: Simulation | undefined;
+  private readonly frontlineParts: string[] = [];
   private frontlineCache: Array<[Star, Star]> = [];
   private frontlineSignature = "";
   private frontlineSim: Simulation | undefined;
@@ -504,7 +506,8 @@ export class GalacticScene {
    * inputs to `frontlinePairs`, so they are no longer part of the signature.
    */
   private frontlinesFor(sim: Simulation): Array<[Star, Star]> {
-    const parts: string[] = [];
+    const parts = this.frontlineParts;
+    parts.length = 0;
     for (const star of sim.stars)
       if (star.owner >= 0 && !star.destroyed) parts.push(`${star.id}:${star.owner}`);
     parts.push("#war");
@@ -562,7 +565,7 @@ export class GalacticScene {
       const length = Math.hypot(dx, dz) || 1;
       const px = (-dz / length) * pad;
       const pz = (dx / length) * pad;
-      const phase = phaseFor(a.id + b.id);
+      const phase = this.phaseOf(a.id + b.id);
       if (!this.routes.isFull) {
         for (const offset of offsets) {
           if (this.routes.isFull) break;
@@ -847,6 +850,22 @@ export class GalacticScene {
   update(frame: ChartFrame): Contact[] {
     const { sim, span, band, width, height, center } = frame;
     const wide = band === "galaxy";
+    if (sim !== this.lastSim) {
+      // New epoch / loaded simulation: drop per-sim caches so event ids,
+      // story pulses, phases and fronts can't leak across galaxies.
+      this.lastSim = sim;
+      this.previousEvents.clear();
+      this.phases.clear();
+      this.storyPulses.length = 0;
+      this.storySim = undefined;
+      this.storyLength = -1;
+      this.storyFirstId = -1;
+      this.storyLastId = -1;
+      this.storyYear = NaN;
+      this.frontlineSignature = "";
+      this.frontlineSim = undefined;
+      this.frontlineCache = [];
+    }
     if (this.phases.size > 512) this.phases.clear();
     this.updateStarlight(frame);
     this.catalog.update(

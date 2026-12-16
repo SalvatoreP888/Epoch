@@ -427,12 +427,18 @@ export default function BattleDispatch({
               key={toast.key}
               className="obs-dispatch-toast"
               data-tier={toast.tier}
+              data-has-action={toast.event.starId ? "true" : "false"}
             >
               <header className="obs-dispatch-head">
                 <span className="obs-dispatch-tier">
                   <Icon size={13} aria-hidden="true" />
                   {meta.label}
                 </span>
+                <p className="obs-dispatch-kicker">
+                  {eventKicker(toast.event)} · Year{" "}
+                  {Math.floor(toast.event.year)}
+                  {star ? ` · ${star.name}` : ""}
+                </p>
                 <button
                   type="button"
                   className="obs-dispatch-close"
@@ -442,11 +448,6 @@ export default function BattleDispatch({
                   <X size={13} aria-hidden="true" />
                 </button>
               </header>
-              <p className="obs-dispatch-kicker">
-                {eventKicker(toast.event)} · Year{" "}
-                {Math.floor(toast.event.year)}
-                {star ? ` · ${star.name}` : ""}
-              </p>
               <p className="obs-dispatch-message">
                 {truncateHeadline(toast.event.message, 110)}
               </p>

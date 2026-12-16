@@ -33,11 +33,13 @@ function SiteCard({
   const chapterIndex = Math.max(0, site.chapter);
   const finished = !active;
   const lost = finished && isLostOutcome(site.outcome);
-  const pct = finished
-    ? 100
-    : Math.round((Math.min(chapters, chapterIndex) / chapters) * 100);
+  const chapterDone = Math.min(chapters, chapterIndex);
+  // Finished/lost sites keep their real chapter progress instead of jumping
+  // to 100%: a story cut short shows a partial bar.
+  const pct = Math.round((chapterDone / chapters) * 100);
+  const complete = chapterDone >= chapters;
   const progressLabel = finished
-    ? site.chapter >= chapters
+    ? complete
       ? `All ${chapters} chapters uncovered`
       : "Story cut short"
     : `Chapter ${Math.min(chapters, chapterIndex + 1)} of ${chapters}`;

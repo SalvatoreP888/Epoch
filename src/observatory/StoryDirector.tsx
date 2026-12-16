@@ -71,7 +71,7 @@ export default function StoryDirector({
             <ShieldCheck size={15} aria-hidden="true" />
           )}
           <span>
-            <b>{crisis.kind}</b>
+            <b>{crisis.kind}</b>{" "}
             {crisis.active
               ? "The galaxy is under threat"
               : crisis.defeatedYear !== undefined
