@@ -319,6 +319,12 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
   assert.equal(relation.status, "war", "war persists at the second battle — no timer truce");
   assert.ok(relation.battles >= 2, `battles=${relation.battles}`);
   assert.ok(sim.year - warSince >= 20);
+  // Homefront's negotiated armistice (cumulative war wear, covered in
+  // homefront.test.ts) would end this calendar-old war here and pre-empt the
+  // drained-Ashen exhaustion armistice below. Hold both sides' war support high
+  // so this test still isolates the old war-review exhaustion path.
+  sim.factions[terran.owner].warSupport = 95;
+  sim.factions[ashen.owner].warSupport = 95;
   tick(sim, 4, observer);
   assert.equal(relation.status, "war", "war persists past the second battle — no timer truce");
 
