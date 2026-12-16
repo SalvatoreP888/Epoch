@@ -10,6 +10,7 @@ import {
 } from "../StellarPopulations";
 import { surveySourcesInView } from "../SurveyCatalog";
 import { relationLinks, WAR_COLOR } from "../relationLinks";
+import { storiesForMap } from "../../story";
 import {
   Dots,
   Fills,
@@ -145,6 +146,13 @@ export class GalacticScene {
   private readonly xyz = new THREE.Vector3();
   private readonly scratch = new THREE.Vector3();
   private readonly centroid = new THREE.Vector3();
+  private readonly arrowOrigin = new THREE.Vector3();
+  private readonly arrowTip = new THREE.Vector3();
+  private readonly arrowPrev = new THREE.Vector3();
+  private readonly arrowStart = new THREE.Vector3();
+  private readonly arrowEnd = new THREE.Vector3();
+  private readonly beadPosition = new THREE.Vector3();
+  private readonly phases = new Map<string, number>();
   private readonly relationCache = new WeakMap<FactionRelation, RelationLinkCache>();
   private readonly territoryPointPool: THREE.Vector3[] = [];
   private readonly territoryGroupPool: TerritoryGroup[] = [];
@@ -230,6 +238,16 @@ export class GalacticScene {
       this.colors.set(color, ink);
     }
     return ink;
+  }
+
+  /** Cached `phaseFor` for stable ids (stars, ships) so pulses aren't re-hashed every frame. */
+  private phaseOf(id: string) {
+    let phase = this.phases.get(id);
+    if (phase === undefined) {
+      phase = phaseFor(id);
+      this.phases.set(id, phase);
+    }
+    return phase;
   }
 
   private onScreen(point: THREE.Vector3, frame: ChartFrame) {
@@ -527,14 +545,13 @@ export class GalacticScene {
       const px = (-dz / length) * pad;
       const pz = (dx / length) * pad;
       const phase = phaseFor(a.id + b.id);
-      const pulse = diplomacy
-        ? 0.78 + 0.22 * Math.sin(frame.motion * 2.4 + phase)
-        : 0.9 + 0.1 * Math.sin(frame.motion * 1.6 + phase);
       if (!this.routes.isFull) {
         for (const offset of offsets) {
+          if (this.routes.isFull) break;
           const ox = px * offset;
           const oz = pz * offset;
           for (let step = 0; step < segments; step++) {
+            if (this.routes.isFull) break;
             const t0 = step / segments;
             const t1 = (step + 1) / segments;
             start.set(
@@ -547,8 +564,12 @@ export class GalacticScene {
               from.y + (to.y - from.y) * t1,
               from.z + dz * t1 + oz,
             );
+            // Per-segment shimmer: a brightness wave runs along each front
+            // instead of the whole line breathing in lockstep.
+            const shimmer =
+              0.72 + 0.28 * Math.sin(frame.motion * 2.6 + phase + step * 0.5);
             const dash = step % 2 === 0 ? 1 : 0.45;
-            this.routes.add(start, end, ink, baseLight * pulse * dash);
+            this.routes.add(start, end, ink, baseLight * dash * shimmer);
           }
         }
       }
@@ -579,10 +600,198 @@ export class GalacticScene {
       if (!invasion || star.destroyed) continue;
       const position = this.positions.get(star.id);
       if (!position || !this.onScreen(position, frame)) continue;
-      const flicker = 0.72 + 0.28 * Math.sin(frame.motion * 3.2 + phaseFor(star.id));
-      const size = clamp(14 + Math.sqrt(Math.max(0, invasion.troops)) * 42, 14, 40);
+      const flicker = Math.max(
+        0,
+        0.55 + 0.35 * Math.sin(frame.motion * 5 + this.phaseOf(star.id)),
+      );
+      const size = clamp(
+        12 + Math.sqrt(Math.max(0, invasion.troops)) * 5,
+        14,
+        34,
+      );
       this.markers.add(position, ink, size, flicker, 1);
-      this.markers.add(position, ink, size * 0.62, flicker * 0.55, 0);
+      this.markers.add(position, ink, size * 0.55, flicker * 0.5, 0);
+    }
+  }
+
+  /**
+   * Dashed offensive arrows from the attacker's nearest owned system to each
+   * invaded system. Only on the political and diplomacy layers; capped at 12
+   * arrows and skipped once the shared route buffer is full. All vectors are
+   * class scratch fields so the pass adds no per-frame allocations.
+   */
+  private addInvasionArrows(frame: ChartFrame) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    const { sim, span, width, height, band } = frame;
+    // One CSS pixel in world units at the chart centre (fov 44°, aspect clamp 1.56).
+    const worldPerPixel =
+      span / LIGHT_YEARS_PER_UNIT / (Math.min(width / height, 1.56) * height);
+    // Minimum on-screen arrow length: neighbouring-system invasions are only
+    // a few world units apart, so their arrow is extended backwards along the
+    // attacker's bearing instead of collapsing into the target's ring.
+    const minLine = worldPerPixel * (band === "galaxy" ? 36 : 64);
+    const headLength = worldPerPixel * 12;
+    let arrows = 0;
+    for (const target of sim.stars) {
+      const invasion = target.invasion;
+      if (!invasion || target.destroyed) continue;
+      if (arrows >= 12) break;
+      const attacker = sim.factions[invasion.factionId];
+      if (!attacker || target.owner === invasion.factionId) continue;
+      const to = this.positions.get(target.id);
+      if (!to) continue;
+      // Nearest owned, undestroyed system of the attacker — usually a short
+      // scan (<=160 stars) and only a handful of invasions exist at once.
+      let from: THREE.Vector3 | undefined;
+      let nearest = Infinity;
+      for (const candidate of sim.stars) {
+        if (
+          candidate.owner !== invasion.factionId ||
+          candidate.destroyed ||
+          candidate.id === target.id
+        )
+          continue;
+        const position = this.positions.get(candidate.id);
+        if (!position) continue;
+        const distance = position.distanceToSquared(to);
+        if (distance > 1e-9 && distance < nearest) {
+          nearest = distance;
+          from = position;
+        }
+      }
+      if (!from) continue;
+      const realLine = Math.sqrt(nearest);
+      let source = from;
+      let line = realLine;
+      if (realLine < minLine) {
+        const scale = minLine / realLine;
+        this.arrowOrigin.set(
+          to.x - (to.x - from.x) * scale,
+          to.y - (to.y - from.y) * scale,
+          to.z - (to.z - from.z) * scale,
+        );
+        source = this.arrowOrigin;
+        line = minLine;
+      }
+      const lift = Math.min(line * 0.22, 44);
+      const ring = clamp(
+        12 + Math.sqrt(Math.max(0, invasion.troops)) * 5,
+        14,
+        34,
+      );
+      // Stop the arrow outside the target's invasion ring, then point an
+      // open arrowhead at the system.
+      const gap = clamp((worldPerPixel * (ring * 0.5 + 7)) / line, 0.04, 0.34);
+      const tEnd = 1 - gap;
+      const dashes = clamp(Math.round(line / worldPerPixel / 9), 6, 24);
+      const phase = this.phaseOf(target.id);
+      const shift = (frame.motion * 0.42 + phase * 0.15) % 1;
+      const light =
+        0.82 + 0.43 * (0.5 + 0.5 * Math.sin(frame.motion * 3.8 + phase));
+      const ink = this.ink(attacker.color);
+      arrows++;
+      if (!this.routes.isFull) {
+        for (let dash = 0; dash < dashes; dash++) {
+          if (this.routes.isFull) break;
+          const t0 = ((dash + shift) / dashes) * tEnd;
+          const t1 = Math.min(tEnd, t0 + (0.6 / dashes) * tEnd);
+          curvePoint(this.arrowStart, source, to, lift, t0);
+          curvePoint(this.arrowEnd, source, to, lift, t1);
+          this.routes.add(this.arrowStart, this.arrowEnd, ink, light);
+        }
+      }
+      const headFraction = clamp(headLength / (line * 1.05), 0.03, 0.18);
+      curvePoint(this.arrowTip, source, to, lift, tEnd);
+      curvePoint(
+        this.arrowPrev,
+        source,
+        to,
+        lift,
+        Math.max(0, tEnd - headFraction),
+      );
+      let dx = this.arrowTip.x - this.arrowPrev.x;
+      let dy = this.arrowTip.y - this.arrowPrev.y;
+      let dz = this.arrowTip.z - this.arrowPrev.z;
+      const span2 = Math.hypot(dx, dy, dz) || 1;
+      dx /= span2;
+      dy /= span2;
+      dz /= span2;
+      let px = -dz;
+      let pz = dx;
+      const pLength = Math.hypot(px, pz) || 1;
+      px /= pLength;
+      pz /= pLength;
+      const headLight = Math.min(1.3, light * 1.2);
+      this.arrowEnd.copy(this.arrowTip);
+      for (let side = 1; side >= -1 && !this.routes.isFull; side -= 2) {
+        this.arrowStart.set(
+          this.arrowTip.x - dx * headLength * 0.95 + px * headLength * 0.5 * side,
+          this.arrowTip.y - dy * headLength * 0.95,
+          this.arrowTip.z - dz * headLength * 0.95 + pz * headLength * 0.5 * side,
+        );
+        this.routes.add(this.arrowStart, this.arrowEnd, ink, headLight);
+      }
+    }
+  }
+
+  /**
+   * Pulsing story rings ("look here") for recent high-importance almanac
+   * entries. storiesForMap is empty in the foundation stub; entries are
+   * filtered to the last 10 sim years, must name a star, and are capped at 6.
+   */
+  private addStoryPulses(frame: ChartFrame) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    const stories = storiesForMap(frame.sim);
+    if (!stories || !stories.length) return;
+    let shown = 0;
+    for (const story of stories) {
+      if (shown >= 6) break;
+      if (!story || !story.starId) continue;
+      const age = frame.sim.year - story.year;
+      if (!(age >= 0 && age <= 10)) continue;
+      const position = this.positions.get(story.starId);
+      if (!position || !this.onScreen(position, frame)) continue;
+      const color =
+        story.kind === "crisis"
+          ? "#ff4030"
+          : story.kind === "conflict"
+            ? "#ff7a3c"
+            : story.kind === "event"
+              ? "#6fe0ff"
+              : story.kind === "leader"
+                ? "#c89bff"
+                : "#ffd36b";
+      const importance = Number.isFinite(story.importance)
+        ? story.importance
+        : 6;
+      const size = clamp(18 + (importance - 6) * 3.5, 18, 32);
+      const alpha =
+        0.35 + 0.45 * (0.5 + 0.5 * Math.sin(frame.motion * 3 + shown));
+      this.markers.add(position, this.ink(color), size, alpha, 1);
+      shown++;
+    }
+  }
+
+  /** Quiet amber ring on occupied systems with high resistance — signals unrest. */
+  private addUnrest(frame: ChartFrame) {
+    if (frame.layer !== "political" && frame.layer !== "diplomacy") return;
+    const ink = this.ink("#ffb347");
+    for (const star of frame.sim.stars) {
+      const occupation = star.occupation;
+      if (!occupation || occupation.resistance < 50 || star.destroyed) continue;
+      const position = this.positions.get(star.id);
+      if (!position || !this.onScreen(position, frame)) continue;
+      const alpha = Math.max(
+        0,
+        0.25 + 0.25 * Math.sin(frame.motion * 4 + this.phaseOf(star.id)),
+      );
+      this.markers.add(
+        position,
+        ink,
+        Math.max(0, 10 + occupation.resistance * 0.12),
+        alpha,
+        1,
+      );
     }
   }
 
@@ -657,6 +866,9 @@ export class GalacticScene {
     this.addRelationLinks(frame, contacts);
     this.addFrontlines(frame, contacts);
     this.addInvasions(frame);
+    this.addInvasionArrows(frame);
+    this.addStoryPulses(frame);
+    this.addUnrest(frame);
 
     if (band === "neighborhood") {
       const radius =
@@ -691,14 +903,14 @@ export class GalacticScene {
       const color = this.ink(sim.factions[ship.owner]?.color ?? "#abc7e2");
       const progress = visibleProgress(ship, sim.remainder);
       const position = crossingPosition(from, to, progress);
-      if (
+      const routeDrawn =
         focused ||
         (frame.layer === "diplomacy"
-          ? ship.trade ||
+          ? Boolean(ship.trade) ||
             ship.kind === "warship" ||
             ship.kind === "troopTransport"
-          : frame.layer !== "resources")
-      ) {
+          : frame.layer !== "resources");
+      if (routeDrawn) {
         const steps = 12;
         routeStart.copy(from);
         for (let i = 1; i <= steps; i++) {
@@ -710,12 +922,13 @@ export class GalacticScene {
             : frame.layer === "logistics"
               ? 0.34
               : 0.17;
+          if (this.routes.isFull) break;
           this.routes.add(routeStart, routeEnd, color, intensity);
           routeStart.copy(routeEnd);
         }
       }
       const visible = this.onScreen(position, frame);
-      if (visible)
+      if (visible) {
         this.markers.add(
           position,
           color,
@@ -723,6 +936,32 @@ export class GalacticScene {
           0.94,
           2,
         );
+        // Supply/convoy beads trailing a freighter or troop transport along
+        // its lane (political + diplomacy only). Two glow dots a hair behind
+        // and ahead of the hull pulse in the owner's colour.
+        if (
+          routeDrawn &&
+          (frame.layer === "political" || frame.layer === "diplomacy") &&
+          (ship.kind === "freighter" || ship.kind === "troopTransport") &&
+          !this.markers.isFull
+        ) {
+          const phase = this.phaseOf(ship.id);
+          const beadSize = wide ? 2.5 : 4.4;
+          for (let bead = 0; bead < 2; bead++) {
+            const t = clamp(
+              progress + (bead === 0 ? -0.015 : 0.015),
+              0,
+              1,
+            );
+            crossingPosition(from, to, t, this.beadPosition);
+            const pulse =
+              0.55 +
+              0.4 *
+                (0.5 + 0.5 * Math.sin(frame.motion * 4.5 + phase + bead * Math.PI));
+            this.markers.add(this.beadPosition, color, beadSize, pulse, 0);
+          }
+        }
+      }
       if (visible || focused)
         contacts.push({
           position,
