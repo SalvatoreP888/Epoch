@@ -82,7 +82,7 @@ import type {
 } from "./atlas/types";
 import { defaultChartInclination } from "./atlas/types";
 import {
-  createSimulation,
+  createNewGalaxy,
   surveySystem,
   tick,
   dispatchShip,
@@ -457,7 +457,12 @@ export default function App() {
   const detailVisible =
     view === "Galaxy" && showDetail && (compact ? sheetOpen : desktopDeck);
   const atlasVisible = view === "Logistics" || detailVisible;
-  if (atlasVisible) atlasCacheRef.current = presentAtlas(sim, selected);
+  if (atlasVisible)
+    atlasCacheRef.current = presentAtlas(
+      sim,
+      selected,
+      visualClockRef.current.extraYears,
+    );
   const atlas = atlasCacheRef.current ?? { sim, star: selected };
   const warRoomVisible = view === "Galaxy" && !viewedShip && tool === "observe";
   const stats =
@@ -1004,7 +1009,7 @@ export default function App() {
       notice("Enter a numerical galaxy seed.");
       return;
     }
-    const next = createSimulation(Math.floor(n));
+    const next = createNewGalaxy(Math.floor(n));
     setSim(next);
     simRef.current = next;
     visualClockRef.current.extraYears = 0;
