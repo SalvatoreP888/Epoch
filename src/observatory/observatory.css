@@ -6162,3 +6162,83 @@
     bottom: 122px;
   }
 }
+
+/* Hyperlane galaxy UI: multi-hop routes, jump fuel and dispatch preview. */
+.fleet-via {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font: 500 11px/1.4 var(--hud);
+}
+.fleet-fuel {
+  display: block;
+  margin-top: 4px;
+  color: #a8c4cf;
+  font: 500 11px/1.4 var(--hud);
+}
+.fleet-fuel.waiting {
+  color: #f0b37a;
+}
+.observatory .obs-dispatch-preview {
+  align-items: flex-start;
+}
+.observatory .obs-dispatch-preview > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #9bb78e;
+}
+.observatory .obs-dispatch-preview > div {
+  min-width: 0;
+}
+.observatory .obs-dispatch-route {
+  font-size: 16px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.observatory .obs-dispatch-preview .obs-dispatch-fuel,
+.observatory .obs-dispatch-preview .obs-dispatch-refuel {
+  display: block;
+  margin-top: 5px;
+  color: #a6b98a;
+  font: 500 11px/1.5 var(--hud);
+}
+.observatory .obs-dispatch-preview .obs-dispatch-refuel {
+  color: #bfdbd1;
+}
+.observatory .obs-dispatch-warning {
+  margin: 6px 0 0;
+  color: #f0b37a;
+  font: 500 12px/1.45 var(--hud);
+}
+.observatory .obs-dispatch-preview[data-ok="false"] {
+  border-color: #7a4a35;
+  background: rgba(240, 179, 122, 0.06);
+}
+.observatory .obs-dispatch-preview[data-ok="false"] > svg {
+  color: #f0b37a;
+}
+.obs-chart-heading p.obs-ship-waypoints {
+  margin-top: 5px;
+  max-width: 62ch;
+  color: #a9c3cf;
+  font: 500 11px/1.5 var(--hud);
+  letter-spacing: 0.02em;
+  text-transform: none;
+  overflow-wrap: anywhere;
+}
+.obs-chart-heading p.obs-ship-fuel {
+  margin-top: 4px;
+  color: #f0b37a;
+  font: 500 11px/1.5 var(--hud);
+  letter-spacing: 0.04em;
+  text-transform: none;
+}
+.atlas-route-via,
+.atlas-route-leg {
+  margin: 2px 0;
+  overflow-wrap: anywhere;
+}
+.atlas-route-leg {
+  color: #a8c1c8;
+  font-family: var(--mono);
+}

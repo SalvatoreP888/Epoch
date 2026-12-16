@@ -26,7 +26,12 @@ import {
   resourceLabels,
   resourceUnits,
 } from "../sim";
-import { getFacilityWorld, getWorlds, type World } from "../worlds";
+import {
+  getFacilityWorld,
+  getWorlds,
+  shipActiveLeg,
+  type World,
+} from "../worlds";
 import { formatPeople, formatPopulation, formatTonnes } from "../persistence";
 import { paintWorldThumbnail } from "./PlanetSurface";
 import type { AtlasLevel, AtlasNavigation, AtlasTarget } from "./types";
@@ -184,12 +189,22 @@ export default function AtlasInspector({
       h.originWorld === world.index ||
       h.destinationWorld === world.index,
   );
-  const fleet = sim.ships.filter(
-    (s) =>
-      (s.origin === star.id && (!planetary || s.originWorld === world.index)) ||
-      (s.destination === star.id &&
-        (!planetary || s.destinationWorld === world.index)),
-  );
+  const fleet = sim.ships.filter((s) => {
+    if (planetary) {
+      return (
+        (s.origin === star.id && s.originWorld === world.index) ||
+        (s.destination === star.id && s.destinationWorld === world.index)
+      );
+    }
+    return (
+      s.origin === star.id ||
+      s.destination === star.id ||
+      (Array.isArray(s.route?.hops) &&
+        s.route.hops.some(
+          (hop) => hop.from === star.id || hop.to === star.id,
+        ))
+    );
+  });
   const sh =
     inspected?.kind === "ship"
       ? sim.ships.find((s) => s.id === inspected.id)
@@ -215,6 +230,16 @@ export default function AtlasInspector({
     : undefined;
   const starName = (id: string) =>
     sim.stars.find((x) => x.id === id)?.name || id;
+  const shipHops =
+    sh && Array.isArray(sh.route?.hops) && sh.route.hops.length > 1
+      ? sh.route.hops
+      : [];
+  const shipLeg = sh ? shipActiveLeg(sh, sh.progress) : null;
+  const shipWaypoints = shipHops.slice(0, -1).map((hop) => starName(hop.to));
+  const shipFuelLabel =
+    sh && sh.fuelCapacity !== undefined && Number.isFinite(sh.fuelCapacity)
+      ? `${Math.round(sh.fuel ?? 0)}/${sh.fuelCapacity} jumps${sh.waitingForFuel ? " · waiting for deuterium" : ""}`
+      : null;
   const facilityName = (id: string) =>
     star.facilities.find((x) => x.id === id)?.name || id;
   const systemName = star.id === "sol" ? "Solar System" : `${star.name} system`;
@@ -399,6 +424,17 @@ export default function AtlasInspector({
                     ? starName(sh.destination)
                     : worlds[h!.destinationWorld]?.name,
                 )}
+                {sh && shipHops.length > 1 && (
+                  <p className="atlas-secondary atlas-route-via">
+                    via {shipWaypoints.join(" → ")}
+                  </p>
+                )}
+                {sh && shipLeg && shipHops.length > 1 && (
+                  <p className="atlas-secondary atlas-route-leg">
+                    Leg {shipLeg.index + 1} of {shipHops.length}:{" "}
+                    {starName(shipLeg.from)} → {starName(shipLeg.to)}
+                  </p>
+                )}
                 {h && (
                   <p className="atlas-secondary">
                     {facilityName(h.origin)} → {facilityName(h.destination)}
@@ -466,6 +502,7 @@ export default function AtlasInspector({
                 {sh &&
                   (sh.troops ?? 0) > 0 &&
                   dataRow("Troops aboard", `${formatPeople(sh.troops!)} troops`)}
+                {sh && shipFuelLabel && dataRow("Fuel", shipFuelLabel)}
                 {sh && !shipViewActive && (
                   <button
                     id="inspect-selected-ship"

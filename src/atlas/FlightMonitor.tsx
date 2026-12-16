@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import type { Simulation, Star } from "../sim";
-import { getWorlds } from "../worlds";
+import { getWorlds, shipActiveLeg } from "../worlds";
 import { eta } from "../observatory/time";
 import { VesselMark } from "./FlightProfile";
 import type { AtlasNavigation, AtlasTarget } from "./types";
@@ -55,7 +55,11 @@ export default function FlightMonitor({
       (s) =>
         nav.level === "galaxy" ||
         s.origin === star.id ||
-        s.destination === star.id,
+        s.destination === star.id ||
+        (Array.isArray(s.route?.hops) &&
+          s.route.hops.some(
+            (hop) => hop.from === star.id || hop.to === star.id,
+          )),
     )
     .map((s) => ({
       id: s.id,
@@ -63,7 +67,7 @@ export default function FlightMonitor({
       title: s.name,
       from: sim.stars.find((a) => a.id === s.origin)?.name,
       to: sim.stars.find((a) => a.id === s.destination)?.name,
-      origin: s.origin,
+      origin: shipActiveLeg(s, s.progress).from || s.origin,
       progress: s.progress,
       duration: s.totalYears,
       color: sim.factions[s.owner]?.color || "#d4a472",
