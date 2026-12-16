@@ -31,6 +31,8 @@ import {
   relationFor,
   relationPairKey,
 } from "./diplomacy";
+import { onOrbitalBattle } from "./story";
+import { onLeaderBattle } from "./leaders";
 
 // The launch itself lives in sim.ts beside launchVessel; re-exported here so
 // war callers (planner, tests) need only this module for troop movement.
@@ -685,15 +687,19 @@ export function garrisonCapFraction(sim: Simulation, faction: Faction, star: Sta
     otherId >= 0
     && otherId !== faction.id
     && relationFor(sim, faction.id, otherId)?.status === "war";
-  return garrisonCapFractionCore(
-    factionMilitarization(sim, faction.id),
-    star,
-    () => nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT),
-    atWarWith,
-    () =>
-      sim.relations.some(
-        (relation) => relation.status === "war" && relation.factions.includes(faction.id),
-      ),
+  return (
+    garrisonCapFractionCore(
+      factionMilitarization(sim, faction.id),
+      star,
+      () => nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT),
+      atWarWith,
+      () =>
+        sim.relations.some(
+          (relation) => relation.status === "war" && relation.factions.includes(faction.id),
+        ),
+    ) *
+    (faction.mods?.garrisonCap ?? 1) *
+    (faction.leaderMods?.garrisonCap ?? 1)
   );
 }
 
@@ -713,12 +719,16 @@ export function garrisonCapFractionWithNeighbours(
   factionAtWar: boolean,
 ): number {
   if (!faction || !star || star.owner < 0) return MOBILIZATION_PEACE_FRACTION;
-  return garrisonCapFractionCore(
-    factionMilitarization(sim, faction.id),
-    star,
-    () => neighbours,
-    atWarWith,
-    () => factionAtWar,
+  return (
+    garrisonCapFractionCore(
+      factionMilitarization(sim, faction.id),
+      star,
+      () => neighbours,
+      atWarWith,
+      () => factionAtWar,
+    ) *
+    (faction.mods?.garrisonCap ?? 1) *
+    (faction.leaderMods?.garrisonCap ?? 1)
   );
 }
 
@@ -1217,9 +1227,15 @@ export function buildWarship(sim: Simulation, star: Star): ActionResult {
 
 /** Tech strength multiplier for a faction's hulls, as in the original single-ship battle. */
 export function warshipTechFactor(sim: Simulation, factionId: number): number {
-  return factionId === 0 && sim.research.completed.includes("kinetic-fleets")
-    ? 2.2
-    : 1.25;
+  const base =
+    factionId === 0 && sim.research.completed.includes("kinetic-fleets")
+      ? 2.2
+      : 1.25;
+  return (
+    base *
+    (sim.factions[factionId]?.mods?.shipStrength ?? 1) *
+    (sim.factions[factionId]?.leaderMods?.shipStrength ?? 1)
+  );
 }
 
 /**
@@ -1416,7 +1432,12 @@ export function resolveOrbitalBattle(
   addMilitarization(sim, attackerFactionId, MILITARIZATION_PER_ORBITAL_BATTLE);
   addMilitarization(sim, target.owner, MILITARIZATION_PER_ORBITAL_BATTLE);
 
-  return {
+  const defenderId = target.owner;
+  const defenderSuppressed =
+    stationedHulls(target) === 0 &&
+    target.defense <= ORBITAL_BLOCKADE_THRESHOLD;
+  const attackerDefeated = attackerHullsLost >= arriving;
+  const result: OrbitalBattleResult = {
     attackerHullsLost,
     defenderHullsLost,
     orbitalDamage,
@@ -1424,6 +1445,26 @@ export function resolveOrbitalBattle(
     defenderSalvageMetal,
     attackerHealthAfter,
   };
+  onOrbitalBattle(sim, target, {
+    attackerId: attackerFactionId,
+    defenderId,
+    attackerHullsLost,
+    defenderHullsLost,
+    orbitalDamage,
+    salvage: attackerSalvageMetal + defenderSalvageMetal,
+    attackerHealthAfter,
+    attackerDefeated,
+    defenderSuppressed,
+  });
+  onLeaderBattle(
+    sim,
+    attackerFactionId,
+    defenderId,
+    defenderSuppressed ||
+      (defenderHullsLost > 0 && stationedHulls(target) === 0),
+    target.id,
+  );
+  return result;
 }
 
 /** Per-call ground-battle outcome (this tick only; whole-siege totals live on `Invasion`). */

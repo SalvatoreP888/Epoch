@@ -155,6 +155,36 @@ const godTools = {
     prompt: "Choose a system for the supernova",
     icon: Zap,
   },
+  omen: {
+    name: "Send omen",
+    description: "Stir militarization and war support",
+    prompt: "Choose a system for an omen",
+    icon: Sparkles,
+  },
+  relic: {
+    name: "Plant relic",
+    description: "Start an archaeology dig",
+    prompt: "Choose a system for a relic",
+    icon: Box,
+  },
+  plague: {
+    name: "Send plague",
+    description: "Reduce population and troops",
+    prompt: "Choose a system for a plague",
+    icon: FlaskConical,
+  },
+  blockade: {
+    name: "Impose blockade",
+    description: "Half port stocks and damage the fleet",
+    prompt: "Choose a system to blockade",
+    icon: Truck,
+  },
+  whisper: {
+    name: "Whisper",
+    description: "Raise ruler stress and push for peace",
+    prompt: "Choose a system for a whisper",
+    icon: Users,
+  },
 } satisfies Record<
   Tool,
   { name: string; description: string; prompt: string; icon: typeof Crosshair }

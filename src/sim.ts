@@ -32,6 +32,48 @@ export {
   GALAXY_DIAMETER_LY,
   GALAXY_RADIUS,
 } from "./galacticSpace";
+import { initIdentity } from "./identity";
+import { initLeaders, onLeaderCapture, reviewLeaders } from "./leaders";
+import {
+  noteEvent,
+  onCapture,
+  onFactionFounded,
+  onRelationChange,
+  onWorldConsumed,
+} from "./story";
+import { reviewEvents } from "./events";
+import { occupationOutputFactor, reviewHomeFront } from "./homefront";
+import { reviewCrisis } from "./crisis";
+import { applyNudge, type NudgeKind } from "./nudges";
+import type {
+  AlmanacEntry,
+  BattleRecord,
+  CrisisState,
+  FactionIdentity,
+  HomeFrontMeta,
+  IdentityModifiers,
+  Leader,
+  LeaderMods,
+  Occupation,
+  SimApi,
+  Site,
+  WarRecord,
+} from "./simApi";
+export type {
+  AlmanacEntry,
+  BattleRecord,
+  CrisisState,
+  FactionIdentity,
+  HomeFrontMeta,
+  IdentityModifiers,
+  Leader,
+  LeaderMods,
+  LeaderRole,
+  Occupation,
+  SimApi,
+  Site,
+  WarRecord,
+} from "./simApi";
 import {
   getWorlds,
   getFacilityWorld,
@@ -160,7 +202,16 @@ export interface TerranTechFlags {
 }
 export type FacilityKind = "mine" | "refinery" | "farm" | "port" | "lab";
 export type ShipKind = "freighter" | "colony" | "warship" | "troopTransport";
-export type Intervention = "seed" | "independence" | "enrich" | "supernova";
+export type Intervention =
+  | "seed"
+  | "independence"
+  | "enrich"
+  | "supernova"
+  | "omen"
+  | "relic"
+  | "plague"
+  | "blockade"
+  | "whisper";
 export type EventType =
   | "logistics"
   | "diplomacy"
@@ -169,7 +220,10 @@ export type EventType =
   | "conflict"
   | "research"
   | "god"
-  | "system";
+  | "system"
+  | "leader"
+  | "event"
+  | "crisis";
 export interface Facility {
   id: string;
   kind: FacilityKind;
@@ -258,6 +312,12 @@ export interface Star {
   worlds: World[];
   receipts: CargoReceipt[];
   settlement?: { factionId: number; originId: string; event: SimEvent };
+  /** Occupation state on a captured world; absent on normally held systems. */
+  occupation?: Occupation;
+  /** Named-fleet battle honors awarded to this system's defenders. */
+  fleetHonors?: string[];
+  /** 0..100 fleet experience level accumulated from battles. */
+  fleetVeterancy?: number;
 }
 export interface Faction {
   id: number;
@@ -271,6 +331,16 @@ export interface Faction {
   lineage: "human" | "alien";
   drive?: number;
   founding?: { parentId?: number; event: SimEvent };
+  /** Empire identity card (origin, civics, traits, doctrine, tech deck). */
+  identity?: FactionIdentity;
+  /** Multiplicative identity/doctrine modifiers; all 1 = neutral. */
+  mods?: IdentityModifiers;
+  /** Multiplicative leader modifiers; all 1 = neutral. */
+  leaderMods?: LeaderMods;
+  /** 0..100 public support for war; 60 is the neutral default. */
+  warSupport?: number;
+  /** Snapshot the home-front module carries between two-year reviews. */
+  homeFront?: HomeFrontMeta;
 }
 export interface Ship {
   id: string;
@@ -341,6 +411,14 @@ export interface Simulation {
   nextAutonomy: number;
   /** Year of the next two-year war review (mobilization, invasions, supply, war termination/reignition). */
   nextWarReview: number;
+  almanac: AlmanacEntry[];
+  leaders: Leader[];
+  sites: Site[];
+  wars: WarRecord[];
+  battles: BattleRecord[];
+  era: number;
+  nextSeasonYear: number;
+  crisis?: CrisisState;
 }
 export interface ActionResult {
   ok: boolean;
@@ -475,6 +553,8 @@ function log(
   };
   sim.events.unshift(event);
   if (sim.events.length > 120) sim.events.length = 120;
+  // Story hook: noteEvent must never call api.log (it runs inside log).
+  noteEvent(sim, event);
   return event;
 }
 function facilities(id: string, developed = false): Facility[] {
@@ -995,6 +1075,7 @@ export function createSimulation(seed = 7): Simulation {
         disposition: "Expansionist",
         militarization: dispositionMilitarizationFloor("Expansionist"),
         lineage: "human",
+        homeFront: { battles: 0, systems: 0 },
       },
     ],
     relations: [],
@@ -1015,7 +1096,17 @@ export function createSimulation(seed = 7): Simulation {
     remainder: 0,
     nextAutonomy: 2212,
     nextWarReview: 2202,
+    almanac: [],
+    leaders: [],
+    sites: [],
+    wars: [],
+    battles: [],
+    era: 0,
+    nextSeasonYear: 2360,
   };
+  initIdentity(sim, sim.factions[0]);
+  initLeaders(sim, sim.factions[0]);
+  sim.factions[0].warSupport ??= 60;
   const names = [
     "Sol",
     "Arcturus",
@@ -1256,6 +1347,7 @@ function changeRelation(
   starId?: string,
   shipId?: string,
 ) {
+  const previous = relation.status;
   relation.status = status;
   relation.sinceYear = sim.year;
   if (status === "war") {
@@ -1282,6 +1374,7 @@ function changeRelation(
     starId,
     shipId,
   );
+  onRelationChange(sim, relation, previous, status);
 }
 
 function launchVessel(
@@ -2217,7 +2310,9 @@ function simulateWorld(
       dt *
       boost *
       (terran && flags["deep-core"] ? 1.6 : 1) *
-      mining.rates.multiplier,
+      mining.rates.multiplier *
+      (sim.factions[star.owner]?.mods?.mineOutput ?? 1) *
+      occupationOutputFactor(star),
   );
   mine.reserves = (mine.reserves || 0) - ore;
   produce(sim, mine.inventory, "ore", ore);
@@ -2265,6 +2360,7 @@ function simulateWorld(
             `${star.name}'s ${world.name} has been broken down for materials.`,
             star.id,
           );
+          onWorldConsumed(sim, star, world.name);
         }
       }
     }
@@ -2296,7 +2392,11 @@ function simulateWorld(
   // Galaxy-depth Task 1 workforce factor lives inside farmFoodRatePerYear
   // (from CURRENT population), so the saturation capacity below
   // (farmFoodProduced/dt) uses the boosted rate Task 9 surplus logic expects.
-  const farmFoodProduced = farmFoodRatePerYear(sim, star, farm, flags) * dt;
+  const farmFoodProduced =
+    farmFoodRatePerYear(sim, star, farm, flags) *
+    dt *
+    (sim.factions[star.owner]?.mods?.farmOutput ?? 1) *
+    occupationOutputFactor(star);
   produce(sim, farm.inventory, "food", farmFoodProduced);
   const closedCycleFactor = terran && flags["closed-cycle"] ? 0.7 : 1;
   const foodNeeded = civilianFoodNeedPerYear(sim, star, flags) * dt;
@@ -2324,8 +2424,9 @@ function simulateWorld(
   // Galaxy-depth Task 1: adequate food grows 0.008/yr (was 0.003, Task 2
   // scale-up from +0.0007); starvation still falls 0.003/yr (was -0.006);
   // the posthuman x2 is unchanged. Saturation multiplies the new rate.
+  const growthMod = sim.factions[star.owner]?.mods?.growth ?? 1;
   star.population *= Math.exp(
-    (adequate ? 0.008 * saturationFactor : -0.003) *
+    (adequate ? 0.008 * saturationFactor * growthMod : -0.003) *
       dt *
       (terran && flags["posthuman"] ? 2 : 1),
   );
@@ -2441,7 +2542,9 @@ function simulateWorld(
       const aboveFloor = Math.max(0, metalNow - COLONY_METAL_FLOOR);
       const wantedPoints = Math.min(
         FORTIFICATION_CAP - current,
-        FORTIFICATION_BUILD_PER_YEAR * dt,
+        FORTIFICATION_BUILD_PER_YEAR *
+          dt *
+          (sim.factions[star.owner]?.mods?.fortBuild ?? 1),
       );
       const paid = consume(
         sim,
@@ -3413,15 +3516,31 @@ const charters = [
   { title: "Assembly", disposition: "Cooperative" },
 ] as const;
 
-function foundCivilization(sim: Simulation, star: Star, parent?: Faction, intervention = false) {
+type FoundCivilizationOptions = {
+  kind?: "independence" | "revolt" | "crisis" | "seed";
+  name?: string;
+  description?: string;
+  drive?: number;
+  color?: string;
+  lineage?: "human" | "alien";
+  disposition?: string;
+};
+
+function foundCivilization(
+  sim: Simulation,
+  star: Star,
+  parent?: Faction,
+  intervention = false,
+  options: FoundCivilizationOptions = {},
+) {
   const id = sim.factions.length;
   const charter = charters[Math.floor(rnd(sim) * charters.length)];
   const alienNames = ["Ithari", "Nacrean", "Ossari", "Khelt", "Uruun", "Vellari", "Tavren", "Iskari", "Sevrin"];
   const people = parent ? star.name : alienNames[Math.floor(rnd(sim) * alienNames.length)];
   const title = `${people} ${charter.title}`;
-  const name = sim.factions.some((faction) => faction.name === title)
+  const name = options.name ?? (sim.factions.some((faction) => faction.name === title)
     ? `${people} ${star.name} ${charter.title}`
-    : title;
+    : title);
   const age = star.settlement && Math.floor(sim.year - star.settlement.event.year);
   const message = parent
     ? intervention
@@ -3430,27 +3549,33 @@ function foundCivilization(sim: Simulation, star: Star, parent?: Faction, interv
     : `An intervention founded the ${name}, an alien empire with its first inhabited worlds in ${star.name}.`;
   const event = log(sim, intervention || !parent ? "god" : "founding", message, star.id, "settlement");
   const hue = (164 + 137.508 * id + Math.floor(rnd(sim) * 15)) % 360;
+  const disposition = options.disposition ?? charter.disposition;
   const faction: Faction = {
     id,
     name,
-    color: `hsl(${hue.toFixed(1)}, 52%, 69%)`,
-    description: parent
+    color: options.color ?? `hsl(${hue.toFixed(1)}, 52%, 69%)`,
+    description: options.description ?? (parent
       ? `An independent civilization founded by the settlers of ${star.name}.`
-      : `An alien civilization whose first orbital port opened in ${star.name}.`,
+      : `An alien civilization whose first orbital port opened in ${star.name}.`),
     home: star.id,
-    disposition: charter.disposition,
-    militarization: dispositionMilitarizationFloor(charter.disposition),
-    lineage: parent?.lineage ?? "alien",
-    drive: parent ? shipSpeed(sim, parent.id) : 120,
+    disposition,
+    militarization: dispositionMilitarizationFloor(disposition),
+    lineage: options.lineage ?? parent?.lineage ?? "alien",
+    drive: options.drive ?? (parent ? shipSpeed(sim, parent.id) : 120),
     founding: parent ? { parentId: parent.id, event } : { event },
   };
   for (const other of sim.factions)
     sim.relations.push(newRelation(other.id, id, sim.year));
   sim.factions.push(faction);
+  initIdentity(sim, faction);
+  initLeaders(sim, faction);
+  faction.warSupport ??= 60;
+  faction.homeFront ??= { battles: 0, systems: 0 };
   star.owner = id;
   // The world's existing garrison and hulls stay with the world under its new owner.
   star.troops ??= 0;
   star.warships ??= 0;
+  onFactionFounded(sim, faction, star, parent);
   return faction;
 }
 
@@ -3989,7 +4114,7 @@ export function reviewWar(sim: Simulation) {
       if (
         factionThreatened
         && isFrontierStarWithNeighbours(star, neighboursOf(star))
-        && stationedHulls(star) < STATIONED_WARSHIP_CAP
+        && stationedHulls(star) < STATIONED_WARSHIP_CAP * (faction.mods?.fleetCap ?? 1)
         && site.terminal.inventory.metal + 1e-9 >= WARSHIP_METAL_COST + WARSHIP_BUILD_METAL_RESERVE
         && site.terminal.inventory.fuel + 1e-9 >= WARSHIP_FUEL_COST + WARSHIP_BUILD_FUEL_RESERVE
       )
@@ -4208,6 +4333,7 @@ export function reviewWar(sim: Simulation) {
     spatial,
     nearestForeignDistanceByStar,
   );
+  reviewHomeFront(sim, moduleApi);
 }
 
 function autonomy(sim: Simulation) {
@@ -4247,7 +4373,12 @@ function autonomy(sim: Simulation) {
     const colonies = colonyShipsByOwner.get(faction.id);
     if (
       free.length &&
-      rnd(sim) < (faction.disposition === "Expansionist" ? 0.83 : 0.65) &&
+      rnd(sim) <
+        Math.min(
+          0.95,
+          (faction.disposition === "Expansionist" ? 0.83 : 0.65) *
+            (faction.mods?.expansion ?? 1),
+        ) &&
       (colonies?.count ?? 0) < 4
     ) {
       const settlers = passengersFor(sim, faction.id, "colony");
@@ -4287,7 +4418,16 @@ function autonomy(sim: Simulation) {
       );
       dispatchShip(sim, origin.id, destination.id, "freighter");
     }
-    if (rnd(sim) < (faction.disposition === "Militarist" ? 0.55 : 0.18)) {
+    const dispatchChance = Math.min(
+      0.95,
+      Math.max(
+        0,
+        (faction.disposition === "Militarist" ? 0.55 : 0.18) *
+          (faction.mods?.aggression ?? 1) *
+          (faction.leaderMods?.aggression ?? 1),
+      ),
+    );
+    if (rnd(sim) < dispatchChance) {
       const ready =
         ports.get(faction.id)?.filter((site) => readyWarship(sim, site)) ?? [];
       // War-enemy ports from the index adjacency (live statuses, so wars
@@ -4309,6 +4449,9 @@ function autonomy(sim: Simulation) {
         );
     }
   }
+  reviewLeaders(sim, moduleApi);
+  reviewEvents(sim, moduleApi);
+  reviewCrisis(sim, moduleApi);
 }
 interface TickOptions {
   autoPropulsion?: boolean;
@@ -4403,6 +4546,23 @@ export function tick(
           star.id,
           "engagement",
         );
+        onCapture(sim, star, ownerBefore, star.owner, {
+          invaderLoss: (siegeBefore?.casualtiesTaken ?? 0) + summary.invaderLoss,
+          defenderLoss: (siegeBefore?.defenderLossesDealt ?? 0) + summary.defenderLoss,
+          collateral: (siegeBefore?.collateralTaken ?? 0) + summary.collateral,
+          salvageMetal: (siegeBefore?.salvageRecovered ?? 0) + summary.salvageMetal,
+          siegeYears,
+        });
+        onLeaderCapture(sim, star.owner, ownerBefore, star.id);
+        if (!star.destroyed)
+          star.occupation = {
+            by: star.owner,
+            since: sim.year,
+            resistance: 35,
+            compliance: 10,
+            policy: "lenient",
+            formerOwner: ownerBefore,
+          };
       }
     }
     let completed: Ship[] | undefined;
@@ -4539,6 +4699,20 @@ export function intervene(
   if (!star) return { ok: false, message: "Select a star system first." };
   if (star.destroyed)
     return { ok: false, message: "Only the remnants of this system remain." };
+  if (
+    action === "omen" ||
+    action === "relic" ||
+    action === "plague" ||
+    action === "blockade" ||
+    action === "whisper"
+  ) {
+    const result = applyNudge(sim, starId, action as NudgeKind, moduleApi);
+    if (result.ok) {
+      star.stocks = getInventory(star);
+      syncWorlds(star);
+    }
+    return result;
+  }
   if (action === "seed") {
     if (star.owner >= 0)
       return { ok: false, message: "Choose an unclaimed system for the alien empire." };
@@ -4753,12 +4927,55 @@ export function migrateSimulation(value: unknown): Simulation | null {
     addOuterBeacons(sim);
   }
   if (sim.stars.length < PRIMARY_SYSTEM_COUNT) return null;
+  // Fun-pass state backfill (no RNG draws): arrays exist before faction/star
+  // initialization so module helpers can append safely.
+  if (!Array.isArray(sim.almanac)) sim.almanac = [];
+  if (!Array.isArray(sim.leaders)) sim.leaders = [];
+  if (!Array.isArray(sim.sites)) sim.sites = [];
+  if (!Array.isArray(sim.wars)) sim.wars = [];
+  if (!Array.isArray(sim.battles)) sim.battles = [];
+  sim.era = Number.isFinite(sim.era) ? Math.max(0, Math.floor(sim.era)) : 0;
+  sim.nextSeasonYear = Number.isFinite(sim.nextSeasonYear)
+    ? sim.nextSeasonYear
+    : sim.year + 150;
+  if (sim.crisis !== undefined) {
+    const crisis = sim.crisis as unknown as Record<string, unknown> | null;
+    if (
+      !crisis ||
+      typeof crisis !== "object" ||
+      !Number.isInteger(crisis.factionId) ||
+      (crisis.factionId as number) < 0 ||
+      (crisis.factionId as number) >= sim.factions.length ||
+      typeof crisis.kind !== "string" ||
+      !Number.isFinite(crisis.startedYear) ||
+      !Number.isFinite(crisis.warned) ||
+      typeof crisis.active !== "boolean"
+    )
+      delete sim.crisis;
+    else {
+      crisis.startedYear = crisis.startedYear as number;
+      crisis.warned = Math.max(0, Math.floor(crisis.warned as number));
+      if (crisis.defeatedYear !== undefined && !Number.isFinite(crisis.defeatedYear))
+        delete crisis.defeatedYear;
+    }
+  }
   for (const faction of sim.factions) {
     faction.lineage ??= "human";
     // Militarization: older saves start at their disposition floor — no invented history.
     faction.militarization = Number.isFinite(faction.militarization)
       ? Math.min(1, Math.max(0, faction.militarization))
       : dispositionMilitarizationFloor(faction.disposition);
+    if (!faction.identity || !faction.mods) initIdentity(sim, faction);
+    if (!faction.leaderMods) initLeaders(sim, faction);
+    faction.warSupport = Number.isFinite(faction.warSupport)
+      ? Math.min(100, Math.max(0, faction.warSupport!))
+      : 60;
+    faction.homeFront =
+      faction.homeFront &&
+      Number.isFinite(faction.homeFront.battles) &&
+      Number.isFinite(faction.homeFront.systems)
+        ? faction.homeFront
+        : { battles: 0, systems: 0 };
   }
   for (const star of sim.stars) {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
@@ -4832,6 +5049,36 @@ export function migrateSimulation(value: unknown): Simulation | null {
       }
     }
     if (!Array.isArray(star.receipts)) star.receipts = [];
+    if (star.occupation !== undefined) {
+      const occ = star.occupation as unknown as Record<string, unknown> | null;
+      if (
+        !occ ||
+        typeof occ !== "object" ||
+        !Number.isInteger(occ.by) ||
+        (occ.by as number) < 0 ||
+        !Number.isFinite(occ.since) ||
+        (occ.policy !== "harsh" && occ.policy !== "lenient")
+      )
+        delete star.occupation;
+      else {
+        const clampPct = (value: unknown) =>
+          Number.isFinite(value)
+            ? Math.min(100, Math.max(0, value as number))
+            : 0;
+        const formerOwner =
+          Number.isInteger(occ.formerOwner) && (occ.formerOwner as number) >= 0
+            ? (occ.formerOwner as number)
+            : undefined;
+        star.occupation = {
+          by: occ.by as number,
+          since: occ.since as number,
+          resistance: clampPct(occ.resistance),
+          compliance: clampPct(occ.compliance),
+          policy: occ.policy as "harsh" | "lenient",
+          ...(formerOwner !== undefined && { formerOwner }),
+        };
+      }
+    }
     for (const f of star.facilities) {
       if (
         !Number.isInteger(f.worldIndex) ||
@@ -4973,3 +5220,34 @@ export function loadSimulation(raw: string): Simulation | null {
     return null;
   }
 }
+/**
+ * Callback bundle handed to fun-pass module hooks. Methods reference the
+ * existing internal simulation primitives so modules never need runtime
+ * imports from sim.ts (avoiding cycles and keeping the rng stream explicit).
+ */
+const moduleApi: SimApi = {
+  log(sim, type, message, starId, phenomenon) {
+    return log(sim, type, message, starId, phenomenon);
+  },
+  changeRelation(sim, relation, status, message, starId) {
+    changeRelation(sim, relation, status, message, starId);
+  },
+  ports(sim) {
+    return portsByFaction(sim);
+  },
+  relationFor(sim, a, b) {
+    return relationFor(sim, a, b);
+  },
+  foundFaction(sim, star, options = {}) {
+    return foundCivilization(
+      sim,
+      star,
+      options.parent,
+      options.kind === "crisis" || options.kind === "seed",
+      options,
+    );
+  },
+  rnd(sim) {
+    return rnd(sim);
+  },
+};

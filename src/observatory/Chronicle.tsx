@@ -11,6 +11,9 @@ const types: Record<EventType, string> = {
   research: "Research",
   god: "Interventions",
   system: "Galactic history",
+  leader: "Leaders",
+  event: "Events",
+  crisis: "Crisis",
 };
 
 export function EventTimeline({
