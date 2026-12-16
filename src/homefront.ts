@@ -1,45 +1,752 @@
 /**
- * War support, negotiated peace, occupation and war aims
- * (fun-pass foundation stub).
+ * Home front: war support & exhaustion, mutiny and negotiated peace,
+ * occupation (resistance vs compliance), periphery breakaways and the
+ * War Board's war-aims/exhaustion/peace-preview data.
  *
- * Neutral placeholder: occupation never affects output and war support is
- * left untouched. Wave A replaces this module.
+ * All rolls use hashUnit from simApi so the seeded sim.rng stream is never
+ * touched by this module (foundFaction's existing legacy draws aside).
+ * Hooks run at the two-year war review cadence only.
  */
-import type { Simulation, Star } from "./sim";
 import type { FactionRelation } from "./diplomacy";
-import type { SimApi, WarAimsInfo } from "./simApi";
+import { leaderOf } from "./leaders";
+import type { Faction, Simulation, Star } from "./sim";
+import type {
+  Leader,
+  Occupation,
+  SimApi,
+  WarAimsInfo,
+  WarRecord,
+} from "./simApi";
+import { hashUnit } from "./simApi";
+import { warForRelation } from "./story";
 
+// --- War support / exhaustion -------------------------------------------------
+const WAR_SUPPORT_DEFAULT = 60;
+const WAR_SUPPORT_MIN = 5;
+const WAR_SUPPORT_MAX = 95;
+const WAR_SUPPORT_BASE = 65;
+const PEACE_SUPPORT_TARGET = 75;
+const WAR_PENALTY_PER_WAR = 14;
+const WAR_PENALTY_CAP = 28;
+const MILITARIZATION_WEIGHT = 10;
+const INVASION_PENALTY = 8;
+const SYSTEM_LOST_PENALTY = 8;
+const BATTLE_PENALTY = 3;
+const WAR_DOWN_STEP = 8;
+const WAR_UP_STEP = 4;
+const PEACE_STEP = 3;
+
+// --- Negotiated peace / mutiny ------------------------------------------------
+const ARMISTICE_MIN_AGE = 8;
+const ARMISTICE_EXHAUSTION = 82;
+const MUTINY_SUPPORT_CEILING = 12;
+const MUTINY_STRESS = 15;
+const MUTINY_DESERTION_FRACTION = 0.05;
+const MUTINY_DECADE_SLOT_YEARS = 2;
+
+// --- Occupation ---------------------------------------------------------------
+const OCCUPATION_HARSH_RESISTANCE = 3;
+const OCCUPATION_HARSH_COMPLIANCE = 1;
+const OCCUPATION_LENIENT_RESISTANCE = -4;
+const OCCUPATION_LENIENT_COMPLIANCE = 3;
+const GARRISON_SUPPRESSION = -3;
+const UNPOLICED_UNREST = 3;
+const LOW_SUPPLY_UNREST = 2;
+const LOW_SUPPLY_FLOOR = 20;
+const GARRISON_PRESENCE_THRESHOLD = 0.1;
+const INTEGRATION_COMPLIANCE = 70;
+const REVOLT_RESISTANCE = 70;
+const REVOLT_BASE_CHANCE = 0.28;
+const REVOLT_DISTRACTION_BONUS = 0.25;
+const DISTRACTED_SUPPORT = 35;
+const OCCUPATION_OUTPUT_PENALTY = 0.35;
+
+// --- Breaking away ------------------------------------------------------------
+const BREAKAWAY_BASE_CHANCE = 0.035;
+const PERIPHERY_DISTANCE_FRACTION = 0.6;
+
+function clamp(value: number, min: number, max: number): number {
+  return value < min ? min : value > max ? max : value;
+}
+
+/** Stable non-negative hash for star ids (FNV-1a, 32-bit). */
+function hashString(value: string): number {
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Calendar year of a review. Review ticks can fire a hair before the integer
+ * year (2209.999999...), so round through the same tiny epsilon the tick uses.
+ */
+function reviewYear(sim: Simulation): number {
+  return Math.floor(sim.year + 1e-6);
+}
+
+function supportOf(faction: Faction | undefined): number {
+  const raw = faction?.warSupport;
+  return typeof raw === "number" && Number.isFinite(raw)
+    ? clamp(raw, 0, 100)
+    : WAR_SUPPORT_DEFAULT;
+}
+
+function hasActiveWar(sim: Simulation, factionId: number): boolean {
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    const [first, second] = relation.factions;
+    if (first === factionId || second === factionId) return true;
+  }
+  return false;
+}
+
+function aliveRuler(sim: Simulation, factionId: number): Leader | undefined {
+  let ruler: Leader | undefined;
+  if (typeof leaderOf === "function") {
+    try {
+      ruler = leaderOf(sim, factionId, "ruler");
+    } catch {
+      ruler = undefined;
+    }
+  }
+  if (ruler && ruler.alive !== false) return ruler;
+  return sim.leaders.find(
+    (leader) =>
+      leader.factionId === factionId &&
+      leader.role === "ruler" &&
+      leader.alive,
+  );
+}
+
+function findCapital(sim: Simulation, faction: Faction): Star | undefined {
+  const home = sim.stars.find((star) => star.id === faction.home);
+  if (home && home.owner === faction.id && !home.destroyed) return home;
+  return sim.stars.find(
+    (star) => star.owner === faction.id && !star.destroyed,
+  );
+}
+
+function ownsAnyStar(sim: Simulation, factionId: number): boolean {
+  return sim.stars.some(
+    (star) => star.owner === factionId && !star.destroyed,
+  );
+}
+
+function portHasLowSupply(star: Star): boolean {
+  const port = star.facilities?.find((facility) => facility.kind === "port");
+  if (!port) return true;
+  const food = Number.isFinite(port.inventory?.food) ? port.inventory.food : 0;
+  const fuel = Number.isFinite(port.inventory?.fuel) ? port.inventory.fuel : 0;
+  return food < LOW_SUPPLY_FLOOR || fuel < LOW_SUPPLY_FLOOR;
+}
+
+function chooseOccupationPolicy(
+  sim: Simulation,
+  star: Star,
+  occupation: Occupation,
+): "harsh" | "lenient" {
+  const doctrine = sim.factions[occupation.by]?.identity?.doctrine;
+  if (doctrine === "raider" || doctrine === "fortress") return "harsh";
+  if (doctrine === "mercantile" || doctrine === "swarm") return "lenient";
+  if (doctrine === "elite") {
+    return hashUnit(
+      sim.seed,
+      hashString(star.id),
+      Math.floor(occupation.since),
+      0x0cc,
+    ) < 0.5
+      ? "harsh"
+      : "lenient";
+  }
+  return "lenient";
+}
+
+function ownerIsDistracted(
+  sim: Simulation,
+  ownerId: number,
+  owner: Faction | undefined,
+): boolean {
+  if (supportOf(owner) < DISTRACTED_SUPPORT) return true;
+  let wars = 0;
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    const [first, second] = relation.factions;
+    if (first === second) continue;
+    if (first === ownerId || second === ownerId) {
+      wars++;
+      if (wars >= 2) return true;
+    }
+  }
+  return false;
+}
+
+interface FactionReviewInfo {
+  faction: Faction;
+  systems: number;
+  systemsLost: number;
+  battlesDelta: number;
+  warCount: number;
+  invaded: boolean;
+  homeInvaded: boolean;
+  support: number;
+}
+
+/** Two-year home-front review, called at the end of reviewWar. */
 export function reviewHomeFront(sim: Simulation, api: SimApi): void {
-  void sim;
-  void api;
+  const calendarYear = reviewYear(sim);
+  const factions = [...sim.factions];
+
+  // Snapshot the systems and active-war battle totals each faction has now,
+  // and look for enemy invasions.
+  const ownedStarsByFaction = new Map<number, Star[]>();
+  const invadedByFaction = new Map<number, boolean>();
+  const homeInvadedByFaction = new Map<number, boolean>();
+  for (const star of sim.stars) {
+    if (star.owner < 0 || star.destroyed) continue;
+    let owned = ownedStarsByFaction.get(star.owner);
+    if (!owned) {
+      owned = [];
+      ownedStarsByFaction.set(star.owner, owned);
+    }
+    owned.push(star);
+    if (star.invasion && star.invasion.factionId !== star.owner) {
+      invadedByFaction.set(star.owner, true);
+      if (sim.factions[star.owner]?.home === star.id)
+        homeInvadedByFaction.set(star.owner, true);
+    }
+  }
+
+  const warCountByFaction = new Map<number, number>();
+  const warBattlesByFaction = new Map<number, number>();
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    const [firstId, secondId] = relation.factions;
+    const battles = Number.isFinite(relation.battles)
+      ? Math.max(0, relation.battles)
+      : 0;
+    const ids = firstId === secondId ? [firstId] : [firstId, secondId];
+    for (const id of ids) {
+      warCountByFaction.set(id, (warCountByFaction.get(id) ?? 0) + 1);
+      warBattlesByFaction.set(id, (warBattlesByFaction.get(id) ?? 0) + battles);
+    }
+  }
+
+  const infos: FactionReviewInfo[] = [];
+  for (const faction of factions) {
+    const owned = ownedStarsByFaction.get(faction.id) ?? [];
+    const systems = owned.length;
+    const battlesNow = warBattlesByFaction.get(faction.id) ?? 0;
+    const previous = faction.homeFront;
+    const previousSystems =
+      previous && Number.isFinite(previous.systems)
+        ? Math.max(0, previous.systems)
+        : systems;
+    const previousBattles =
+      previous && Number.isFinite(previous.battles)
+        ? Math.max(0, previous.battles)
+        : battlesNow;
+    const systemsLost = Math.max(0, previousSystems - systems);
+    const battlesDelta = Math.max(0, battlesNow - previousBattles);
+    faction.homeFront = { battles: battlesNow, systems };
+
+    const warCount = warCountByFaction.get(faction.id) ?? 0;
+    const invaded = invadedByFaction.get(faction.id) ?? false;
+    const homeInvaded = homeInvadedByFaction.get(faction.id) ?? false;
+    const supportBefore = supportOf(faction);
+    let support = supportBefore;
+    if (systems > 0) {
+      const inConflict = warCount > 0 || invaded;
+      if (!inConflict) {
+        support = clamp(
+          supportBefore +
+            clamp(
+              PEACE_SUPPORT_TARGET - supportBefore,
+              -PEACE_STEP,
+              PEACE_STEP,
+            ),
+          WAR_SUPPORT_MIN,
+          WAR_SUPPORT_MAX,
+        );
+      } else {
+        const militarization = Number.isFinite(faction.militarization)
+          ? clamp(faction.militarization, 0, 1)
+          : 0;
+        const warPenalty = Math.min(
+          WAR_PENALTY_CAP,
+          WAR_PENALTY_PER_WAR * warCount,
+        );
+        const target = clamp(
+          WAR_SUPPORT_BASE +
+            militarization * MILITARIZATION_WEIGHT -
+            warPenalty -
+            (invaded ? INVASION_PENALTY : 0) -
+            systemsLost * SYSTEM_LOST_PENALTY -
+            (battlesDelta > 0 ? BATTLE_PENALTY : 0),
+          0,
+          100,
+        );
+        const delta = clamp(
+          target - supportBefore,
+          -WAR_DOWN_STEP,
+          WAR_UP_STEP,
+        );
+        support = clamp(
+          supportBefore + delta,
+          WAR_SUPPORT_MIN,
+          WAR_SUPPORT_MAX,
+        );
+      }
+      faction.warSupport = support;
+    }
+    infos.push({
+      faction,
+      systems,
+      systemsLost,
+      battlesDelta,
+      warCount,
+      invaded,
+      homeInvaded,
+      support,
+    });
+  }
+
+  // Mutiny before armistice: a war-weary army on a losing front can break in
+  // the same review its government finally sues for peace. At most one
+  // opportunity per faction per decade (the 2-year review sees exactly one
+  // year with calendar year % 10 < 2 per decade).
+  const decade = Math.floor(calendarYear / 10);
+  const decadeSlot = calendarYear - decade * 10;
+  for (const info of infos) {
+    if (info.systems === 0) continue;
+    if (info.support > MUTINY_SUPPORT_CEILING) continue;
+    if (!hasActiveWar(sim, info.faction.id)) continue;
+    if (info.systemsLost < 2 && !info.homeInvaded) continue;
+    if (decadeSlot >= MUTINY_DECADE_SLOT_YEARS) continue;
+    if (hashUnit(sim.seed, info.faction.id, decade) >= 0.5) continue;
+    const capital = findCapital(sim, info.faction);
+    if (!capital) continue;
+    const troops = Number.isFinite(capital.troops)
+      ? Math.max(0, capital.troops)
+      : 0;
+    const population = Number.isFinite(capital.population)
+      ? Math.max(0, capital.population)
+      : 0;
+    const loss = Math.min(
+      troops * MUTINY_DESERTION_FRACTION,
+      population,
+    );
+    if (loss <= 0) continue;
+    capital.troops = Math.max(0, troops - loss);
+    capital.population = Math.max(0, population - loss);
+    sim.troopsLost += loss;
+    const ruler = aliveRuler(sim, info.faction.id);
+    if (ruler) {
+      const stress = Number.isFinite(ruler.stress) ? ruler.stress : 0;
+      ruler.stress = clamp(stress + MUTINY_STRESS, 0, 100);
+    }
+    api.log(
+      sim,
+      "event",
+      `${info.faction.name} troops mutiny: deserters abandon ${capital.name}.`,
+      capital.id,
+    );
+  }
+
+  // Negotiated peace: an old war whose side is exhausted (war support <= 18)
+  // ends in an armistice. changeRelation keeps the grievance, so the truce
+  // can reignite once the existing truce timer allows it.
+  for (const relation of sim.relations) {
+    if (relation.status !== "war") continue;
+    const [firstId, secondId] = relation.factions;
+    if (firstId === secondId) continue;
+    const first = sim.factions[firstId];
+    const second = sim.factions[secondId];
+    if (!first || !second) continue;
+    const age = Math.max(0, calendarYear - relation.sinceYear);
+    if (!Number.isFinite(age) || age < ARMISTICE_MIN_AGE) continue;
+    const firstExhaustion = warExhaustion(sim, firstId);
+    const secondExhaustion = warExhaustion(sim, secondId);
+    if (
+      firstExhaustion < ARMISTICE_EXHAUSTION &&
+      secondExhaustion < ARMISTICE_EXHAUSTION
+    )
+      continue;
+    const weary = firstExhaustion >= secondExhaustion ? first : second;
+    const pair = `${first.name} and ${second.name}`;
+    api.changeRelation(
+      sim,
+      relation,
+      "truce",
+      `${pair} agreed to an armistice after ${Math.round(age)} years of war: the war-weary ${weary.name} sued for peace. Grievances remain.`,
+      relation.lastChange?.starId ?? relation.ports?.[0],
+    );
+  }
+
+  // Occupation: evolve resistance/compliance, integrate willing worlds and
+  // let angry ones revolt. Stale occupations (not the current owner) are
+  // simply cleared.
+  for (const star of sim.stars) {
+    const occupation = star.occupation;
+    if (!occupation) continue;
+    if (
+      star.destroyed ||
+      star.owner < 0 ||
+      occupation.by !== star.owner ||
+      !sim.factions[star.owner]
+    ) {
+      delete star.occupation;
+      continue;
+    }
+    const owner = sim.factions[star.owner];
+    if (occupation.policy !== "harsh" && occupation.policy !== "lenient")
+      occupation.policy = "lenient";
+    // The capture path installs "lenient" as a placeholder. Adjust it once to
+    // the capturer's deterministic policy; an explicit "harsh" is respected.
+    if (occupation.policy === "lenient") {
+      const chosen = chooseOccupationPolicy(sim, star, occupation);
+      if (chosen === "harsh") occupation.policy = "harsh";
+    }
+    const policy = occupation.policy;
+    let resistance = clamp(
+      Number.isFinite(occupation.resistance) ? occupation.resistance : 0,
+      0,
+      100,
+    );
+    let compliance = clamp(
+      Number.isFinite(occupation.compliance) ? occupation.compliance : 0,
+      0,
+      100,
+    );
+    if (policy === "harsh") {
+      resistance += OCCUPATION_HARSH_RESISTANCE;
+      compliance += OCCUPATION_HARSH_COMPLIANCE;
+    } else {
+      resistance += OCCUPATION_LENIENT_RESISTANCE;
+      compliance += OCCUPATION_LENIENT_COMPLIANCE;
+    }
+    const garrison = Number.isFinite(star.troops)
+      ? Math.max(0, star.troops)
+      : 0;
+    if (garrison >= GARRISON_PRESENCE_THRESHOLD)
+      resistance += GARRISON_SUPPRESSION;
+    else if (garrison <= 1e-9) resistance += UNPOLICED_UNREST;
+    if (portHasLowSupply(star)) resistance += LOW_SUPPLY_UNREST;
+    resistance = clamp(resistance, 0, 100);
+    compliance = clamp(compliance, 0, 100);
+    occupation.resistance = resistance;
+    occupation.compliance = compliance;
+
+    if (compliance >= INTEGRATION_COMPLIANCE) {
+      delete star.occupation;
+      api.log(
+        sim,
+        "event",
+        `${star.name} has been integrated into ${owner.name}; the occupation ends.`,
+        star.id,
+      );
+      continue;
+    }
+    if (resistance < REVOLT_RESISTANCE) continue;
+    const distracted = ownerIsDistracted(sim, owner.id, owner);
+    const chance =
+      REVOLT_BASE_CHANCE + (distracted ? REVOLT_DISTRACTION_BONUS : 0);
+    const roll = hashUnit(
+      sim.seed,
+      calendarYear,
+      hashString(star.id),
+      0x7e007,
+    );
+    if (roll >= chance) continue;
+
+    // Revolt: the garrison is overrun, the occupation ends and the world
+    // either returns to its former owner or founds an independent nation.
+    const formerOwnerId = occupation.formerOwner;
+    const capturer = owner;
+    delete star.occupation;
+    const overrun = Number.isFinite(star.troops)
+      ? Math.max(0, star.troops)
+      : 0;
+    star.troops = 0;
+    if (overrun > 0) {
+      const population = Number.isFinite(star.population)
+        ? Math.max(0, star.population)
+        : 0;
+      star.population = Math.max(0, population - overrun);
+      sim.troopsLost += overrun;
+    }
+    const former =
+      typeof formerOwnerId === "number"
+        ? sim.factions[formerOwnerId]
+        : undefined;
+    if (
+      former &&
+      former.id === formerOwnerId &&
+      former.id !== capturer.id &&
+      ownsAnyStar(sim, former.id)
+    ) {
+      star.owner = former.id;
+      api.log(
+        sim,
+        "event",
+        `${star.name} rises in revolt and throws off ${capturer.name} rule, returning to ${former.name}.`,
+        star.id,
+      );
+    } else {
+      api.foundFaction(sim, star, { kind: "revolt" });
+      api.log(
+        sim,
+        "event",
+        `${star.name} revolts against ${capturer.name} and declares independence.`,
+        star.id,
+      );
+    }
+  }
+
+  // Breaking Away: one periphery system galaxy-wide per review may leave a
+  // distracted metropole (>= 2 wars, low war support or a home invasion).
+  const ownedNowByFaction = new Map<number, Star[]>();
+  for (const star of sim.stars) {
+    if (star.owner < 0 || star.destroyed) continue;
+    const owned = ownedNowByFaction.get(star.owner);
+    if (owned) owned.push(star);
+    else ownedNowByFaction.set(star.owner, [star]);
+  }
+  let breakawayFounded = false;
+  for (const faction of [...sim.factions]) {
+    if (breakawayFounded) break;
+    const owned = ownedNowByFaction.get(faction.id) ?? [];
+    if (owned.length < 2) continue;
+    const support = supportOf(faction);
+    let wars = 0;
+    for (const relation of sim.relations) {
+      if (relation.status !== "war") continue;
+      const [first, second] = relation.factions;
+      if (first === second) continue;
+      if (first === faction.id || second === faction.id) wars++;
+    }
+    const invaded = owned.some(
+      (star) => star.invasion && star.invasion.factionId !== faction.id,
+    );
+    if (wars < 2 && support >= DISTRACTED_SUPPORT && !invaded) continue;
+    const homeStar = sim.stars.find((star) => star.id === faction.home);
+    const reference =
+      homeStar ?? owned.find((star) => star.id === faction.home) ?? owned[0];
+    if (!reference) continue;
+    let maxDistance = 0;
+    for (const star of owned) {
+      const distance = Math.hypot(star.x - reference.x, star.y - reference.y);
+      if (distance > maxDistance) maxDistance = distance;
+    }
+    // One periphery candidate per faction: the farthest system that is
+    // distant (>60% of the empire's radius) or in another region than home.
+    let candidate: Star | undefined;
+    let candidateDistance = -1;
+    for (const star of sim.stars) {
+      if (star.owner !== faction.id || star.destroyed) continue;
+      if (star.id === faction.home || star === reference) continue;
+      if (star.occupation) continue;
+      const distance = Math.hypot(star.x - reference.x, star.y - reference.y);
+      const differentRegion = star.region !== reference.region;
+      const distant =
+        maxDistance > 0 &&
+        distance > PERIPHERY_DISTANCE_FRACTION * maxDistance;
+      if (!distant && !differentRegion) continue;
+      if (distance > candidateDistance) {
+        candidate = star;
+        candidateDistance = distance;
+      }
+    }
+    if (!candidate) continue;
+    let distractionFactor = 0.5;
+    if (wars >= 2)
+      distractionFactor += 0.3 + 0.1 * Math.min(2, wars - 2);
+    if (support < DISTRACTED_SUPPORT) distractionFactor += 0.3;
+    if (invaded) distractionFactor += 0.3;
+    distractionFactor = clamp(distractionFactor, 0.5, 1.5);
+    const chance = BREAKAWAY_BASE_CHANCE * distractionFactor;
+    const roll = hashUnit(sim.seed, calendarYear, hashString(candidate.id));
+    if (roll >= chance) continue;
+    api.foundFaction(sim, candidate, {
+      kind: "independence",
+      parent: faction,
+    });
+    breakawayFounded = true;
+  }
 }
 
+/** Output multiplier from occupation unrest: 1 (calm) down to 0.65 (100 resistance). */
 export function occupationOutputFactor(star: Star): number {
-  void star;
-  return 1;
+  const occupation = star.occupation;
+  if (!occupation) return 1;
+  const resistance = Number.isFinite(occupation.resistance)
+    ? clamp(occupation.resistance, 0, 100)
+    : 0;
+  return 1 - OCCUPATION_OUTPUT_PENALTY * (resistance / 100);
 }
 
+/** 0..100 war exhaustion for a faction; 100 means the home front is spent. */
 export function warExhaustion(sim: Simulation, factionId: number): number {
-  const support = sim.factions[factionId]?.warSupport;
-  const value =
-    typeof support === "number" && Number.isFinite(support) ? support : 60;
-  return Math.max(0, Math.min(100, 100 - value));
+  return clamp(100 - supportOf(sim.factions[factionId]), 0, 100);
 }
 
+/**
+ * War Board data for one relation: war name, claimed systems with current
+ * capture state, progress, both sides' exhaustion and a plain-language
+ * "if peace holds now" preview. Prefers the story module's WarRecord and
+ * derives a shape-compatible fallback when it is absent.
+ */
 export function warAimsFor(
   sim: Simulation,
   relation: FactionRelation,
 ): WarAimsInfo {
-  const attackerId = relation?.factions?.[0] ?? 0;
-  const defenderId = relation?.factions?.[1] ?? 0;
+  const relationFactions = relation?.factions;
+  const firstId = relationFactions?.[0] ?? 0;
+  const secondId = relationFactions?.[1] ?? firstId;
+  if (!relation || relation.status !== "war") {
+    return {
+      attackerId: firstId,
+      defenderId: secondId,
+      warName: "—",
+      aims: [],
+      progress: 0,
+      attackerExhaustion: warExhaustion(sim, firstId),
+      defenderExhaustion: warExhaustion(sim, secondId),
+      peacePreview: "",
+    };
+  }
+
+  let record: WarRecord | undefined;
+  if (typeof warForRelation === "function") {
+    try {
+      record = warForRelation(sim, relation);
+    } catch {
+      record = undefined;
+    }
+  }
+
+  let attackerId = firstId;
+  let defenderId = secondId;
+  if (firstId !== secondId) {
+    const firstFaction = sim.factions[firstId];
+    const secondFaction = sim.factions[secondId];
+    const message = relation.lastChange?.message ?? "";
+    if (
+      firstFaction &&
+      secondFaction &&
+      message.startsWith(`${secondFaction.name} `)
+    ) {
+      attackerId = secondId;
+      defenderId = firstId;
+    }
+  }
+  if (
+    record &&
+    Number.isInteger(record.attackerId) &&
+    Number.isInteger(record.defenderId) &&
+    record.attackerId !== record.defenderId
+  ) {
+    attackerId = record.attackerId;
+    defenderId = record.defenderId;
+  }
+
+  const starById = new Map(sim.stars.map((star) => [star.id, star]));
+  const aimIds: string[] = [];
+  const addAim = (starId: string | undefined, limit: number) => {
+    if (!starId || aimIds.includes(starId)) return;
+    if (aimIds.length >= limit) return;
+    aimIds.push(starId);
+  };
+  if (record && Array.isArray(record.aims)) {
+    for (const starId of record.aims)
+      addAim(typeof starId === "string" ? starId : undefined, Infinity);
+  } else {
+    addAim(relation.lastChange?.starId, 3);
+    for (const star of sim.stars) {
+      if (star.owner === defenderId) {
+        if (!star.destroyed) addAim(star.id, 3);
+      }
+    }
+    for (const star of sim.stars) {
+      if (star.owner === defenderId) addAim(star.id, 3);
+    }
+    if (aimIds.length === 0) {
+      addAim(relation.ports?.[0], 3);
+      addAim(relation.ports?.[1], 3);
+    }
+  }
+
+  const aims = aimIds.map((starId) => {
+    const star = starById.get(starId);
+    return {
+      starId,
+      name: star?.name ?? starId,
+      captured: star ? star.owner === attackerId : false,
+    };
+  });
+  const totalAims = aims.length;
+  const capturedCount = aims.reduce(
+    (count, aim) => count + (aim.captured ? 1 : 0),
+    0,
+  );
+  const progress =
+    record && Number.isFinite(record.aimProgress)
+      ? clamp(record.aimProgress, 0, 1)
+      : totalAims > 0
+        ? capturedCount / totalAims
+        : 0;
+
+  const firstAimStar = starById.get(aimIds[0]);
+  const warName =
+    record && typeof record.name === "string" && record.name.trim().length > 0
+      ? record.name
+      : firstAimStar
+        ? `The ${firstAimStar.name} War`
+        : "War";
+
+  const attackerName =
+    sim.factions[attackerId]?.name ?? `Faction ${attackerId}`;
+  const defenderName =
+    sim.factions[defenderId]?.name ?? `Faction ${defenderId}`;
+  let attackerSystems = 0;
+  let defenderSystems = 0;
+  for (const star of sim.stars) {
+    if (star.destroyed) continue;
+    if (star.owner === attackerId) attackerSystems++;
+    else if (star.owner === defenderId) defenderSystems++;
+  }
+  const defenderFaction = sim.factions[defenderId];
+  const defenderHome = defenderFaction
+    ? starById.get(defenderFaction.home)
+    : undefined;
+  const defenderHoldsCapital = defenderHome
+    ? defenderHome.owner === defenderId
+    : defenderSystems > 0;
+  let peacePreview: string;
+  if (totalAims > 0) {
+    const remaining = totalAims - capturedCount;
+    const capitalNote = defenderHoldsCapital
+      ? `${defenderName} keeps its capital`
+      : `${defenderName} has lost its capital`;
+    peacePreview = `If peace holds now: ${attackerName} keeps ${capturedCount} of ${totalAims} ${
+      totalAims === 1 ? "aim" : "aims"
+    }; ${capitalNote} and ${remaining} claimed ${
+      remaining === 1 ? "system" : "systems"
+    }.`;
+  } else {
+    peacePreview = `If peace holds now: ${attackerName} keeps ${attackerSystems} systems and ${defenderName} keeps ${defenderSystems} systems.`;
+  }
+
   return {
     attackerId,
     defenderId,
-    warName: "War",
-    aims: [],
-    progress: 0,
+    warName,
+    aims,
+    progress,
     attackerExhaustion: warExhaustion(sim, attackerId),
     defenderExhaustion: warExhaustion(sim, defenderId),
-    peacePreview: "",
+    peacePreview,
   };
 }
