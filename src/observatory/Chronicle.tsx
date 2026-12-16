@@ -1,6 +1,38 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowUpRight, Crosshair } from "lucide-react";
 import type { EventType, Ship, SimEvent, Simulation } from "../sim";
+
+/** Mirrors the four eras in src/crisis.ts so years group into readable chapters. */
+const CHAPTERS = [
+  {
+    from: 0,
+    name: "Age of Sail",
+    blurb: "The first voyages between the stars.",
+  },
+  {
+    from: 2600,
+    name: "Age of Iron",
+    blurb: "Industry and steel decide the fate of worlds.",
+  },
+  {
+    from: 3200,
+    name: "Age of Fire",
+    blurb: "War becomes the natural state of the galaxy.",
+  },
+  {
+    from: 4200,
+    name: "Age of Ashes",
+    blurb: "Only the war machines remain.",
+  },
+] as const;
+
+function chapterIndexForYear(year: number): number {
+  let index = 0;
+  for (let i = 1; i < CHAPTERS.length; i++) {
+    if (year >= CHAPTERS[i].from) index = i;
+  }
+  return index;
+}
 
 const types: Record<EventType, string> = {
   logistics: "Fleet movements",
@@ -121,6 +153,44 @@ export default function Chronicle({
     years.set(year, group);
   }
   const groups = [...years].sort(([a], [b]) => b - a);
+  const currentChapter = chapterIndexForYear(sim.year);
+  const groupedNodes: ReactNode[] = [];
+  let lastChapter = -1;
+  for (const [year, entries] of groups) {
+    const chapterIndex = chapterIndexForYear(year);
+    if (chapterIndex !== lastChapter) {
+      lastChapter = chapterIndex;
+      const chapter = CHAPTERS[chapterIndex];
+      groupedNodes.push(
+        <div
+          className="obs-chapter-heading"
+          key={"chapter-" + chapterIndex}
+        >
+          <span>
+            Chapter {chapterIndex + 1}
+            {chapterIndex === currentChapter ? " · current" : ""}
+          </span>
+          <h3>{chapter.name}</h3>
+          <p>{chapter.blurb}</p>
+        </div>,
+      );
+    }
+    groupedNodes.push(
+      <section
+        className="obs-year-group"
+        key={year}
+        aria-label={"Year " + year}
+      >
+        <h2>{year}</h2>
+        <EventTimeline
+          events={entries}
+          onLocate={onLocate}
+          onTrack={onTrack}
+          activeShips={activeShips}
+        />
+      </section>,
+    );
+  }
   return (
     <section className="obs-records obs-chronicle">
       <div className="obs-page-heading">
@@ -144,23 +214,7 @@ export default function Chronicle({
         </label>
       </div>
       {events.length ? (
-        <div className="obs-chronicle-years">
-          {groups.map(([year, entries]) => (
-            <section
-              className="obs-year-group"
-              key={year}
-              aria-label={"Year " + year}
-            >
-              <h2>{year}</h2>
-              <EventTimeline
-                events={entries}
-                onLocate={onLocate}
-                onTrack={onTrack}
-                activeShips={activeShips}
-              />
-            </section>
-          ))}
-        </div>
+        <div className="obs-chronicle-years">{groupedNodes}</div>
       ) : (
         <div>
           <p className="obs-empty" role="status">

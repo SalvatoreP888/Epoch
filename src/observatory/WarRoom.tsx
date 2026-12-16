@@ -35,9 +35,11 @@ function summarizeWarRoom(sim: Simulation) {
 export default function WarRoomCard({
   sim,
   stats,
+  onOpenWarBoard,
 }: {
   sim: Simulation;
   stats: Stats;
+  onOpenWarBoard?: () => void;
 }) {
   const [open, setOpen] = useState(
     () =>
@@ -125,63 +127,74 @@ export default function WarRoomCard({
           –
         </button>
       </div>
-      <dl className="obs-warroom-stats">
-        <div>
-          <dt>Fighting now</dt>
-          <dd data-war={wars.length > 0}>{wars.length}</dd>
-        </div>
-        <div>
-          <dt>Front lines</dt>
-          <dd>{frontCount}</dd>
-        </div>
-        <div>
-          <dt>Soldiers in field</dt>
-          <dd>{formatTroopsDisplay(stats.troops)}</dd>
-        </div>
-        <div>
-          <dt>Warships</dt>
-          <dd>{countFormat.format(stats.warships)}</dd>
-        </div>
-        <div>
-          <dt>Battles so far</dt>
-          <dd>{countFormat.format(stats.conflicts)}</dd>
-        </div>
-        <div>
-          <dt>Soldiers lost</dt>
-          <dd>{formatTroopsDisplay(stats.troopsLost)}</dd>
-        </div>
-        <div>
-          <dt>Civilians lost</dt>
-          <dd>{formatTroopsDisplay(stats.civilianWarDeaths)}</dd>
-        </div>
-        <div>
-          <dt>Worlds broken down</dt>
-          <dd>{countFormat.format(stats.barrenWorldsConsumed)}</dd>
-        </div>
-        <div>
-          <dt>Barren ore mined (kt)</dt>
-          <dd>{formatTonnes(stats.barrenOreExtracted)}</dd>
-        </div>
-      </dl>
-      {wars.length > 0 ? (
-        <ul className="obs-warroom-wars">
-          {wars.slice(0, 3).map((relation) => (
-            <li key={relation.factions.join("-")}>
-              <span>
-                {sim.factions[relation.factions[0]]?.name.split(" ")[0]} vs{" "}
-                {sim.factions[relation.factions[1]]?.name.split(" ")[0]}
-              </span>
-              <small>since {Math.floor(relation.sinceYear)}</small>
-            </li>
-          ))}
-          {wars.length > 3 && <li>+{wars.length - 3} more wars</li>}
-        </ul>
-      ) : (
-        <p className="obs-warroom-empty">
-          {everAtWar
-            ? "No wars right now — old grudges are still simmering."
-            : "No wars yet. Empires are still expanding and trading."}
-        </p>
+      <div className="obs-warroom-body">
+        <dl className="obs-warroom-stats">
+          <div>
+            <dt>Fighting now</dt>
+            <dd data-war={wars.length > 0}>{wars.length}</dd>
+          </div>
+          <div>
+            <dt>Front lines</dt>
+            <dd>{frontCount}</dd>
+          </div>
+          <div>
+            <dt>Soldiers in field</dt>
+            <dd>{formatTroopsDisplay(stats.troops)}</dd>
+          </div>
+          <div>
+            <dt>Warships</dt>
+            <dd>{countFormat.format(stats.warships)}</dd>
+          </div>
+          <div>
+            <dt>Battles so far</dt>
+            <dd>{countFormat.format(stats.conflicts)}</dd>
+          </div>
+          <div>
+            <dt>Soldiers lost</dt>
+            <dd>{formatTroopsDisplay(stats.troopsLost)}</dd>
+          </div>
+          <div>
+            <dt>Civilians lost</dt>
+            <dd>{formatTroopsDisplay(stats.civilianWarDeaths)}</dd>
+          </div>
+          <div>
+            <dt>Worlds broken down</dt>
+            <dd>{countFormat.format(stats.barrenWorldsConsumed)}</dd>
+          </div>
+          <div>
+            <dt>Barren ore mined (kt)</dt>
+            <dd>{formatTonnes(stats.barrenOreExtracted)}</dd>
+          </div>
+        </dl>
+        {wars.length > 0 ? (
+          <ul className="obs-warroom-wars">
+            {wars.slice(0, 3).map((relation) => (
+              <li key={relation.factions.join("-")}>
+                <span>
+                  {sim.factions[relation.factions[0]]?.name.split(" ")[0]} vs{" "}
+                  {sim.factions[relation.factions[1]]?.name.split(" ")[0]}
+                </span>
+                <small>since {Math.floor(relation.sinceYear)}</small>
+              </li>
+            ))}
+            {wars.length > 3 && <li>+{wars.length - 3} more wars</li>}
+          </ul>
+        ) : (
+          <p className="obs-warroom-empty">
+            {everAtWar
+              ? "No wars right now — old grudges are still simmering."
+              : "No wars yet. Empires are still expanding and trading."}
+          </p>
+        )}
+      </div>
+      {onOpenWarBoard && (
+        <button
+          type="button"
+          className="obs-warboard-open"
+          onClick={onOpenWarBoard}
+        >
+          <Swords size={14} aria-hidden="true" /> Open war board
+        </button>
       )}
     </section>
   );

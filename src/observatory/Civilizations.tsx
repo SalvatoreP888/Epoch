@@ -12,6 +12,9 @@ import {
 import { relationNames } from "../diplomacy";
 import { formatPopulation } from "../persistence";
 import { factionMilitaryTotals } from "../war";
+import { DOCTRINES, doctrineName, identityOf } from "../identity";
+import { leaderOf } from "../leaders";
+import { factionTimeline } from "../story";
 import type { Faction, Simulation } from "../sim";
 
 const crests = [Globe2, ChevronsUp, Aperture, Leaf];
@@ -21,7 +24,7 @@ const sinceYearFormat = new Intl.NumberFormat("en-US", {
   useGrouping: false,
 });
 
-function FactionCrest({ faction }: { faction: Faction }) {
+export function FactionCrest({ faction }: { faction: Faction }) {
   const Mark = faction.lineage === "alien" ? Aperture : crests[faction.id % crests.length];
   return (
     <span
@@ -123,12 +126,15 @@ export default function Civilizations({
   onSelect,
   onLocate,
   onMap,
+  onAlmanac,
 }: {
   sim: Simulation;
   selectedId: number;
   onSelect: (id: number) => void;
   onLocate: (starId: string) => void;
   onMap: () => void;
+  /** Optional jump into the Almanac with this empire selected. */
+  onAlmanac?: (factionId: number) => void;
 }) {
   const starById = new Map<string, Simulation["stars"][number]>();
   for (const star of sim.stars) starById.set(star.id, star);
@@ -153,6 +159,10 @@ export default function Civilizations({
   const alive = aliveFactions(sim, presence);
   const aliveCount = alive.length;
   const extinctCount = sim.factions.length - aliveCount;
+  const identity = identityOf(sim, faction.id);
+  const doctrineInfo = DOCTRINES[identity.doctrine];
+  const ruler = leaderOf(sim, faction.id, "ruler");
+  const timeline = factionTimeline(sim, faction.id, 6);
   return (
     <section className="obs-records">
       <div className="obs-page-heading">
@@ -198,6 +208,97 @@ export default function Civilizations({
             )}
           </div>
           <p className="obs-profile-description">{faction.description}</p>
+          <section className="obs-civ-summary" aria-label="Identity, ruler and latest chapters">
+            <div className="obs-civ-summary-chips">
+              <span className="obs-civ-chip obs-civ-chip-origin">
+                {identity.origin}
+              </span>
+              <span
+                className="obs-civ-chip obs-civ-chip-doctrine"
+                title={doctrineInfo?.blurb}
+              >
+                {doctrineName(identity.doctrine)} doctrine
+              </span>
+              {identity.civics.map((name) => (
+                <span key={"civic-" + name} className="obs-civ-chip" data-kind="civic">
+                  {name}
+                </span>
+              ))}
+              {identity.traits.map((name) => (
+                <span key={"trait-" + name} className="obs-civ-chip" data-kind="trait">
+                  {name}
+                </span>
+              ))}
+            </div>
+            {doctrineInfo && (
+              <p className="obs-civ-doctrine-note">{doctrineInfo.blurb}</p>
+            )}
+            <div className="obs-civ-ruler">
+              {ruler ? (
+                <>
+                  <span className="obs-civ-ruler-label">Current ruler</span>
+                  <b>{ruler.name}</b>
+                  <span className="obs-civ-ruler-meta">
+                    {ruler.trait} · age {Math.round(ruler.age)} · strain{" "}
+                    {Math.round(ruler.stress)}
+                  </span>
+                  <span
+                    className="obs-civ-stress"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(ruler.stress)}
+                    aria-label={`${ruler.name} strain`}
+                  >
+                    <i
+                      style={{
+                        width: `${Math.max(0, Math.min(100, ruler.stress))}%`,
+                      }}
+                      data-tone={
+                        ruler.stress >= 70
+                          ? "danger"
+                          : ruler.stress >= 40
+                            ? "warn"
+                            : "calm"
+                      }
+                    />
+                  </span>
+                </>
+              ) : (
+                <span className="obs-civ-ruler-meta">
+                  No living ruler recorded yet.
+                </span>
+              )}
+            </div>
+            {(timeline.length > 0 || onAlmanac) && (
+              <div className="obs-civ-timeline">
+                <div className="obs-civ-timeline-head">
+                  <span>Latest chapters</span>
+                  {onAlmanac ? (
+                    <button
+                      type="button"
+                      className="obs-track"
+                      onClick={() => onAlmanac(faction.id)}
+                    >
+                      See full almanac <ChevronRight size={13} aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <small>Open the Almanac for the full story.</small>
+                  )}
+                </div>
+                {timeline.length > 0 && (
+                  <ul>
+                    {timeline.map((entry) => (
+                      <li key={entry.id} data-kind={entry.kind}>
+                        <small>Year {Math.floor(entry.year)}</small>
+                        <span>{entry.headline}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </section>
           {founding && (
             <div className="obs-civilization-origin">
               <small>Year {Number(founding.event.year.toFixed(1))}</small>

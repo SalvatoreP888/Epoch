@@ -44,6 +44,9 @@ import Chronicle from "./observatory/Chronicle";
 import Civilizations from "./observatory/Civilizations";
 import Fleets, { type FleetFilters } from "./observatory/Fleets";
 import Research from "./observatory/Research";
+import Almanac from "./observatory/Almanac";
+import StoryDirector from "./observatory/StoryDirector";
+import WarBoard from "./observatory/WarBoard";
 import ObservatoryDialog from "./observatory/ObservatoryDialog";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
 import { getWorlds, syncWorlds } from "./worlds";
@@ -122,7 +125,24 @@ type IdleCapableWindow = {
 type PendingAutosave = { handle: number; idle: boolean };
 
 type Tool = "observe" | Intervention;
-type Modal = "help" | "settings" | "system" | "dispatch" | null;
+type Modal =
+  | "help"
+  | "settings"
+  | "system"
+  | "dispatch"
+  | "warboard"
+  | null;
+const CHAMPION_KEY = "epoch-champion";
+function readChampion(): number | null {
+  try {
+    const raw = localStorage.getItem(CHAMPION_KEY);
+    if (raw === null || raw === "") return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.floor(parsed) : null;
+  } catch {
+    return null;
+  }
+}
 const compactLayout = "(max-width: 820px)";
 const godTools = {
   observe: {
@@ -296,6 +316,21 @@ export default function App() {
     "freighter",
   );
   const [factionId, setFactionId] = useState(0);
+  const [championId, setChampionId] = useState<number | null>(() =>
+    readChampion(),
+  );
+  const [almanacFocusId, setAlmanacFocusId] = useState<number | undefined>(
+    undefined,
+  );
+  const pickChampion = (id: number | null) => {
+    setChampionId(id);
+    try {
+      if (id === null) localStorage.removeItem(CHAMPION_KEY);
+      else localStorage.setItem(CHAMPION_KEY, String(id));
+    } catch {
+      /* Storage may be unavailable; champion still works for this session. */
+    }
+  };
   const sheetOpen = view === "Galaxy" && compact && mobileInspector;
 
   useEffect(() => {
@@ -837,6 +872,8 @@ export default function App() {
     simRef.current = next;
     setSelectedId("sol");
     setFactionId(0);
+    setAlmanacFocusId(undefined);
+    pickChampion(null);
     setNewSeed("");
     setView("Galaxy");
     setPaused(false);
@@ -932,6 +969,7 @@ export default function App() {
   const timeControls = (
     <TimeControls
       year={sim.year}
+      sim={sim}
       paused={paused}
       speed={speed}
       onPause={() => setPaused((p) => !p)}
@@ -940,6 +978,11 @@ export default function App() {
       onHelp={() => openDialog("help")}
     />
   );
+  const openWarBoard = () => openDialog("warboard");
+  const locateFromDialog = (starId: string) => {
+    setModal(null);
+    observeSystem(starId);
+  };
   const detailPanel = showDetail ? (
     <AtlasInspector
       sim={atlas.sim}
@@ -983,7 +1026,10 @@ export default function App() {
         <Header
           view={view}
           sandbox={sandbox}
-          onView={switchView}
+          onView={(next) => {
+            if (next === "Almanac") setAlmanacFocusId(undefined);
+            switchView(next);
+          }}
           onSettings={() => openDialog("settings")}
         />
         <main className="obs-workspace">
@@ -1233,8 +1279,17 @@ export default function App() {
                       <span>{sim.events[0].message}</span>
                     </button>
                   )}
-                {warRoomVisible && stats && (
-                  <WarRoomCard sim={sim} stats={stats} />
+                {view === "Galaxy" && !viewedShip && (
+                  <div className="obs-left-rail">
+                    <StoryDirector sim={sim} onLocateStar={observeSystem} />
+                    {warRoomVisible && stats && (
+                      <WarRoomCard
+                        sim={sim}
+                        stats={stats}
+                        onOpenWarBoard={openWarBoard}
+                      />
+                    )}
+                  </div>
                 )}
                 {!compact && desktopDeck && view === "Galaxy" && (
                   <div className="obs-floating-deck" data-atlas-obstacle>
@@ -1254,6 +1309,11 @@ export default function App() {
               onMap={() => {
                 setLayer("diplomacy");
                 navigate("galaxy");
+              }}
+              onAlmanac={(id) => {
+                setFactionId(id);
+                setAlmanacFocusId(id);
+                switchView("Almanac");
               }}
             />
           )}
@@ -1285,6 +1345,16 @@ export default function App() {
               onMutate={() => {
                 dirtyRef.current = true;
               }}
+            />
+          )}
+          {view === "Almanac" && (
+            <Almanac
+              sim={sim}
+              initialFactionId={almanacFocusId}
+              championId={championId}
+              onChampion={pickChampion}
+              onLocateStar={observeSystem}
+              onOpenWarBoard={openWarBoard}
             />
           )}
         </main>
@@ -1321,10 +1391,14 @@ export default function App() {
                 ? "Dispatch vessel"
                 : modal === "settings"
                   ? "Observatory settings"
-                  : "Field guide"
+                  : modal === "warboard"
+                    ? "War board"
+                    : "Field guide"
           }
           className={
-            "modal obs-dialog" + (modal === "system" ? " system-modal" : "")
+            "modal obs-dialog" +
+            (modal === "system" ? " system-modal" : "") +
+            (modal === "warboard" ? " warboard-modal" : "")
           }
           onDismiss={() => setModal(null)}
         >
@@ -1674,6 +1748,9 @@ export default function App() {
                 </button>
               )}
             </>
+          )}
+          {modal === "warboard" && (
+            <WarBoard sim={sim} onLocateStar={locateFromDialog} />
           )}
           {modal === "dispatch" && (
             <>

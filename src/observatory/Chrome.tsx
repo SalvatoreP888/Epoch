@@ -1,4 +1,5 @@
 import {
+  BookMarked,
   BookOpen,
   Eye,
   FlaskConical,
@@ -12,13 +13,16 @@ import {
   Telescope,
   Waypoints,
 } from "lucide-react";
+import type { Simulation } from "../sim";
+import { eraOf } from "../crisis";
 
 export type View =
   | "Galaxy"
   | "Civilizations"
   | "Logistics"
   | "Chronicle"
-  | "Research";
+  | "Research"
+  | "Almanac";
 
 const sections = [
   { id: "Galaxy", label: "Atlas", icon: Orbit },
@@ -26,6 +30,7 @@ const sections = [
   { id: "Logistics", label: "Fleets", icon: Waypoints },
   { id: "Chronicle", label: "Chronicle", icon: History },
   { id: "Research", label: "Research", icon: FlaskConical },
+  { id: "Almanac", label: "Almanac", icon: BookMarked },
 ] as const;
 
 export function Header({
@@ -92,6 +97,7 @@ export function TimeControls({
   onSpeed,
   onSave,
   onHelp,
+  sim,
 }: {
   year: number;
   paused: boolean;
@@ -100,15 +106,20 @@ export function TimeControls({
   onSpeed: (speed: number) => void;
   onSave: () => void;
   onHelp: () => void;
+  /** Optional simulation: when present, the real era name/blurb is shown. */
+  sim?: Simulation;
 }) {
+  const realEra = sim ? eraOf(sim) : undefined;
   const era =
-    year < 2250
+    realEra?.name ??
+    (year < 2250
       ? "The first light era"
       : year < 2400
         ? "The long crossing"
         : year < 2700
           ? "The age of expansion"
-          : "The deep future";
+          : "The deep future");
+  const eraTitle = realEra ? `${realEra.name} — ${realEra.blurb}` : undefined;
   return (
     <footer
       className="obs-clock"
@@ -123,7 +134,9 @@ export function TimeControls({
         <span className="obs-year">
           Year <b>{Math.floor(year)}</b>
         </span>
-        <span className="obs-era">{era}</span>
+        <span className="obs-era" title={eraTitle}>
+          {era}
+        </span>
       </div>
       <div className="obs-playback">
         <button
