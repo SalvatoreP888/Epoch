@@ -35,6 +35,7 @@ import StellarPortrait from "./StellarPortrait";
 import { eta, playbackEta } from "../observatory/time";
 import { tradeLegNames } from "../diplomacy";
 import { clampedGarrisonTroops, sanitizedFortifications, stationedHulls, TROOP_SUPPLY_PER_YEAR } from "../war";
+import { fleetNameFor } from "../story";
 
 interface Props {
   sim: Simulation;
@@ -719,6 +720,24 @@ export default function AtlasInspector({
                               Unrest under occupation cuts this world’s output
                               until resistance fades or compliance grows.
                             </p>
+                          </>
+                        )}
+                        {(stationedHulls(star) > 0 ||
+                          (star.fleetHonors?.length ?? 0) > 0 ||
+                          (star.fleetVeterancy ?? 0) > 0) && (
+                          <>
+                            <Section>Orbiting fleet</Section>
+                            {dataRow("Fleet", fleetNameFor(sim, star))}
+                            {dataRow(
+                              "Veterancy",
+                              `${Math.round(Math.max(0, Math.min(100, star.fleetVeterancy ?? 0)))}%`,
+                            )}
+                            {dataRow(
+                              "Battle honours",
+                              star.fleetHonors?.length
+                                ? star.fleetHonors.join(" · ")
+                                : "None yet",
+                            )}
                           </>
                         )}
                       </>

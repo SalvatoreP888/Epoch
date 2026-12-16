@@ -46,10 +46,13 @@ function aimStats(sim: Simulation, war: WarRecord) {
     const star = sim.stars.find((candidate) => candidate.id === starId);
     if (star && !star.destroyed && star.owner === war.attackerId) captured++;
   }
-  const share = Number.isFinite(war.aimProgress)
-    ? Math.min(1, Math.max(0, war.aimProgress))
-    : aims.length
-      ? captured / aims.length
+  // Live ownership is authoritative (aims can change hands by revolt or
+  // breakaway, not only capture); fall back to the stored record when no
+  // aims are listed.
+  const share = aims.length
+    ? captured / aims.length
+    : Number.isFinite(war.aimProgress)
+      ? Math.min(1, Math.max(0, war.aimProgress))
       : 0;
   return { aims, captured, share };
 }
@@ -179,14 +182,8 @@ function ActiveWarCard({
 }
 
 function EndedWarRow({ sim, war }: { sim: Simulation; war: WarRecord }) {
-  const { aims, captured } = aimStats(sim, war);
-  const percent = Math.round(
-    (Number.isFinite(war.aimProgress)
-      ? Math.min(1, Math.max(0, war.aimProgress))
-      : aims.length
-        ? captured / aims.length
-        : 0) * 100,
-  );
+  const { aims, captured, share } = aimStats(sim, war);
+  const percent = Math.round(share * 100);
   return (
     <li>
       <div className="obs-almanac-ended-title">
