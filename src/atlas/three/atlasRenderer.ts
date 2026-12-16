@@ -29,6 +29,8 @@ export interface AtlasRendererProps {
   simulation: Simulation;
   navigation: AtlasNavigation;
   paused: boolean;
+  /** Smooth visual clock filled by App between fixed 0.1y simulation steps. */
+  clock?: { current: { extraYears: number } };
   selectedId: string;
   layer: ChartLayer;
   focusKey: number;

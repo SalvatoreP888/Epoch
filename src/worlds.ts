@@ -41,9 +41,85 @@ export interface OrbitEndpoint {
   orbitAU: number;
   phase: number;
 }
+export interface RouteHop {
+  from: string;
+  to: string;
+  years: number;
+}
 export interface InterstellarRoute {
   origin: OrbitEndpoint;
   destination: OrbitEndpoint;
+  /**
+   * Hyperlane legs for voyages launched on the lane network. Older saves and
+   * single-leg fixtures omit this and keep the original direct crossing.
+   */
+  hops?: RouteHop[];
+}
+export interface ActiveLeg {
+  index: number;
+  from: string;
+  to: string;
+  /** 0..1 progress within this leg. */
+  progress: number;
+  years: number;
+}
+const clampLegProgress = (value: number) =>
+  Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+/**
+ * Current lane leg for a ship at an overall voyage progress (0..1). Ships
+ * without `route.hops` are legacy single-leg crossings from origin to
+ * destination; a one-hop route behaves the same way.
+ */
+export function shipActiveLeg(
+  ship: {
+    origin: string;
+    destination: string;
+    progress: number;
+    totalYears: number;
+    route?: InterstellarRoute;
+  },
+  progress = ship.progress,
+): ActiveLeg {
+  const hops = Array.isArray(ship.route?.hops) ? ship.route!.hops : [];
+  const clamped = clampLegProgress(progress);
+  if (!hops.length) {
+    return {
+      index: 0,
+      from: ship.origin,
+      to: ship.destination,
+      progress: clamped,
+      years: Number.isFinite(ship.totalYears) ? Math.max(0, ship.totalYears) : 0,
+    };
+  }
+  let sum = 0;
+  for (const hop of hops) sum += Math.max(0, Number.isFinite(hop.years) ? hop.years : 0);
+  const total =
+    Number.isFinite(ship.totalYears) && ship.totalYears > 0 ? ship.totalYears : sum;
+  const elapsed = clamped * total;
+  let cumulative = 0;
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i];
+    const years = Math.max(0, Number.isFinite(hop.years) ? hop.years : 0);
+    const isLast = i === hops.length - 1;
+    if (isLast || elapsed < cumulative + years - 1e-9) {
+      const legProgress =
+        years > 0
+          ? Math.max(0, Math.min(1, (elapsed - cumulative) / years))
+          : isLast
+            ? 1
+            : 0;
+      return { index: i, from: hop.from, to: hop.to, progress: legProgress, years };
+    }
+    cumulative += years;
+  }
+  const last = hops[hops.length - 1];
+  return {
+    index: hops.length - 1,
+    from: last.from,
+    to: last.to,
+    progress: 1,
+    years: last.years,
+  };
 }
 export type TransportMode = "ground" | "ascent" | "interplanetary";
 const TAU = Math.PI * 2;

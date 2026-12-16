@@ -364,6 +364,12 @@ export interface Ship {
   route: InterstellarRoute;
   trade?: TradeVoyage;
   militaryOrder?: MilitaryOrder;
+  /** Hyperlane jump charges remaining (absent on legacy direct crossings). */
+  fuel?: number;
+  /** Maximum hyperlane jump charges carried. */
+  fuelCapacity?: number;
+  /** True while waiting at a waypoint for deuterium to refuel. */
+  waitingForFuel?: boolean;
 }
 export interface SimEvent {
   id: number;
