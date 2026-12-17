@@ -685,7 +685,7 @@ export default function AtlasInspector({
                               travelYears(sim, sol, star),
                             ).toLocaleString("en-US")}{" "}
                             {sim.galaxy === "chain"
-                              ? "years from Sol along the hyperlane chain"
+                              ? "years from Sol along the hyperlane network"
                               : "yr at Terran cruise speed"}
                           </span>
                         </p>
