@@ -875,6 +875,14 @@ const CORE_RADIUS = 180;
 const INNER_BAND_END = 540;
 const SECTOR_COUNT = 6;
 const HOME_SLOTS = 10;
+/**
+ * Home-world quality floor: a starting capital must sit on a well-connected
+ * local web star (at least two short lanes), never on a sparse leaf behind a
+ * long bridge lane. The radius checks in the tests keep homes spread across
+ * the wider galaxy.
+ */
+const HOME_MIN_DEGREE = 2;
+const HOME_MAX_LOCAL_LANE_LY = 1500;
 const MIN_CURATED_NAMES = 96;
 
 type Random = () => number;
@@ -1343,37 +1351,36 @@ function bfsHops(adjacency: readonly number[][], start: number): Int32Array {
 }
 
 /**
- * Graph-aware farthest-point sampling across the web: start from one seeded
- * random star, then repeatedly add the star whose minimum shortest-path hop
- * distance to every already chosen home is largest (ties broken with the
- * seeded stream). Homes end up spread across the whole network rather than at
- * chain deciles.
+ * Graph-aware farthest-point sampling across the web, restricted to a pool of
+ * well-connected stars: start from one seeded random candidate, then
+ * repeatedly add the candidate whose minimum shortest-path hop distance to
+ * every already chosen home is largest (ties broken with the seeded stream).
+ * Homes end up spread across the whole network while each capital sits inside
+ * a dense local pocket of short lanes rather than on a sparse dead-end rim.
  */
 function chooseHomesByWebSpread(
   adjacency: readonly number[][],
+  candidates: readonly number[],
   random: Random,
 ): number[] {
   const n = adjacency.length;
   const chosen: number[] = [];
-  if (n === 0) return chosen;
+  if (n === 0 || candidates.length === 0) return chosen;
   const chosenFlag = new Uint8Array(n);
-  const first = Math.min(n - 1, Math.floor(random() * n));
+  const first =
+    candidates[Math.min(candidates.length - 1, Math.floor(random() * candidates.length))];
   chosen.push(first);
   chosenFlag[first] = 1;
   let minHops = bfsHops(adjacency, first);
-  while (chosen.length < HOME_SLOTS && chosen.length < n) {
+  while (chosen.length < HOME_SLOTS && chosen.length < candidates.length) {
     let bestHops = -1;
-    let connected = false;
-    for (let i = 0; i < n; i++) {
+    for (const i of candidates) {
       if (chosenFlag[i]) continue;
-      if (minHops[i] > bestHops) {
-        bestHops = minHops[i];
-        connected = true;
-      }
+      if (minHops[i] > bestHops) bestHops = minHops[i];
     }
-    if (!connected) break;
+    if (bestHops < 0) break;
     const tied: number[] = [];
-    for (let i = 0; i < n; i++) {
+    for (const i of candidates) {
       if (!chosenFlag[i] && minHops[i] === bestHops) tied.push(i);
     }
     const pick = tied[Math.min(tied.length - 1, Math.floor(random() * tied.length))];
@@ -1600,11 +1607,32 @@ export function generateChainGalaxy(seed: number): ChainGalaxyPlan {
   }
 
   // Build the hyperlane web over the generated stars, then place homes spread
-  // across the network by hop distance; slot 0 (Terran) becomes Sol ("sol").
+  // across the network by hop distance among well-connected stars: each needs
+  // at least two lanes and only short local lanes, so capitals sit inside
+  // readable local web clusters (not on sparse dead-end outliers). Slot 0
+  // (Terran) becomes Sol ("sol").
   const lanes = buildHyperlaneWeb(stars);
   const adjacency = webAdjacency(count, lanes);
+  const degree = new Uint16Array(count);
+  const longestLane = new Float64Array(count);
+  for (const lane of lanes) {
+    degree[lane.a]++;
+    degree[lane.b]++;
+    if (lane.distanceLY > longestLane[lane.a]) longestLane[lane.a] = lane.distanceLY;
+    if (lane.distanceLY > longestLane[lane.b]) longestLane[lane.b] = lane.distanceLY;
+  }
+  const homeCandidates: number[] = [];
+  for (let i = 0; i < count; i++) {
+    if (degree[i] >= HOME_MIN_DEGREE && longestLane[i] <= HOME_MAX_LOCAL_LANE_LY)
+      homeCandidates.push(i);
+  }
+  if (homeCandidates.length < HOME_SLOTS) {
+    for (let i = 0; i < count; i++) {
+      if (degree[i] >= 1) homeCandidates.push(i);
+    }
+  }
   const homeRandom = seedStream(seed, 0x51ed270b);
-  const chosenHomes = chooseHomesByWebSpread(adjacency, homeRandom);
+  const chosenHomes = chooseHomesByWebSpread(adjacency, homeCandidates, homeRandom);
   const shuffledHomes = shuffle(chosenHomes.slice(), homeRandom);
   const applied = applyHomes(stars, shuffledHomes, homeRandom);
 

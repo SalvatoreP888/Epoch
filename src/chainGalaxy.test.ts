@@ -941,6 +941,20 @@ test("homes: ten well-spread web stars with reserved names; Sol is Terran", () =
       assert.ok(star.habitability >= 0.8 && star.habitability <= 0.9);
       assert.ok(star.planets >= 4 && star.planets <= 10);
       assert.ok(star.richness >= 1 && star.richness <= 1.85);
+      // Capitals sit on well-connected local web stars: at least two lanes,
+      // and every lane touching a home is a short local link (no long bridge).
+      const incident = plan.lanes.filter(
+        (lane) => lane.a === home.starIndex || lane.b === home.starIndex,
+      );
+      assert.ok(
+        incident.length >= 2,
+        `seed ${seed}: home ${home.name} is a web dead-end (${incident.length} lanes)`,
+      );
+      for (const lane of incident)
+        assert.ok(
+          lane.distanceLY <= 1500,
+          `seed ${seed}: home ${home.name} sits behind a ${lane.distanceLY.toFixed(0)} ly lane`,
+        );
     }
     // Reserved names belong only to home stars and never repeat elsewhere.
     const reservedStars = plan.stars.filter((star) => reserved.has(star.name));
