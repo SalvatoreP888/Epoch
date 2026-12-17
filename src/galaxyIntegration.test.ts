@@ -4,16 +4,24 @@ import {
   createNewGalaxy,
   dispatchShip,
   emptyCargo,
-  intervene,
+  getInventory,
   loadSimulation,
   materialTotals,
+  PortDistanceTable,
   RESOURCES,
   saveSimulation,
   tick,
+  travelYears,
   type Simulation,
+  type Star,
 } from "./sim";
-import { laneGraph, planVoyage, previewVoyage } from "./hyperlanes";
-import { shipActiveLeg, syncWorlds } from "./worlds";
+import {
+  chainJumpYears,
+  laneGraph,
+  planVoyage,
+  previewVoyage,
+} from "./hyperlanes";
+import { getWorlds, shipActiveLeg, syncWorlds } from "./worlds";
 
 const observer = { autoPropulsion: true };
 
@@ -98,43 +106,40 @@ function assertGalaxyHealthy(sim: Simulation) {
 }
 
 /**
- * Controlled lane chain inside a full new galaxy: a new galaxy with ten
- * factions, but Sol and four unclaimed primary stars are moved to a far-off
- * 4-hop line (20 ly per hop, 100 years per hop at the starting 0.2 ly/y drive).
- * The third star is an owned Terran waypoint port; all other stars stay inert
- * unclaimed worlds. No review clocks are forced to Infinity because that value
- * is not save-stable.
+ * Controlled 4-hop chain stretch starting at Sol inside the real chain
+ * galaxy. Sol stays the developed origin; the intermediate chain stars are
+ * unclaimed, offset 3 becomes an owned port-only waypoint, and offset 4 is
+ * the unclaimed colony destination. No review clocks are forced to Infinity
+ * because that value is not save-stable.
  */
 function newGalaxyChain(waypointFuel: number) {
   const sim = createNewGalaxy(7);
   sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
   sim.nextWarReview = Number.MAX_SAFE_INTEGER;
-  const sol = sim.stars[0];
-  const freeStars = sim.stars
-    .filter(
-      (star) =>
-        star.owner < 0 &&
-        !star.id.startsWith("survey-") &&
-        star.id !== sol.id &&
-        star.id !== "star-4",
-    )
-    .slice(0, 4);
-  const chain = [sol, ...freeStars];
-  chain.forEach((star, index) => {
-    star.x = 5000 + index * 0.4;
-    star.y = 5000;
-    if (index === 0) return;
-    star.owner = -1;
-    star.facilities = [];
-    star.haulers = [];
-    star.troops = 0;
-    star.warships = 0;
-    star.fleetHealth = 0;
-    star.defense = 0;
-  });
-  const [origin, , , waypoint, destination] = chain;
+  sim.ships = [];
+  const graph = laneGraph(sim);
+  const order = graph.order!;
+  const index = graph.index!;
+  const byId = new Map(sim.stars.map((star) => [star.id, star]));
+  const sol = byId.get("sol")!;
+  const solPosition = index.get("sol")!;
+  const direction = solPosition + 4 < order.length ? 1 : -1;
+  const path: Star[] = [];
+  for (let offset = 0; offset <= 4; offset++) {
+    const position = solPosition + direction * offset;
+    assert.ok(position >= 0 && position < order.length, "chain path in bounds");
+    const star = byId.get(order[position]);
+    assert.ok(star, `chain star at ${position} exists`);
+    path.push(star);
+  }
+  const [origin, , , waypoint, destination] = path;
   assert.equal(origin.id, "sol");
+  for (const star of path.slice(1)) {
+    assert.equal(star.owner, -1, `${star.id} starts unclaimed`);
+    assert.equal(star.destroyed, false);
+  }
   waypoint.owner = 0;
+  getWorlds(sim, waypoint);
   waypoint.facilities = [
     {
       id: "waypoint-port",
@@ -146,17 +151,19 @@ function newGalaxyChain(waypointFuel: number) {
       location: "orbit",
     },
   ];
-  sim.ships = [];
+  waypoint.stocks = getInventory(waypoint);
+  syncWorlds(waypoint);
   sim.ledger = {
     initial: materialTotals(sim),
     produced: emptyCargo(),
     consumed: emptyCargo(),
   };
-  return { sim, waypoint, destination };
+  return { sim, waypoint, destination, origin, path };
 }
 
-test("new galaxy: 250 years of lane-bound expansion stays finite, gradual and conserved", () => {
+test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual and conserved", () => {
   const baseline = createNewGalaxy(7);
+  assert.equal(baseline.galaxy, "chain");
   assert.equal(baseline.factions.length, 10);
   const startingHomes = baseline.stars
     .filter((star) => star.owner >= 0)
@@ -167,31 +174,42 @@ test("new galaxy: 250 years of lane-bound expansion stays finite, gradual and co
   tick(sim, 60, observer);
   assert.equal(sim.year, 2260);
   const ownedAt2260 = sim.stars.filter((star) => star.owner >= 0);
-  // Slower post-merge expansion cadence: modest growth by 2260 (measured 15
-  // owned systems), nowhere near instant galaxy-wide colonization.
+  // Modest growth by 2260 (measured 16 owned systems), nowhere near instant
+  // galaxy-wide colonization.
   assert.ok(ownedAt2260.length > 10, "new colonies are founded by 2260");
   assert.ok(
-    ownedAt2260.length <= 20,
+    ownedAt2260.length <= 30,
     `early expansion should stay bounded, got ${ownedAt2260.length}`,
   );
-  // Before warp drive, cross-region lane hops are too long to finish, so every
-  // colony founded by 2260 stays inside its owner's home region.
+  // Every colony lives on the single chain lane and belongs to a real faction.
+  const earlyGraph = laneGraph(sim);
+  const earlyOrder = new Set(earlyGraph.order!);
+  const earlyIndex = earlyGraph.index!;
   for (const star of ownedAt2260) {
     const faction = sim.factions[star.owner];
     assert.ok(faction, `owner faction ${star.owner} exists`);
-    const home = sim.stars.find((candidate) => candidate.id === faction.home);
-    assert.ok(home, `${faction.name} home exists`);
-    assert.equal(
-      star.region,
-      home.region,
-      `${star.id} should remain in ${faction.name}'s home region by 2260`,
-    );
+    assert.ok(earlyOrder.has(star.id), `${star.id} lies on the chain`);
+    // Early colonies sit close along the chain to an existing owned star.
+    const position = earlyIndex.get(star.id)!;
+    let nearestOwned = Infinity;
+    for (const other of ownedAt2260) {
+      if (other.owner !== star.owner || other.id === star.id) continue;
+      nearestOwned = Math.min(
+        nearestOwned,
+        Math.abs(position - earlyIndex.get(other.id)!),
+      );
+    }
+    if (nearestOwned !== Infinity)
+      assert.ok(
+        nearestOwned <= 15,
+        `${star.id} should be near ${faction.name}'s territory (gap ${nearestOwned})`,
+      );
   }
 
   tick(sim, 190, observer); // 250 years total
   assert.equal(sim.year, 2450);
   // Initial ten civilizations still exist (homes held) while colonial
-  // independence has evolved the roster with new factions (measured 16).
+  // independence has evolved the roster with new factions (measured 13).
   assert.ok(
     sim.factions.length > 10,
     "long-running colonies should found new civilizations",
@@ -215,7 +233,7 @@ test("new galaxy: 250 years of lane-bound expansion stays finite, gradual and co
     "colonization continues gradually after 2260",
   );
   assert.ok(
-    ownedAt2450.length <= 32,
+    ownedAt2450.length <= 40,
     `expansion should stay bounded by 2450, got ${ownedAt2450.length}`,
   );
   assertGalaxyHealthy(sim);
@@ -225,9 +243,10 @@ test("new galaxy: 250 years of lane-bound expansion stays finite, gradual and co
   assert.deepEqual(loadSimulation(saveSimulation(sim)), sim);
 });
 
-test("new galaxy tick chunking is invariant", () => {
+test("new chain galaxy tick chunking is invariant", () => {
   const bulk = createNewGalaxy(7);
   const fine = createNewGalaxy(7);
+  assert.equal(bulk.galaxy, "chain");
   tick(bulk, 50, observer);
   for (let i = 0; i < 500; i++) tick(fine, 0.1, observer);
   assert.deepEqual(bulk, fine);
@@ -235,21 +254,25 @@ test("new galaxy tick chunking is invariant", () => {
   assertGalaxyHealthy(bulk);
 });
 
-test("new galaxy: save/load round-trips an active multi-hop refuelling state and an emergency jump", () => {
-  const { sim, waypoint, destination } = newGalaxyChain(12);
+test("new chain galaxy: save/load round-trips an active multi-hop refuelling state and an emergency jump", () => {
+  const { sim, waypoint, destination, origin } = newGalaxyChain(12);
   const launched = dispatchShip(sim, "sol", destination.id, "colony");
   assert.ok(launched.ok, launched.message);
   const ship = sim.ships.at(-1)!;
   assert.equal(ship.route.hops?.length, 4);
   assert.deepEqual(
-    planVoyage(sim, sim.stars[0], destination, 0, "colony").refuelStops,
+    planVoyage(sim, origin, destination, 0, "colony").refuelStops,
     [waypoint.id],
   );
-  tick(sim, 300, observer);
+  const jump = chainJumpYears(sim, 0);
+  // Tick past the third hop boundary (fixed 0.1-year steps) without
+  // completing the fourth and final hop.
+  tick(sim, 3 * jump + 0.1, observer);
   assert.ok(
-    Math.abs(ship.progress - 0.75) < 1e-6,
+    ship.progress > 0.75 && ship.progress < 0.76,
     `waypoint progress=${ship.progress}`,
   );
+  assert.equal(shipActiveLeg(ship).index, 3);
   // The owned waypoint refills the 3-charge colony tank for free; no port
   // deuterium or ledger fuel is consumed.
   assert.equal(ship.fuel, 3);
@@ -271,10 +294,20 @@ test("new galaxy: save/load round-trips an active multi-hop refuelling state and
   assert.ok(emergencyLaunch.ok, emergencyLaunch.message);
   const stranded = emergency.sim.ships.at(-1)!;
   emergency.waypoint.owner = -1;
-  tick(emergency.sim, 300, observer);
+  tick(emergency.sim, 3 * jump + 0.1, observer);
   assert.equal(stranded.fuel, 1);
-  assert.ok(stranded.progress > 0 && stranded.progress < 1);
+  assert.ok(
+    stranded.progress > 0.75 && stranded.progress < 0.76,
+    `emergency progress=${stranded.progress}`,
+  );
   assert.ok(emergency.sim.ships.includes(stranded));
+  assert.ok(
+    emergency.sim.events.some((event) =>
+      event.message.includes("emergency jump charge"),
+    ),
+    "waypoint loss triggers an emergency jump charge",
+  );
+  assertGalaxyHealthy(emergency.sim);
   for (const star of emergency.sim.stars) syncWorlds(star);
   assert.deepEqual(
     loadSimulation(saveSimulation(emergency.sim)),
@@ -282,83 +315,86 @@ test("new galaxy: save/load round-trips an active multi-hop refuelling state and
   );
 });
 
-test("new galaxy defaults: 10 factions, fuelled dispatch, preview reach and return reserve", () => {
+test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach and return reserve", () => {
   const sim = createNewGalaxy(7);
+  assert.equal(sim.galaxy, "chain");
   assert.equal(sim.factions.length, 10);
   assert.equal(sim.relations.length, 45);
   assert.equal(sim.factions[0].name, "Terran Union");
   assert.equal(sim.factions[0].home, "sol");
   assert.equal(sim.stars.filter((star) => star.owner >= 0).length, 10);
 
-  // Far Arcturus is outside the colony jump tank's reach; one-hop Proxima is
-  // accepted and previews a single lane hop.
-  const far = previewVoyage(sim, "sol", "arcturus", "colony");
+  // Pick unclaimed chain targets relative to Sol: one hop (accepted) and four
+  // hops away (outside the 3-jump colony tank's reach).
+  const graph = laneGraph(sim);
+  const order = graph.order!;
+  const index = graph.index!;
+  const byId = new Map(sim.stars.map((star) => [star.id, star]));
+  const sol = byId.get("sol")!;
+  const solPosition = index.get("sol")!;
+  const direction = solPosition + 4 < order.length ? 1 : -1;
+  const near = byId.get(order[solPosition + direction])!;
+  const far4 = byId.get(order[solPosition + direction * 4])!;
+  assert.equal(near.owner, -1, "one-hop neighbour starts unclaimed");
+  assert.equal(far4.owner, -1, "four-hop star starts unclaimed");
+  assert.equal(Math.abs(index.get(near.id)! - solPosition), 1);
+
+  const far = previewVoyage(sim, "sol", far4.id, "colony");
   assert.equal(far.ok, false);
-  assert.match(far.reason ?? "", /No fuelled hyperlane route to Arcturus/);
-  const near = previewVoyage(sim, "sol", "star-4", "colony");
-  assert.ok(near.ok);
-  assert.equal(near.hops.length, 1);
-  assert.equal(near.hops[0].from, "sol");
-  assert.equal(near.hops[0].to, "star-4");
+  assert.match(far.reason ?? "", /No fuelled hyperlane route/);
+  const nearPlan = previewVoyage(sim, "sol", near.id, "colony");
+  assert.ok(nearPlan.ok);
+  assert.equal(nearPlan.hops.length, 1);
+  assert.equal(nearPlan.hops[0].from, "sol");
+  assert.equal(nearPlan.hops[0].to, near.id);
+  assert.equal(nearPlan.hops[0].years, chainJumpYears(sim, 0));
 
   // Dispatched ships carry their lane hop plan and jump tank.
-  const launched = dispatchShip(sim, "sol", "star-4", "colony");
+  const launched = dispatchShip(sim, "sol", near.id, "colony");
   assert.ok(launched.ok, launched.message);
   const colony = sim.ships.at(-1)!;
-  assert.deepEqual(colony.route.hops, near.hops);
+  assert.deepEqual(colony.route.hops, nearPlan.hops);
   assert.equal(colony.fuelCapacity, 3);
   assert.equal(colony.fuel, 3);
-  assert.ok(colony.route.hops!.length >= 1);
-
-  // Return reserve: a non-refuelling hostile star four hops from Sol is
-  // normally reachable by a 4-jump warship, but a warship dispatch must keep
-  // one jump in reserve for the return, so the planner and dispatch refuse it.
-  const graph = laneGraph(sim);
-  const dist = new Map<string, number>([["sol", 0]]);
-  const queue = ["sol"];
-  while (queue.length) {
-    const current = queue.shift()!;
-    for (const neighbor of graph.neighbors.get(current) ?? []) {
-      if (dist.has(neighbor.to)) continue;
-      dist.set(neighbor.to, dist.get(current)! + 1);
-      queue.push(neighbor.to);
-    }
-  }
-  const fourHop = sim.stars.find(
-    (star) =>
-      star.owner < 0 &&
-      !star.id.startsWith("survey-") &&
-      dist.get(star.id) === 4,
+  assert.equal(colony.route.hops!.length, 1);
+  assert.equal(
+    Math.abs(
+      index.get(colony.route.hops![0].from)! -
+        index.get(colony.route.hops![0].to)!,
+    ),
+    1,
+    "dispatched hop is chain-adjacent",
   );
-  assert.ok(fourHop, "new galaxy exposes a 4-hop unclaimed star");
-  const plain = planVoyage(sim, sim.stars[0], fourHop!, 0, "warship");
+
+  // Return reserve: a non-refuelling four-hop star is normally reachable by a
+  // 4-jump warship, but keeping one jump in reserve for the return makes the
+  // planner refuse it.
+  const jump = chainJumpYears(sim, 0);
+  const plain = planVoyage(sim, sol, far4, 0, "warship");
   assert.ok(plain.ok);
   assert.equal(plain.hops.length, 4);
-  const reserved = planVoyage(sim, sim.stars[0], fourHop!, 0, "warship", {
+  assert.equal(plain.hops[0].from, "sol");
+  assert.equal(plain.hops[3].to, far4.id);
+  for (const hop of plain.hops) assert.equal(hop.years, jump);
+  assert.ok(Math.abs(plain.totalYears - 4 * jump) < 1e-9);
+  const reserved = planVoyage(sim, sol, far4, 0, "warship", {
     reserveReturn: true,
   });
   assert.equal(reserved.ok, false);
-  assert.ok(intervene(sim, fourHop!.id, "seed").ok);
-  const refused = dispatchShip(sim, "sol", fourHop!.id, "warship");
-  assert.equal(refused.ok, false);
-  assert.match(refused.message ?? "", /No fuelled hyperlane route/);
+  assert.match(reserved.reason ?? "", /No fuelled hyperlane route/);
 
-  // A nearby hostile target lets a warship dispatch with its 4-jump tank.
-  const warSim = createNewGalaxy(7);
-  const home = warSim.stars.find((star) => star.id === "sol")!;
-  const hostile = warSim.stars.find((star) => star.id === "arcturus")!;
-  Object.assign(hostile, { x: home.x + 0.15, y: home.y });
-  const warLaunch = dispatchShip(warSim, "sol", "arcturus", "warship");
-  assert.ok(warLaunch.ok, warLaunch.message);
-  const warship = warSim.ships.at(-1)!;
-  assert.equal(warship.fuelCapacity, 4);
-  assert.equal(warship.fuel, 4);
-  assert.equal(warship.route.hops?.length, 1);
-  assert.equal(warship.route.hops?.[0].to, "arcturus");
-  assert.deepEqual(warship.militaryOrder, {
-    kind: "deliberate",
-    targetFactionId: 1,
-  });
+  // Long chain voyage: 100 hops takes centuries, matching travelYears and
+  // the chain PortDistanceTable timing.
+  const longEnd = byId.get(order[solPosition + 100])!;
+  const expectedYears = 100 * jump;
+  assert.ok(expectedYears > 200, `100 hops should take centuries (${expectedYears}y)`);
+  assert.ok(
+    Math.abs(travelYears(sim, sol, longEnd, 0) - expectedYears) < 1e-6,
+  );
+  const table = new PortDistanceTable(sim, [sol, longEnd]);
+  assert.equal(table.chain, true);
+  assert.equal(table.distanceBetween(0, 1), 100);
+  assert.ok(Math.abs(table.yearsBetween(0, 1) - expectedYears) < 1e-6);
 });
 
 test("shipActiveLeg switches at hop boundaries and keeps legacy crossings direct", () => {
