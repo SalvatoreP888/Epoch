@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import { relationFor } from "./diplomacy";
 import {
   createSimulation,
@@ -11,12 +10,12 @@ import {
   RESOURCES,
   saveSimulation,
   SIMULATION_VERSION,
-  surveySystem,
   tick,
   type Ship,
   type Simulation,
 } from "./sim";
 import { syncWorlds } from "./worlds";
+import { previewVoyage } from "./hyperlanes";
 
 const observer = { autoPropulsion: true };
 
@@ -89,7 +88,17 @@ test("sandbox founds alien empires and grants independence with distinct lineage
   sim.nextAutonomy = 1e10;
   const sol = sim.stars[0];
   const colony = sim.stars[4];
-  const frontier = surveySystem(sim, lookupSurveySystem(sim.seed, "survey-2008")!);
+  // Hyperlane/fuel recalibration: survey systems are deliberately outside the
+  // lane network, so a survey frontier can never receive a dispatched warship.
+  // Use a nearby unclaimed primary star in Sol's home cluster instead; it is
+  // one hop from Sol and still an independent pre-spaceflight frontier world.
+  const frontier = sim.stars.find(
+    (star) =>
+      star.owner < 0 &&
+      star.id !== sol.id &&
+      star.id !== colony.id &&
+      previewVoyage(sim, sol.id, star.id, "colony").ok,
+  )!;
   assert.equal(intervene(sim, sol.id, "seed").ok, false);
   assert.ok(intervene(sim, frontier.id, "seed").ok);
   assert.equal(intervene(sim, frontier.id, "seed").ok, false);
@@ -165,7 +174,15 @@ test("version 4 saves keep existing accords and crossings when the new history l
   sim.ledger.initial.metal += 500;
   sim.ledger.initial.fuel += 200;
   sim.ledger.initial.food += 200;
-  assert.ok(dispatchShip(sim, "sol", "arcturus", "colony").ok);
+  // Hyperlane/fuel recalibration: far Arcturus is not fuelled-reachable by a
+  // 3-jump colony vessel. Dispatch to the nearest lane-reachable unclaimed
+  // star instead; the v4 migration assertions below are unchanged.
+  const colonyTarget = sim.stars.find(
+    (star) =>
+      star.owner < 0 &&
+      previewVoyage(sim, "sol", star.id, "colony").ok,
+  )!;
+  assert.ok(dispatchShip(sim, "sol", colonyTarget.id, "colony").ok);
   const legacy = JSON.parse(saveSimulation(sim));
   legacy.version = 4;
   for (const faction of legacy.factions) {
