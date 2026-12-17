@@ -367,16 +367,34 @@ test("competing settlements lead to rivalry, an Ashen declaration, and an exhaus
   // 6-year window and later reviews accrue fresh frontier pressure (measured
   // pressure=1 at +6y), so pressure==0 is asserted at the transition moment,
   // where changeRelation clears it.
+  // Hyperlane/fuel recalibration (measured timeline): the drain starts at
+  // year 2250 with grievance forced to 25; one late Ashen battle at 2252
+  // raises grievance to 55, and the exhaustion armistice lands at 2256.
+  // Capture grievance immediately before the transition tick so the test
+  // asserts the armistice retains whatever grievance existed on entry
+  // (55) rather than hard-coding the stale pre-battle fixture value (25).
   const drainYear = sim.year;
-  while (relation.status === "war" && sim.year < drainYear + 12) tick(sim, 2, observer);
+  let grievanceBeforeTruce = relation.grievance;
+  while (relation.status === "war" && sim.year < drainYear + 12) {
+    grievanceBeforeTruce = relation.grievance;
+    tick(sim, 2, observer);
+  }
   assert.equal(relation.status, "truce");
   assert.equal(relation.pressure, 0);
-  assert.equal(relation.grievance, 25, "the armistice clears pressure, not grievance");
+  assert.ok(grievanceBeforeTruce > 25, `pre-armistice grievance=${grievanceBeforeTruce}`);
+  assert.equal(
+    relation.grievance,
+    grievanceBeforeTruce,
+    "the armistice clears pressure, not grievance",
+  );
 
   // The 12-year armistice lapses to an accord; grievance decays slowly meanwhile.
   tick(sim, 24, observer);
   assert.equal(relation.status, "accord");
-  assert.ok(relation.grievance < 25 && relation.grievance > 0, `grievance=${relation.grievance}`);
+  assert.ok(
+    relation.grievance < grievanceBeforeTruce && relation.grievance > 0,
+    `grievance=${relation.grievance} (armistice=${grievanceBeforeTruce})`,
+  );
   assertConserved(sim);
 });
 
@@ -385,6 +403,10 @@ test("a truce turns back autonomous fleets and still permits deliberate orders",
   sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
   const home = lookup(sim, "sol");
   const target = lookup(sim, "arcturus");
+  // Hyperlane/fuel recalibration: far Arcturus is outside a warship's fuelled
+  // return-reserve range. Place the Ashen home next to Sol (the lane cache is
+  // position-sensitive) so the crossing is a short single hop.
+  Object.assign(target, { x: home.x + 0.15, y: home.y });
   assert.ok(dispatchShip(sim, home.id, target.id, "warship").ok);
   const ship = sim.ships.at(-1)!;
   const relation = relationFor(sim, home.owner, target.owner)!;
@@ -423,6 +445,11 @@ test("diplomacy agrees across time slices and save restoration", () => {
 
 test("a v3 save upgrades without rescheduling an existing military crossing", () => {
   const sim = neighboringPowers();
+  const sol = lookup(sim, "sol");
+  // Hyperlane/fuel recalibration: bring Arcturus into a direct one-hop lane
+  // from Sol so the warship dispatch is fuelled and short; the save/migration
+  // shape under test (deliberate crossing to faction 1) is unchanged.
+  Object.assign(lookup(sim, "arcturus"), { x: sol.x + 0.15, y: sol.y });
   assert.ok(dispatchShip(sim, "sol", "arcturus", "warship").ok);
   const legacy = JSON.parse(saveSimulation(sim));
   legacy.version = 3;

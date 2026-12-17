@@ -21,6 +21,13 @@ import {
   type Simulation,
 } from "./sim";
 import { syncWorlds } from "./worlds";
+import { planVoyage, previewVoyage } from "./hyperlanes";
+
+/** Move an in-flight ship to just short of its arrival step without rewriting
+ * the planned timetable (totalYears/arrivalYear), so hopping ships stay valid. */
+function landNextStep(ship: { progress: number; totalYears: number }) {
+  ship.progress = 1 - 0.05 / ship.totalYears;
+}
 
 function assertMaterials(sim: Simulation) {
   const actual = materialTotals(sim);
@@ -101,23 +108,35 @@ function assertMaterials(sim: Simulation) {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   const sol = sim.stars[0];
-  const neutral = sim.stars.find((s) => s.owner < 0)!;
+  // Hyperlane/fuel recalibration: Arcturus sits regions away and is outside a
+  // 3-jump colony tank's reach, so pick the nearest lane-reachable unclaimed
+  // star (Proxima Centauri in this fixture) instead of the first unclaimed one.
+  const neutral = sim.stars.find(
+    (s) =>
+      s.owner < 0 && previewVoyage(sim, sol.id, s.id, "colony").ok,
+  )!;
   const result = dispatchShip(sim, sol.id, neutral.id, "colony");
-  assert.ok(result.ok);
+  assert.ok(result.ok, result.message);
   const ship = sim.ships.at(-1)!;
-  ship.totalYears = 0.1;
+  assert.equal(ship.route.hops?.length, 1, "fixture uses a one-hop lane");
+  assert.equal(ship.fuelCapacity, 3);
+  assert.equal(ship.fuel, 3);
+  landNextStep(ship);
   tick(sim, 0.1);
   assert.equal(neutral.owner, 0);
   // Galaxy-depth Task 1: colony ships now land 20.0 settlers (was 2.0).
   assert.equal(neutral.population, 20.0);
   assertMaterials(sim);
   // A colony already claimed by the same faction accepts the arriving settlers.
-  const target = sim.stars.find((s) => s.owner < 0)!;
+  const target = sim.stars.find(
+    (s) => s.owner < 0 && previewVoyage(sim, sol.id, s.id, "colony").ok,
+  )!;
   assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
   const first = sim.ships.at(-1)!;
   assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
   const following = sim.ships.at(-1)!;
-  first.totalYears = following.totalYears = 0.1;
+  landNextStep(first);
+  landNextStep(following);
   tick(sim, 0.1);
   assert.ok(!sim.ships.includes(following));
   // Galaxy-depth Task 1: two colony ships land 20.0 settlers each (was 4.0 total).
@@ -125,20 +144,35 @@ function assertMaterials(sim: Simulation) {
   assertMaterials(sim);
   // Too-small settlements cannot duplicate inhabitants to crew a new vessel
   // (Galaxy-depth Task 1: the floor is now 20.0 passengers + 0.01 reserve,
-  // so a 20.0-population origin refuses).
+  // so a 20.0-population origin refuses). Pick a lane-reachable target from
+  // the new colony so the refusal is the population floor, not fuel range.
   neutral.population = 20.0;
-  const other = sim.stars.find((s) => s.owner < 0)!;
-  assert.equal(dispatchShip(sim, neutral.id, other.id, "colony").ok, false);
+  const other = sim.stars.find(
+    (s) =>
+      s.owner < 0 && previewVoyage(sim, neutral.id, s.id, "colony").ok,
+  )!;
+  const refused = dispatchShip(sim, neutral.id, other.id, "colony");
+  assert.equal(refused.ok, false);
+  assert.match(refused.message ?? "", /too few residents/);
 }
 {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
-  const target = sim.stars[1];
+  // Hyperlane/fuel recalibration: pick a one-hop hostile star within the
+  // warship's return-reserve range (the old fixture used far Arcturus).
+  const target = sim.stars.find(
+    (s) =>
+      s.owner < 0 &&
+      previewVoyage(sim, "sol", s.id, "warship").ok &&
+      planVoyage(sim, sim.stars[0], s, 0, "warship", { reserveReturn: true }).ok &&
+      s.id !== sim.ships[0].destination,
+  )!;
   assert.ok(intervene(sim, target.id, "seed").ok);
-  assert.ok(dispatchShip(sim, "sol", target.id, "warship").ok);
+  const launched = dispatchShip(sim, "sol", target.id, "warship");
+  assert.ok(launched.ok, launched.message);
   const ship = sim.ships.at(-1)!;
   target.owner = 0;
-  ship.totalYears = 0.1;
+  landNextStep(ship);
   const battles = sim.conflicts;
   tick(sim, 0.1);
   assert.equal(
@@ -363,8 +397,15 @@ function assertMaterials(sim: Simulation) {
   const sim = createSimulation();
   sim.nextAutonomy = Infinity;
   const sol = sim.stars[0];
-  const target = sim.stars.filter((star) => star.owner < 0).at(-1)!;
-  assert.ok(dispatchShip(sim, sol.id, target.id, "colony").ok);
+  // Hyperlane/fuel recalibration: the old fixture targeted the last catalog
+  // star (far outside colony jump range). Use a lane-reachable unclaimed star
+  // so the test exercises the turned-away colony's redirected return leg.
+  const target = sim.stars.find(
+    (star) =>
+      star.owner < 0 && previewVoyage(sim, sol.id, star.id, "colony").ok,
+  )!;
+  const dispatched = dispatchShip(sim, sol.id, target.id, "colony");
+  assert.ok(dispatched.ok, dispatched.message);
   const ship = sim.ships.at(-1)!;
   const departure = { year: ship.departureYear, arrival: ship.arrivalYear, duration: ship.totalYears };
   sim.research.completed.push("warp-drive");
