@@ -270,20 +270,21 @@ test("hyperlane web lane graph is one connected, branching, sparse web with symm
     laneEdgesForStars([...sim.stars, surveyStar], "chain"),
     edgesDirect,
   );
-  // Destroyed stars stay in the web so the network never splits; cache and
-  // hop-distance caches follow the rebuilt graph.
+  // Destroyed stars stay in the web so the network never splits; lane
+  // topology ignores destroyed state, so the cached graph and hop distances
+  // remain valid (same object identity keeps hop caches warm).
   const middleId = graph.edges[Math.floor(graph.edges.length / 2)].a;
   const middle = byId.get(middleId)!;
   const beforeHops = hopDistancesFrom(sim, "sol");
   middle.destroyed = true;
   const afterDestroy = laneGraph(sim);
-  assert.notEqual(afterDestroy, graph, "destroyed state invalidates the lane cache");
+  assert.equal(afterDestroy, graph, "destroyed state keeps the cached lane graph");
   assert.equal(afterDestroy.neighbors.size, n);
   assert.ok((afterDestroy.neighbors.get(middleId) ?? []).length >= 1);
   assert.deepEqual(afterDestroy.edges, graph.edges);
   const reached = hopDistancesFrom(sim, "sol");
   assert.equal(reached.size, n, "destroyed star stays connected in the web");
-  assert.notEqual(reached, beforeHops, "hop cache follows the rebuilt graph");
+  assert.equal(reached, beforeHops, "hop cache stays warm across destruction");
   assert.equal(laneGraph(sim), afterDestroy, "cached graph reused until inputs change");
 });
 

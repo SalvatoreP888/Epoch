@@ -8,6 +8,95 @@ import {
 import { lookupSurveySystem } from "./atlas/SurveyCatalog";
 import type { FactionRelation } from "./diplomacy";
 import type { Simulation, Star } from "./sim";
+
+/**
+ * Hyperlane-web galaxies (1,000-1,400 stars) compact browser save encoding.
+ *
+ * A late-game chain galaxy owns hundreds of stars, each with five facilities,
+ * several haulers, generated worlds carrying finite-mantle state, and ships
+ * whose hyperlane routes can span dozens of hops. Serializing those objects
+ * verbatim overflows the ~5 MB localStorage quota by ~year 6,000. The save
+ * payload therefore uses compact positional records for chain galaxies only:
+ *  - worlds: omitted; per-world mantle leftovers/consumed flags ride in a
+ *    tiny `mantles` tuple list and worlds regenerate deterministically;
+ *  - facilities/haulers: positional arrays expanded by migrateSimulation;
+ *  - ships: uniform-year hyperlane hop routes become `hopIds` + `hopYears`.
+ * Legacy galaxies keep the original stripped JSON shape.
+ */
+function compactChainStar(star: Star): Star {
+  const out = {
+    ...star,
+    receipts: [],
+    worlds: [],
+    facilities: (star.facilities || []).map((facility) => [
+      facility.id,
+      facility.kind,
+      facility.name,
+      facility.inventory?.ore ?? 0,
+      facility.inventory?.metal ?? 0,
+      facility.inventory?.fuel ?? 0,
+      facility.inventory?.food ?? 0,
+      facility.inventory?.science ?? 0,
+      facility.production,
+      facility.reserves === undefined ? null : facility.reserves,
+      facility.worldIndex,
+      facility.location,
+    ]),
+    haulers: (star.haulers || []).map((hauler) => [
+      hauler.id,
+      hauler.name,
+      hauler.origin,
+      hauler.destination,
+      hauler.cargo?.ore ?? 0,
+      hauler.cargo?.metal ?? 0,
+      hauler.cargo?.fuel ?? 0,
+      hauler.cargo?.food ?? 0,
+      hauler.cargo?.science ?? 0,
+      hauler.progress,
+      hauler.totalYears,
+      hauler.originWorld,
+      hauler.destinationWorld,
+      hauler.mode,
+      hauler.departureYear,
+      hauler.arrivalYear,
+      hauler.originPhase,
+      hauler.destinationPhase,
+    ]),
+  } as unknown as Star & { mantles?: unknown[] };
+  const mantles: Array<[number, number | null, number]> = [];
+  for (const world of star.worlds || []) {
+    if (world.mantleLeft !== undefined || world.consumed === true) {
+      mantles.push([
+        world.index,
+        world.mantleLeft === undefined ? null : world.mantleLeft,
+        world.consumed === true ? 1 : 0,
+      ]);
+    }
+  }
+  if (mantles.length > 0) out.mantles = mantles;
+  else delete out.mantles;
+  return out;
+}
+
+function compactShipRoute(ship: Simulation["ships"][number]) {
+  const route = ship.route;
+  const hops = route?.hops;
+  if (!Array.isArray(hops) || hops.length <= 1) return ship;
+  const firstYears = hops[0].years;
+  if (!Number.isFinite(firstYears)) return ship;
+  for (let i = 1; i < hops.length; i++) {
+    if (hops[i].years !== firstYears || hops[i].from !== hops[i - 1].to)
+      return ship;
+  }
+  const compactRoute = {
+    ...route,
+    hops: undefined,
+    hopIds: [hops[0].from, ...hops.map((hop) => hop.to)],
+    hopYears: firstYears,
+  };
+  return { ...ship, route: compactRoute } as unknown as Simulation["ships"][number];
+}
+
 const KEY = "epoch-galaxy-v1";
 // An untouched catalog system is fully described by its seed and designation.
 // The compact representation preserves exploration order even after thousands of visits.
@@ -111,7 +200,9 @@ export function saveGame(sim: Simulation) {
     // consumed === true or mantleLeft !== undefined) keeps its worlds array
     // as-is — regenerated worlds would lose that state. The size impact is
     // tiny (a handful of numbers per affected star).
+    const chainGalaxy = sim.galaxy === "chain";
     const stars = sim.stars.map((star) => {
+      if (chainGalaxy) return saveStar(compactChainStar(star), sim.seed);
       const keepWorlds = (star.worlds || []).some(
         (w) => w.consumed === true || w.mantleLeft !== undefined,
       );
@@ -153,7 +244,14 @@ export function saveGame(sim: Simulation) {
       KEY,
       JSON.stringify({
         version: SIMULATION_VERSION,
-        sim: { ...sim, stars, relations },
+        sim: {
+          ...sim,
+          stars,
+          relations,
+          ...(chainGalaxy
+            ? { ships: sim.ships.map(compactShipRoute) }
+            : {}),
+        },
       }),
     );
     return true;

@@ -90,10 +90,17 @@ export function fuelCapacityForKind(kind: ShipKind): number {
  */
 export function chainJumpYearsForSpeed(speed: number): number {
   if (Number.isNaN(speed)) return 12;
+  const cached = chainJumpYearsCache.get(speed);
+  if (cached !== undefined) return cached;
+  let years: number;
   if (speed <= 1)
-    return Math.max(6, 12 - 6 * Math.sqrt(Math.max(0, speed)));
-  return Math.max(3, 6 - Math.log10(speed));
+    years = Math.max(6, 12 - 6 * Math.sqrt(Math.max(0, speed)));
+  else years = Math.max(3, 6 - Math.log10(speed));
+  if (chainJumpYearsCache.size > 256) chainJumpYearsCache.clear();
+  chainJumpYearsCache.set(speed, years);
+  return years;
 }
+const chainJumpYearsCache = new Map<number, number>();
 
 /** Years one hyperlane-web hop takes for `owner`'s current drive. */
 export function chainJumpYears(sim: Simulation, owner = 0): number {
@@ -229,8 +236,93 @@ export function laneEdgesForStars(
 
 const laneGraphCache = new WeakMap<
   Simulation,
-  { signature: string; graph: LaneGraph }
+  {
+    signature: string;
+    graph: LaneGraph;
+  }
 >();
+const chainGraphCache = new WeakMap<
+  Simulation,
+  {
+    stars: readonly Star[];
+    length: number;
+    graph: LaneGraph;
+  }
+>();
+
+interface ChainHopNetwork {
+  index: Map<string, number>;
+  row(fromId: string): Int16Array | undefined;
+}
+const chainHopNetworkCache = new WeakMap<
+  LaneGraph,
+  {
+    api: ChainHopNetwork;
+    n: number;
+    index: Map<string, number>;
+    neighbors: Int32Array[];
+    matrix: Int16Array;
+    filled: Uint8Array;
+  }
+>();
+function chainHopNetworkForGraph(graph: LaneGraph): ChainHopNetwork {
+  const cached = chainHopNetworkCache.get(graph);
+  if (cached) return cached.api;
+  const ids = [...graph.neighbors.keys()];
+  const n = ids.length;
+  const index = new Map<string, number>();
+  for (let i = 0; i < n; i++) index.set(ids[i], i);
+  const neighbors: Int32Array[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const idsOut = (graph.neighbors.get(ids[i]) ?? []).map(
+      (neighbor) => index.get(neighbor.to) ?? -1,
+    );
+    const clean = idsOut.filter((to) => to >= 0);
+    neighbors[i] = Int32Array.from(clean);
+  }
+  const matrix = new Int16Array(n * n);
+  matrix.fill(-1);
+  const filled = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const api: ChainHopNetwork = {
+    index,
+    row(fromId: string): Int16Array | undefined {
+      const source = index.get(fromId);
+      if (source === undefined) return undefined;
+      const base = source * n;
+      if (!filled[source]) {
+        const row = matrix.subarray(base, base + n);
+        // BFS in the web graph; n <= 1,400 so an Int16 row is ample.
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = source;
+        row[source] = 0;
+        while (head < tail) {
+          const current = queue[head++];
+          const next = row[current] + 1;
+          const adj = neighbors[current];
+          for (let k = 0; k < adj.length; k++) {
+            const to = adj[k];
+            if (row[to] !== -1) continue;
+            row[to] = next;
+            queue[tail++] = to;
+          }
+        }
+        filled[source] = 1;
+      }
+      return matrix.subarray(base, base + n);
+    },
+  };
+  chainHopNetworkCache.set(graph, {
+    api,
+    n,
+    index,
+    neighbors,
+    matrix,
+    filled,
+  });
+  return api;
+}
 
 /** Unweighted lane-hop distances from `fromId` (cached per live lane graph). */
 export function hopDistancesFrom(
@@ -247,32 +339,40 @@ export function hopDistance(
   toId: string,
 ): number {
   if (fromId === toId) return 0;
+  if (sim.galaxy === "chain") {
+    const network = chainHopNetworkForGraph(laneGraph(sim));
+    const target = network.index.get(toId);
+    if (target === undefined) return Infinity;
+    const row = network.row(fromId);
+    if (!row) return Infinity;
+    const hops = row[target];
+    return hops >= 0 ? hops : Infinity;
+  }
   return hopDistancesFrom(sim, fromId).get(toId) ?? Infinity;
+}
+
+/** Dense numeric hop-distance network for chain galaxies (hot table loops). */
+export function hopNetworkFor(sim: Simulation): ChainHopNetwork {
+  return chainHopNetworkForGraph(laneGraph(sim));
 }
 
 export { buildHyperlaneWeb };
 
-export function laneGraph(sim: Simulation): LaneGraph {
-  const chain = sim.galaxy === "chain";
-  let signature = chain ? "chain|" : "";
-  for (const star of sim.stars) {
-    if (star.id.startsWith("survey-")) continue;
-    signature += `${star.id}:${star.x}:${star.y}:${star.destroyed ? 1 : 0};`;
-  }
-  const cached = laneGraphCache.get(sim);
-  if (cached && cached.signature === signature) return cached.graph;
-  let edges: LaneEdge[];
-  let chainNodes: Array<Pick<Star, "id" | "x" | "y">> = [];
-  if (chain) {
-    // Include destroyed stars so the hyperlane web stays connected; only
-    // survey entries stay off the lane graph.
-    chainNodes = sim.stars.filter((star) => !star.id.startsWith("survey-"));
-    edges = chainLanePlan(chainNodes).edges;
-  } else {
-    edges = laneEdgesForStars(
-      sim.stars.filter((star) => !star.id.startsWith("survey-") && !star.destroyed),
-    );
-  }
+/**
+ * Cached hyperlane-web lane graph for chain galaxies. Star positions and ids
+ * are fixed when the galaxy is created and destroyed stars stay in the web,
+ * so the graph depends only on the `sim.stars` list identity/length: O(1)
+ * lookup, stable graph identity, and warm hop-distance caches.
+ */
+function chainLaneGraph(sim: Simulation): LaneGraph {
+  const stars = sim.stars;
+  const cached = chainGraphCache.get(sim);
+  if (cached && cached.stars === stars && cached.length === stars.length)
+    return cached.graph;
+  // Include destroyed stars so the hyperlane web stays connected; only
+  // survey entries stay off the lane graph.
+  const chainNodes = stars.filter((star) => !star.id.startsWith("survey-"));
+  const edges = chainLanePlan(chainNodes).edges;
   const neighbors = new Map<string, LaneNeighbor[]>();
   for (const edge of edges) {
     const a = neighbors.get(edge.a);
@@ -282,9 +382,35 @@ export function laneGraph(sim: Simulation): LaneGraph {
     if (b) b.push({ to: edge.a, distanceLY: edge.distanceLY });
     else neighbors.set(edge.b, [{ to: edge.a, distanceLY: edge.distanceLY }]);
   }
-  if (chain) {
-    for (const star of chainNodes)
-      if (!neighbors.has(star.id)) neighbors.set(star.id, []);
+  for (const star of chainNodes)
+    if (!neighbors.has(star.id)) neighbors.set(star.id, []);
+  for (const list of neighbors.values())
+    list.sort((x, y) => x.to.localeCompare(y.to));
+  const graph: LaneGraph = { edges, neighbors };
+  chainGraphCache.set(sim, { stars, length: stars.length, graph });
+  return graph;
+}
+
+export function laneGraph(sim: Simulation): LaneGraph {
+  if (sim.galaxy === "chain") return chainLaneGraph(sim);
+  let signature = "";
+  for (const star of sim.stars) {
+    if (star.id.startsWith("survey-")) continue;
+    signature += `${star.id}:${star.x}:${star.y}:${star.destroyed ? 1 : 0};`;
+  }
+  const cached = laneGraphCache.get(sim);
+  if (cached && cached.signature === signature) return cached.graph;
+  const edges = laneEdgesForStars(
+    sim.stars.filter((star) => !star.id.startsWith("survey-") && !star.destroyed),
+  );
+  const neighbors = new Map<string, LaneNeighbor[]>();
+  for (const edge of edges) {
+    const a = neighbors.get(edge.a);
+    if (a) a.push({ to: edge.b, distanceLY: edge.distanceLY });
+    else neighbors.set(edge.a, [{ to: edge.b, distanceLY: edge.distanceLY }]);
+    const b = neighbors.get(edge.b);
+    if (b) b.push({ to: edge.a, distanceLY: edge.distanceLY });
+    else neighbors.set(edge.b, [{ to: edge.a, distanceLY: edge.distanceLY }]);
   }
   for (const list of neighbors.values())
     list.sort((x, y) => x.to.localeCompare(y.to));
@@ -418,41 +544,21 @@ interface PlannerSetup {
   jumpYears: number;
 }
 
-function preparePlanner(
-  sim: Simulation,
-  owner: number,
-  kind: ShipKind,
-  options: VoyageOptions,
-): PlannerSetup {
-  const capacity = fuelCapacityForKind(kind);
-  const startingFuel = normalizeStartingFuel(options.fuel, capacity);
-  const chain = sim.galaxy === "chain";
-  const graph = laneGraph(sim);
-  // Chain galaxies keep destroyed stars in the hyperlane web so the network
-  // stays connected; only survey entries stay off the lane graph.
+interface PlannerBase {
+  nodes: Star[];
+  indexById: Map<string, number>;
+  adjacency: Array<Array<{ to: number; distanceLY: number }>>;
+}
+const plannerBaseCache = new WeakMap<LaneGraph, PlannerBase>();
+/** Stable sorted node list + id index + adjacency per cached chain web graph. */
+function chainPlannerBase(sim: Simulation, graph: LaneGraph): PlannerBase {
+  const cached = plannerBaseCache.get(graph);
+  if (cached) return cached;
   const nodes = sim.stars
-    .filter((star) => !star.id.startsWith("survey-") && (chain || !star.destroyed))
+    .filter((star) => !star.id.startsWith("survey-"))
     .sort((a, b) => a.id.localeCompare(b.id));
   const indexById = new Map<string, number>();
   for (let i = 0; i < nodes.length; i++) indexById.set(nodes[i].id, i);
-  const allowedOwners = new Set<number>();
-  if (Number.isInteger(owner) && owner >= 0) {
-    allowedOwners.add(owner);
-    for (const relation of sim.relations ?? []) {
-      if (relation?.status !== "accord" || !Array.isArray(relation.factions))
-        continue;
-      const [a, b] = relation.factions;
-      if (a === owner) allowedOwners.add(b);
-      else if (b === owner) allowedOwners.add(a);
-    }
-  }
-  const refuelCap = nodes.map(
-    (star) =>
-      !star.destroyed &&
-      star.owner >= 0 &&
-      allowedOwners.has(star.owner) &&
-      star.facilities.some((facility) => facility?.kind === "port"),
-  );
   const adjacency = nodes.map((star) => {
     const list = graph.neighbors.get(star.id) ?? [];
     const result: Array<{ to: number; distanceLY: number }> = [];
@@ -463,6 +569,92 @@ function preparePlanner(
     result.sort((x, y) => nodes[x.to].id.localeCompare(nodes[y.to].id));
     return result;
   });
+  const base = { nodes, indexById, adjacency };
+  plannerBaseCache.set(graph, base);
+  return base;
+}
+
+const starLookupCache = new WeakMap<
+  readonly Star[],
+  { length: number; map: Map<string, Star> }
+>();
+function starLookupMap(sim: Simulation): Map<string, Star> {
+  const cached = starLookupCache.get(sim.stars);
+  if (cached && cached.length === sim.stars.length) return cached.map;
+  const map = new Map<string, Star>();
+  for (const star of sim.stars) if (!map.has(star.id)) map.set(star.id, star);
+  starLookupCache.set(sim.stars, { length: sim.stars.length, map });
+  return map;
+}
+
+function preparePlanner(
+  sim: Simulation,
+  owner: number,
+  kind: ShipKind,
+  options: VoyageOptions,
+): PlannerSetup {
+  const capacity = fuelCapacityForKind(kind);
+  const startingFuel = normalizeStartingFuel(options.fuel, capacity);
+  const chain = sim.galaxy === "chain";
+  const graph = laneGraph(sim);
+  let nodes: Star[];
+  let indexById: Map<string, number>;
+  let adjacency: Array<Array<{ to: number; distanceLY: number }>>;
+  if (chain) {
+    // Hyperlane-web galaxies never remove destroyed stars from the network;
+    // the sorted node list, id index and adjacency are shared across every
+    // voyage plan until the lane graph itself changes.
+    const base = chainPlannerBase(sim, graph);
+    nodes = base.nodes;
+    indexById = base.indexById;
+    adjacency = base.adjacency;
+  } else {
+    nodes = sim.stars
+      .filter((star) => !star.id.startsWith("survey-") && !star.destroyed)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    indexById = new Map<string, number>();
+    for (let i = 0; i < nodes.length; i++) indexById.set(nodes[i].id, i);
+    adjacency = nodes.map((star) => {
+      const list = graph.neighbors.get(star.id) ?? [];
+      const result: Array<{ to: number; distanceLY: number }> = [];
+      for (const neighbor of list) {
+        const to = indexById.get(neighbor.to);
+        if (to !== undefined) result.push({ to, distanceLY: neighbor.distanceLY });
+      }
+      result.sort((x, y) => nodes[x.to].id.localeCompare(nodes[y.to].id));
+      return result;
+    });
+  }
+  const allowedOwners = new Set<number>();
+  if (Number.isInteger(owner) && owner >= 0) {
+    allowedOwners.add(owner);
+    const relations = sim.relations;
+    if (relations && relations.length > 0) {
+      for (let i = 0; i < relations.length; i++) {
+        const relation = relations[i];
+        if (relation?.status !== "accord" || !Array.isArray(relation.factions))
+          continue;
+        const [a, b] = relation.factions;
+        if (a === owner) allowedOwners.add(b);
+        else if (b === owner) allowedOwners.add(a);
+      }
+    }
+  }
+  const refuelCap = new Array<boolean>(nodes.length);
+  for (let ni = 0; ni < nodes.length; ni++) {
+    const star = nodes[ni];
+    let canRefuel = false;
+    if (!star.destroyed && star.owner >= 0 && allowedOwners.has(star.owner)) {
+      const facilities = star.facilities;
+      for (let fi = 0; fi < facilities.length; fi++) {
+        if (facilities[fi]?.kind === "port") {
+          canRefuel = true;
+          break;
+        }
+      }
+    }
+    refuelCap[ni] = canRefuel;
+  }
   const speed = shipSpeed(sim, owner);
   return {
     capacity,
@@ -668,7 +860,7 @@ function starAvailabilityReason(
     return `${star.name ?? star.id} is not connected to the hyperlane network.`;
   if (star.destroyed)
     return `${star.name ?? star.id} is not connected to the hyperlane network.`;
-  const actual = sim.stars.find((candidate) => candidate.id === star.id);
+  const actual = starLookupMap(sim).get(star.id);
   if (!actual || actual.destroyed || actual.id.startsWith("survey-"))
     return `${star.name ?? star.id} is not connected to the hyperlane network.`;
   if (indexById && !indexById.has(star.id))

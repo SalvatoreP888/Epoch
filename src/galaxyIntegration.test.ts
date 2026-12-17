@@ -24,6 +24,7 @@ import {
   previewVoyage,
 } from "./hyperlanes";
 import { getWorlds, shipActiveLeg, syncWorlds } from "./worlds";
+import { loadGame, saveGame } from "./persistence";
 
 const observer = { autoPropulsion: true };
 
@@ -454,6 +455,112 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.equal(table.chain, true);
   assert.equal(table.distanceBetween(0, 1), longHops);
   assert.ok(Math.abs(table.yearsBetween(0, 1) - expectedYears) < 1e-6);
+});
+
+test("new chain galaxy: automatic foundings stop at the shared crowding cap (one web, bounded relations)", () => {
+  const sim = createNewGalaxy(7);
+  tick(sim, 1200, observer); // 2200 -> 3400: uncapped run reached 72+ factions here
+  assert.ok(
+    sim.factions.length <= 72,
+    `factions ${sim.factions.length} must respect the crowding cap`,
+  );
+  assert.ok(
+    sim.factions.length >= 60,
+    "early history still founds a healthy crowd of civilizations",
+  );
+  assert.equal(
+    sim.relations.length,
+    (sim.factions.length * (sim.factions.length - 1)) / 2,
+    "one diplomacy relation per faction pair",
+  );
+  const homeOwners = new Set(
+    sim.factions
+      .filter((faction) => faction.id < 10)
+      .map((faction) => faction.id),
+  );
+  assert.equal(homeOwners.size, 10);
+});
+
+test("chain browser saves compact worlds/mantles, facilities, haulers and hop routes losslessly", () => {
+  const storage = new Map<string, string>();
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => (storage.has(key) ? storage.get(key)! : null),
+      setItem: (key: string, value: string) => {
+        storage.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        storage.delete(key);
+      },
+      clear: () => storage.clear(),
+    },
+  });
+  try {
+    const sim = createNewGalaxy(7);
+    const sol = sim.stars.find((star) => star.id === "sol")!;
+    const worlds = getWorlds(sim, sol);
+    assert.ok(worlds.length >= 2);
+    worlds[0].mantleLeft = 123.5;
+    worlds[1].mantleLeft = 0;
+    worlds[1].consumed = true;
+    const ship = sim.ships[0];
+    const hopIds = ["sol", ...(sim.stars.slice(1, 4).map((star) => star.id))];
+    ship.route.hops = [
+      { from: hopIds[0], to: hopIds[1], years: 7.5 },
+      { from: hopIds[1], to: hopIds[2], years: 7.5 },
+      { from: hopIds[2], to: hopIds[3], years: 7.5 },
+    ];
+    ship.route.origin.starId = hopIds[0];
+    ship.route.destination.starId = hopIds[3];
+    const liveFacilities = JSON.stringify(sol.facilities);
+    const liveHaulers = JSON.stringify(sol.haulers);
+    assert.ok(saveGame(sim));
+    const saved = JSON.parse(storage.get("epoch-galaxy-v1")!);
+    const savedSol = saved.sim.stars.find(
+      (entry: { id?: string } | string) =>
+        typeof entry === "object" && entry !== null && entry.id === "sol",
+    ) as {
+      worlds: unknown[];
+      mantles?: number[][];
+      facilities: unknown[];
+      haulers: unknown[];
+    };
+    assert.deepEqual(savedSol.worlds, [], "chain save strips worlds array");
+    assert.ok(Array.isArray(savedSol.mantles), "mantle state travels compactly");
+    assert.deepEqual(savedSol.mantles![0], [worlds[0].index, 123.5, 0]);
+    assert.deepEqual(savedSol.mantles![1], [worlds[1].index, 0, 1]);
+    assert.ok(
+      Array.isArray(savedSol.facilities[0]),
+      "chain facilities compact to positional tuples",
+    );
+    assert.ok(
+      Array.isArray(savedSol.haulers[0]),
+      "chain haulers compact to positional tuples",
+    );
+    const savedShip = saved.sim.ships[0];
+    assert.equal(savedShip.route.hops, undefined);
+    assert.deepEqual(savedShip.route.hopIds, hopIds);
+    assert.equal(savedShip.route.hopYears, 7.5);
+
+    const loaded = loadGame();
+    const loadedSol = loaded.stars.find((star) => star.id === "sol")!;
+    assert.equal(loadedSol.worlds[0].mantleLeft, 123.5);
+    assert.equal(loadedSol.worlds[1].mantleLeft, 0);
+    assert.equal(loadedSol.worlds[1].consumed, true);
+    assert.equal(JSON.stringify(loadedSol.facilities), liveFacilities);
+    assert.equal(JSON.stringify(loadedSol.haulers), liveHaulers);
+    const loadedShip = loaded.ships.find((entry) => entry.id === ship.id)!;
+    assert.deepEqual(loadedShip.route.hops, ship.route.hops);
+    assert.equal("hopIds" in loadedShip.route, false);
+    assert.equal("hopYears" in loadedShip.route, false);
+    assert.equal(loaded.factions.length, sim.factions.length);
+    assert.equal(loaded.relations.length, sim.relations.length);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
 });
 
 test("shipActiveLeg switches at hop boundaries and keeps legacy crossings direct", () => {

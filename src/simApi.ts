@@ -18,6 +18,17 @@ import type {
 
 export type DoctrineId = "swarm" | "elite" | "fortress" | "mercantile" | "raider";
 
+/**
+ * Crowding cap on automatically founded successor civilizations (independence
+ * reviews, revolts and periphery breakaways). Every new polity adds a
+ * diplomacy relation with every existing one, so uncapped foundings make
+ * relations, save payloads and reviews grow quadratically. 72 keeps a
+ * 1,000-1,400 star galaxy bounded (2,556 relations) while leaving plenty of
+ * room for history; god interventions and crises are explicit events outside
+ * the cap.
+ */
+export const FACTION_CROWDING_CAP = 72;
+
 /** Multiplicative modifiers derived from an empire's identity card. 1 = neutral. */
 export interface IdentityModifiers {
   mineOutput: number;

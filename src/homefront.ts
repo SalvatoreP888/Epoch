@@ -17,7 +17,7 @@ import type {
   WarAimsInfo,
   WarRecord,
 } from "./simApi";
-import { hashInt, hashUnit } from "./simApi";
+import { FACTION_CROWDING_CAP, hashInt, hashUnit } from "./simApi";
 import { warForRelation } from "./story";
 
 // --- War support / exhaustion -------------------------------------------------
@@ -72,7 +72,8 @@ const PERIPHERY_DISTANCE_FRACTION = 0.6;
 // New periphery nations stop forming once the galaxy is already crowded:
 // each new polity adds a relation with every other one, so uncapped foundings
 // make late-game saves grow quadratically (localStorage quota is ~5 MB).
-const BREAKAWAY_FACTION_CAP = 72;
+// Shares the same crowding cap as the core independence review and revolts.
+const BREAKAWAY_FACTION_CAP = FACTION_CROWDING_CAP;
 
 // --- Revolt name generation ---------------------------------------------------
 const REVOLT_NAME_SUFFIXES = [
@@ -520,6 +521,25 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     // either returns to its former owner or founds an independent nation.
     const formerOwnerId = occupation.formerOwner;
     const capturer = owner;
+    const former =
+      typeof formerOwnerId === "number"
+        ? sim.factions[formerOwnerId]
+        : undefined;
+    const returnsToFormer = Boolean(
+      former &&
+        former.id === formerOwnerId &&
+        former.id !== capturer.id &&
+        ownsAnyStar(sim, former.id),
+    );
+    // A revolt that would found a brand-new polity respects the crowding cap
+    // on chain galaxies: if the former owner is gone, the review simply fails
+    // like a missed roll and the occupation continues.
+    if (
+      !returnsToFormer &&
+      sim.galaxy === "chain" &&
+      sim.factions.length >= FACTION_CROWDING_CAP
+    )
+      continue;
     revoltTouchedStars.add(star.id);
     delete star.occupation;
     const overrun = Number.isFinite(star.troops)
@@ -533,16 +553,7 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
       star.population = Math.max(0, population - overrun);
       sim.troopsLost += overrun;
     }
-    const former =
-      typeof formerOwnerId === "number"
-        ? sim.factions[formerOwnerId]
-        : undefined;
-    if (
-      former &&
-      former.id === formerOwnerId &&
-      former.id !== capturer.id &&
-      ownsAnyStar(sim, former.id)
-    ) {
+    if (returnsToFormer && former) {
       star.owner = former.id;
       api.log(
         sim,

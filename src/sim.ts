@@ -46,6 +46,7 @@ import {
 import { reviewEvents } from "./events";
 import { occupationOutputFactor, reviewHomeFront } from "./homefront";
 import { reviewCrisis } from "./crisis";
+import { FACTION_CROWDING_CAP } from "./simApi";
 import { applyNudge, type NudgeKind } from "./nudges";
 import type {
   AlmanacEntry,
@@ -100,6 +101,7 @@ import {
   fuelCapacityForKind,
   hopDistance,
   hopDistancesFrom,
+  hopNetworkFor,
   laneGraph,
   planVoyage,
   planVoyagesFrom,
@@ -1907,8 +1909,8 @@ function dispatch(
       message:
         "Troop transports are launched with dispatchTroops so their cargo can be sized to the voyage.",
     };
-  const origin = sim.stars.find((s) => s.id === originId),
-    destination = sim.stars.find((s) => s.id === destinationId);
+  const origin = starById(sim, originId),
+    destination = starById(sim, destinationId);
   if (!origin || !destination || origin === destination)
     return { ok: false, message: "Choose two different star systems." };
   if (origin.owner < 0 || origin.destroyed || destination.destroyed)
@@ -2093,8 +2095,8 @@ function launchTroopTransport(
   troops: number,
   intent: "deliberate" | "autonomous",
 ): ActionResult {
-  const origin = sim.stars.find((s) => s.id === originId),
-    destination = sim.stars.find((s) => s.id === destinationId);
+  const origin = starById(sim, originId),
+    destination = starById(sim, destinationId);
   if (!origin || !destination || origin === destination)
     return { ok: false, message: "Choose two different star systems." };
   if (origin.owner < 0 || origin.destroyed || destination.destroyed)
@@ -2833,37 +2835,51 @@ function simulateWorld(
   }
   const barrenOre = barrenRate * dt;
   if (barrenOre > 0) {
-    const candidates: World[] = [];
-    for (const world of star.worlds || []) {
+    const worlds = star.worlds || [];
+    // Lazy-init every barren world's mantle, then drain largest-first. An
+    // allocation-free repeated-max selection replaces the per-step candidate
+    // array + sort: the same (mantleLeft desc, index asc) order and arithmetic,
+    // without sorting thousands of stars' world lists ten times a year.
+    for (let wi = 0; wi < worlds.length; wi++) {
+      const world = worlds[wi];
       if (world.habitability >= 0.3 || world.consumed) continue;
       if (world.mantleLeft === undefined)
         world.mantleLeft = world.radiusAU * MANTLE_KT_PER_AU;
-      if (world.mantleLeft > 0) candidates.push(world);
     }
-    candidates.sort(
-      (a, b) => b.mantleLeft! - a.mantleLeft! || a.index - b.index,
-    );
     let amountLeft = barrenOre;
     let solid = 0;
     let consumedAny = false;
-    for (const world of candidates) {
-      if (amountLeft <= 0) break;
-      const take = Math.min(world.mantleLeft!, amountLeft);
-      world.mantleLeft! -= take;
+    while (amountLeft > 0) {
+      let pick: World | undefined;
+      for (let wi = 0; wi < worlds.length; wi++) {
+        const world = worlds[wi];
+        if (world.habitability >= 0.3 || world.consumed) continue;
+        const left = world.mantleLeft;
+        if (left === undefined || !(left > 0)) continue;
+        if (
+          !pick ||
+          left > pick.mantleLeft! ||
+          (left === pick.mantleLeft! && world.index < pick.index)
+        )
+          pick = world;
+      }
+      if (!pick) break;
+      const take = Math.min(pick.mantleLeft!, amountLeft);
+      pick.mantleLeft! -= take;
       solid += take;
       amountLeft -= take;
-      if (world.mantleLeft! <= 1e-9) {
-        world.mantleLeft = 0;
-        if (!world.consumed) {
-          world.consumed = true;
+      if (pick.mantleLeft! <= 1e-9) {
+        pick.mantleLeft = 0;
+        if (!pick.consumed) {
+          pick.consumed = true;
           consumedAny = true;
           log(
             sim,
             "system",
-            `${star.name}'s ${world.name} has been broken down for materials.`,
+            `${star.name}'s ${pick.name} has been broken down for materials.`,
             star.id,
           );
-          onWorldConsumed(sim, star, world.name);
+          onWorldConsumed(sim, star, pick.name);
         }
       }
     }
@@ -3077,7 +3093,7 @@ function refuelShipAtPort(
   capacity: number,
 ): number {
   if (fuel >= capacity) return fuel;
-  const star = sim.stars.find((candidate) => candidate.id === starId);
+  const star = starByIdMap(sim).get(starId);
   if (!star || !canRefuelAt(sim, star, ship.owner)) return fuel;
   const port = star.facilities.find((facility) => facility?.kind === "port");
   if (!port) return fuel;
@@ -3110,7 +3126,7 @@ export function redirectVessel(
   if (!plan.ok && fuel < capacity) {
     // A ship docking at an owned or accord port tops up its jump tank before
     // routing home.
-    const fromStar = sim.stars.find((star) => star.id === from.id);
+    const fromStar = starById(sim, from.id);
     if (fromStar && canRefuelAt(sim, fromStar, ship.owner)) {
       const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
         fuel: capacity,
@@ -3280,7 +3296,7 @@ function advanceShip(sim: Simulation, ship: Ship, dt: number): boolean {
       if (fuel < 1) {
         // Safety valve for a waypoint that changed hands mid-flight: every
         // ship can jury-rig one emergency jump rather than strand forever.
-        const star = sim.stars.find((candidate) => candidate.id === waypointId);
+        const star = starById(sim, waypointId);
         fuel = 1;
         log(
           sim,
@@ -3309,7 +3325,7 @@ function friendlyTerminal(
   from: Star,
   homeId: string,
 ) {
-  const home = sim.stars.find((star) => star.id === homeId);
+  const home = starById(sim, homeId);
   if (home?.owner === ship.owner && operatingPort(home)) return home;
   if (sim.galaxy === "chain") {
     const hopsFromMap = hopDistancesFrom(sim, from.id);
@@ -3546,7 +3562,7 @@ function permittedBattle(sim: Simulation, ship: Ship, target: Star) {
       ? relation
       : undefined;
   if (relation.status !== "war") {
-    const origin = sim.stars.find((star) => star.id === ship.origin);
+    const origin = starById(sim, ship.origin);
     if (origin?.owner === ship.owner) rememberPorts(relation, origin, target);
     changeRelation(
       sim,
@@ -3683,7 +3699,7 @@ function arriveTroopTransport(
 }
 
 function arrive(sim: Simulation, ship: Ship): Arrival {
-  const target = sim.stars.find((s) => s.id === ship.destination)!;
+  const target = starById(sim, ship.destination)!;
   if (target.destroyed) {
     const message = `${ship.name} was lost in the remnants of ${target.name}.`;
     if (ship.trade)
@@ -3852,7 +3868,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     // into the new colony unaccounted — it is lost, recorded as consumed.
     sim.ledger.consumed.metal += sanitizedSalvageMetal(target);
     target.salvageMetal = 0;
-    const origin = sim.stars.find(({ id }) => id === ship.origin)!;
+    const origin = starById(sim, ship.origin)!;
     const event = log(
       sim,
       "colony",
@@ -3863,7 +3879,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
     target.settlement = { factionId: ship.owner, originId: origin.id, event };
     recordFrontierSettlement(sim, target, ship);
   } else if (ship.kind === "colony" && target.owner !== ship.owner) {
-    const destination = sim.stars.find((s) => s.id === ship.origin);
+    const destination = starById(sim, ship.origin);
     const relation = relationFor(sim, ship.owner, target.owner);
     if (relation) {
       if (destination?.owner === ship.owner)
@@ -3960,6 +3976,56 @@ function portStarsFrom(ports: Map<number, PortSite[]>): Star[] {
  * cached BFS hop distances and `yearsBetween` multiplies them by the origin
  * site owner's drive-based jump duration.
  */
+const reviewPortTableCache = new WeakMap<
+  Simulation,
+  {
+    stars: Star[];
+    owners: number[];
+    speeds: Map<number, number>;
+    table: PortDistanceTable;
+  }
+>();
+/**
+ * Reuse the O(P^2) port distance matrix across two-year war reviews while the
+ * operating port list and owner drive speeds are unchanged (the late game has
+ * ~1,200 ports and the hop topology never changes).
+ */
+function cachedReviewPortTable(
+  sim: Simulation,
+  stars: readonly Star[],
+): PortDistanceTable {
+  const cached = reviewPortTableCache.get(sim);
+  if (cached && cached.stars.length === stars.length) {
+    let same = true;
+    for (let i = 0; i < stars.length; i++) {
+      if (cached.stars[i] !== stars[i] || cached.owners[i] !== stars[i].owner) {
+        same = false;
+        break;
+      }
+    }
+    if (same) {
+      let speedsSame = true;
+      for (const [owner, speed] of cached.speeds) {
+        if (shipSpeed(sim, owner) !== speed) {
+          speedsSame = false;
+          break;
+        }
+      }
+      if (speedsSame) return cached.table;
+    }
+  }
+  const table = new PortDistanceTable(sim, stars);
+  const speeds = new Map<number, number>();
+  for (const [owner, speed] of table.speedByOwner) speeds.set(owner, speed);
+  reviewPortTableCache.set(sim, {
+    stars: stars.slice(),
+    owners: stars.map((star) => star.owner),
+    speeds,
+    table,
+  });
+  return table;
+}
+
 export class PortDistanceTable {
   readonly stars: readonly Star[];
   readonly index: ReadonlyMap<Star, number>;
@@ -3986,20 +4052,40 @@ export class PortDistanceTable {
     }
     const chain = sim.galaxy === "chain";
     const distances = new Float64Array(p * p);
-    for (let i = 0; i < p; i++) {
-      const a = stars[i];
-      const hopsFromA = chain ? hopDistancesFrom(sim, a.id) : undefined;
-      for (let j = i + 1; j < p; j++) {
-        const b = stars[j];
-        let distance: number;
-        if (hopsFromA) {
-          const hops = hopsFromA.get(b.id);
-          distance = hops !== undefined ? hops : distanceLY(a, b);
-        } else {
-          distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+    if (chain) {
+      // Dense numeric hop rows avoid per-pair string Map hashing in the
+      // O(P^2) matrix build (P up to hundreds of ports every two years).
+      const network = hopNetworkFor(sim);
+      const rows: Array<Int16Array | undefined> = new Array(p);
+      const columnIndex = new Int32Array(p);
+      for (let i = 0; i < p; i++) {
+        rows[i] = network.row(stars[i].id);
+        columnIndex[i] = network.index.get(stars[i].id) ?? -1;
+      }
+      for (let i = 0; i < p; i++) {
+        const a = stars[i];
+        const row = rows[i];
+        for (let j = i + 1; j < p; j++) {
+          const b = stars[j];
+          let distance: number;
+          const target = columnIndex[j];
+          const hops =
+            row && target >= 0 ? row[target] : -1;
+          if (hops >= 0) distance = hops;
+          else distance = distanceLY(a, b);
+          distances[i * p + j] = distance;
+          distances[j * p + i] = distance;
         }
-        distances[i * p + j] = distance;
-        distances[j * p + i] = distance;
+      }
+    } else {
+      for (let i = 0; i < p; i++) {
+        const a = stars[i];
+        for (let j = i + 1; j < p; j++) {
+          const b = stars[j];
+          const distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+          distances[i * p + j] = distance;
+          distances[j * p + i] = distance;
+        }
       }
     }
     this.index = index;
@@ -4409,6 +4495,16 @@ function foundCivilization(
 }
 
 function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
+  // Hyperlane-web galaxies hold 1,000-1,400 stars, so uncapped independence
+  // reviews would mint hundreds of splinter civilizations and quadratically
+  // explode diplomacy relations/saves (and review CPU) long before year 40k.
+  // Stop automatic foundings at the shared crowding cap; explicit god actions
+  // and crises remain available.
+  if (
+    sim.galaxy === "chain" &&
+    sim.factions.length >= FACTION_CROWDING_CAP
+  )
+    return false;
   const seats = new Set(sim.factions.map((faction) => faction.home));
   for (const [owner, sites] of ports) {
     if (sites.length < 3) continue;
@@ -4818,12 +4914,46 @@ function planSupplyConvoys(
   }
 }
 
-/** Chain-galaxy frontier neighbourhood: the star's adjacent hyperlane-web systems. */
-function chainNeighboursOfStar(sim: Simulation, star: Star): Star[] {
-  const graph = laneGraph(sim);
-  const byId = new Map<string, Star>();
+const starLookupCache = new WeakMap<
+  Simulation,
+  { stars: readonly Star[]; length: number; map: Map<string, Star> }
+>();
+/** Cached first-wins star-id lookup map for hot chain-galaxy helpers. */
+function starByIdMap(sim: Simulation): Map<string, Star> {
+  const cached = starLookupCache.get(sim);
+  if (
+    cached &&
+    cached.stars === sim.stars &&
+    cached.length === sim.stars.length
+  )
+    return cached.map;
+  const map = new Map<string, Star>();
   for (const candidate of sim.stars)
-    if (!byId.has(candidate.id)) byId.set(candidate.id, candidate);
+    if (!map.has(candidate.id)) map.set(candidate.id, candidate);
+  starLookupCache.set(sim, {
+    stars: sim.stars,
+    length: sim.stars.length,
+    map,
+  });
+  return map;
+}
+/**
+ * First-wins star id lookup. Chain galaxies (1,000-1,400 stars) use the cached
+ * map in hot dispatch/arrival loops; legacy galaxies keep their exact linear
+ * search so old tests and mutation patterns are unchanged.
+ */
+function starById(sim: Simulation, id: string): Star | undefined {
+  if (sim.galaxy === "chain") return starByIdMap(sim).get(id);
+  return sim.stars.find((candidate) => candidate.id === id);
+}
+
+/** Chain-galaxy frontier neighbourhood: the star's adjacent hyperlane-web systems. */
+function chainNeighboursOfStar(
+  sim: Simulation,
+  star: Star,
+  graph = laneGraph(sim),
+  byId = starByIdMap(sim),
+): Star[] {
   const neighbours: Star[] = [];
   for (const neighbor of graph.neighbors.get(star.id) ?? []) {
     const other = byId.get(neighbor.to);
@@ -4836,9 +4966,11 @@ function chainNeighboursByStar(
   sim: Simulation,
   stars: readonly Star[],
 ): Map<Star, Star[]> {
+  const graph = laneGraph(sim);
+  const byId = starByIdMap(sim);
   const result = new Map<Star, Star[]>();
   for (const star of stars)
-    result.set(star, chainNeighboursOfStar(sim, star));
+    result.set(star, chainNeighboursOfStar(sim, star, graph, byId));
   return result;
 }
 
@@ -4856,7 +4988,7 @@ function chainNeighboursByStar(
 export function reviewWar(sim: Simulation) {
   const ports = portsByFaction(sim);
   const portStars = portStarsFrom(ports);
-  const spatial = new PortDistanceTable(sim, portStars);
+  const spatial = cachedReviewPortTable(sim, portStars);
   // Ephemeral relation/neighbourhood indexes for this one review (Task 4):
   // pair + adjacency maps replace per-faction full-relation scans, and each
   // port's nearest-neighbour list is computed once here and reused by the
@@ -5016,33 +5148,63 @@ export function reviewWar(sim: Simulation) {
   const frontierPairs = new Set<number>();
   const nearestForeignDistanceByStar = new Map<Star, number>();
   const p = spatial.stars.length;
-  for (let i = 0; i < p; i++) {
-    const star = spatial.stars[i];
-    const speed = spatial.speedByOwner.get(star.owner) ?? shipSpeed(sim, star.owner);
-    let nearest: Star | undefined;
-    let nearestYears = Infinity;
-    let nearestDistance = Infinity;
-    const rowOffset = i * p;
-    for (let j = 0; j < p; j++) {
-      if (j === i) continue;
-      const other = spatial.stars[j];
-      if (other.owner === star.owner) continue;
-      const distance = spatial.distances[rowOffset + j];
-      nearestDistance = Math.min(nearestDistance, distance);
-      const years = spatial.chain
-        ? spatial.yearsBetween(i, j)
-        : yearsFrom(distance, speed);
-      if (
-        years < nearestYears
-        || (years === nearestYears && nearest && other.id < nearest.id)
-      ) {
-        nearest = other;
-        nearestYears = years;
+  if (spatial.chain) {
+    // Chain galaxies measure diplomatic range in drive-based jump years: for
+    // one origin port every hop has the same year cost, so nearest foreign
+    // port by years is exactly nearest by hyperlane hops (ties by star id).
+    // Comparing integer hop distances avoids millions of yearsBetween() calls
+    // over the O(P^2) port matrix.
+    for (let i = 0; i < p; i++) {
+      const star = spatial.stars[i];
+      const speed = spatial.speedByOwner.get(star.owner) ?? shipSpeed(sim, star.owner);
+      const hopYears = chainJumpYearsForSpeed(speed);
+      let nearest: Star | undefined;
+      let nearestDistance = Infinity;
+      const rowOffset = i * p;
+      for (let j = 0; j < p; j++) {
+        if (j === i) continue;
+        const other = spatial.stars[j];
+        if (other.owner === star.owner) continue;
+        const distance = spatial.distances[rowOffset + j];
+        if (
+          distance < nearestDistance ||
+          (distance === nearestDistance && nearest && other.id < nearest.id)
+        ) {
+          nearest = other;
+          nearestDistance = distance;
+        }
       }
+      nearestForeignDistanceByStar.set(star, nearestDistance);
+      if (nearest && nearestDistance * hopYears <= diplomaticRangeYears)
+        frontierPairs.add(relationPairKey(star.owner, nearest.owner));
     }
-    nearestForeignDistanceByStar.set(star, nearestDistance);
-    if (nearest && nearestYears <= diplomaticRangeYears)
-      frontierPairs.add(relationPairKey(star.owner, nearest.owner));
+  } else {
+    for (let i = 0; i < p; i++) {
+      const star = spatial.stars[i];
+      const speed = spatial.speedByOwner.get(star.owner) ?? shipSpeed(sim, star.owner);
+      let nearest: Star | undefined;
+      let nearestYears = Infinity;
+      let nearestDistance = Infinity;
+      const rowOffset = i * p;
+      for (let j = 0; j < p; j++) {
+        if (j === i) continue;
+        const other = spatial.stars[j];
+        if (other.owner === star.owner) continue;
+        const distance = spatial.distances[rowOffset + j];
+        nearestDistance = Math.min(nearestDistance, distance);
+        const years = yearsFrom(distance, speed);
+        if (
+          years < nearestYears
+          || (years === nearestYears && nearest && other.id < nearest.id)
+        ) {
+          nearest = other;
+          nearestYears = years;
+        }
+      }
+      nearestForeignDistanceByStar.set(star, nearestDistance);
+      if (nearest && nearestYears <= diplomaticRangeYears)
+        frontierPairs.add(relationPairKey(star.owner, nearest.owner));
+    }
   }
 
   // War termination and reignition.
@@ -6325,6 +6487,65 @@ export function migrateSimulation(value: unknown): Simulation | null {
   for (const star of sim.stars) {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
       return null;
+    // Compact chain save encoding (persistence.saveGame): facilities and
+    // haulers travel as positional tuples; expand them back to full objects
+    // before validation/migration below.
+    if (
+      star.facilities.length > 0 &&
+      Array.isArray(star.facilities[0])
+    ) {
+      star.facilities = (star.facilities as unknown as unknown[][]).map(
+        (f) =>
+          ({
+            id: f[0],
+            kind: f[1],
+            name: f[2],
+            inventory: {
+              ore: f[3],
+              metal: f[4],
+              fuel: f[5],
+              food: f[6],
+              science: f[7],
+            },
+            production: f[8],
+            ...(f[9] !== null && f[9] !== undefined
+              ? { reserves: f[9] }
+              : {}),
+            worldIndex: f[10],
+            location: f[11],
+          }) as Facility,
+      );
+    }
+    if (star.haulers.length > 0 && Array.isArray(star.haulers[0])) {
+      star.haulers = (star.haulers as unknown as unknown[][]).map(
+        (h) =>
+          ({
+            id: h[0],
+            name: h[1],
+            origin: h[2],
+            destination: h[3],
+            cargo: {
+              ore: h[4],
+              metal: h[5],
+              fuel: h[6],
+              food: h[7],
+              science: h[8],
+            },
+            progress: h[9],
+            totalYears: h[10],
+            originWorld: h[11],
+            destinationWorld: h[12],
+            mode: h[13],
+            departureYear: h[14],
+            arrivalYear: h[15],
+            originPhase: h[16],
+            destinationPhase: h[17],
+          }) as Hauler,
+      );
+    }
+    const compactMantles = (star as Star & { mantles?: unknown })
+      .mantles;
+    const hasCompactMantles = Array.isArray(compactMantles);
     // Untouched unclaimed chain-galaxy stars stay lightweight (worlds are
     // generated lazily on first colony/colony-ship arrival); legacy stars and
     // any claimed/active star still regenerate worlds as before.
@@ -6332,12 +6553,30 @@ export function migrateSimulation(value: unknown): Simulation | null {
       chainGalaxy &&
       star.owner < 0 &&
       (!Array.isArray(star.worlds) || star.worlds.length === 0) &&
+      !hasCompactMantles &&
       star.facilities.length === 0 &&
       star.haulers.length === 0;
     if (untouchedChainStar) {
       if (!Array.isArray(star.worlds)) star.worlds = [];
     } else {
       getWorlds(sim, star);
+      // Restore finite-mantle leftovers/consumed flags compacted out of the
+      // worlds array (chain browser saves). Worlds themselves regenerate
+      // deterministically from seed + star fields above.
+      if (hasCompactMantles) {
+        for (const raw of compactMantles as unknown[]) {
+          if (!Array.isArray(raw)) continue;
+          const worldIndex = raw[0];
+          const mantleLeft = raw[1];
+          const consumed = raw[2];
+          const world = star.worlds.find((w) => w.index === worldIndex);
+          if (!world) continue;
+          if (typeof mantleLeft === "number" && Number.isFinite(mantleLeft))
+            world.mantleLeft = mantleLeft;
+          if (consumed === 1) world.consumed = true;
+        }
+      }
+      if (hasCompactMantles) delete (star as Star & { mantles?: unknown }).mantles;
       // Task 8 mantle sanitization: corrupt mantles (negative, null, strings)
       // are dropped back to the lazy undefined state; consumed normalizes to
       // the literal true only — anything else means unconsumed.
@@ -6483,6 +6722,40 @@ export function migrateSimulation(value: unknown): Simulation | null {
   }
   for (const ship of sim.ships) {
     ship.humanShare ??= 1;
+    // Expand compact chain-save hyperlane routes (hop ids + one uniform hop
+    // duration) back into full RouteHop objects before route sanitization.
+    {
+      const compactRoute = ship.route as unknown as
+        | {
+            hopIds?: unknown;
+            hopYears?: unknown;
+            hops?: unknown;
+          }
+        | undefined;
+      if (compactRoute && Array.isArray(compactRoute.hopIds)) {
+        const ids = compactRoute.hopIds;
+        const hopYears = compactRoute.hopYears;
+        if (
+          !Array.isArray(compactRoute.hops) &&
+          ids.length >= 2 &&
+          ids.every((id) => typeof id === "string") &&
+          typeof hopYears === "number" &&
+          Number.isFinite(hopYears) &&
+          hopYears > 0
+        ) {
+          const hops: RouteHop[] = [];
+          for (let i = 1; i < ids.length; i++)
+            hops.push({
+              from: ids[i - 1] as string,
+              to: ids[i] as string,
+              years: hopYears,
+            });
+          compactRoute.hops = hops;
+        }
+        delete compactRoute.hopIds;
+        delete compactRoute.hopYears;
+      }
+    }
     const origin = sim.stars.find((s) => s.id === ship.origin),
       destination = sim.stars.find((s) => s.id === ship.destination);
     if (!origin || !destination) return null;
