@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { buildNearestNeighborChain } from "../../chainGalaxy";
+import { buildHyperlaneWeb } from "../../chainGalaxy";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import { laneEdgesForStars } from "../../hyperlanes";
 import type { Star } from "../../sim";
@@ -45,7 +45,7 @@ export class GalacticCatalog {
     );
     this.beacons = beaconStars.map((star) => starPosition(star));
     if (chainMode) {
-      // Single-chain galaxy: every star is real, so the decorative survey
+      // Hyperlane-web galaxy: every star is real, so the decorative survey
       // catalogue, its local links and junctions are never generated.
       this.sources = [];
       this.positions = [];
@@ -55,11 +55,11 @@ export class GalacticCatalog {
         Math.max(beaconStars.length * 8, 4096),
       );
       this.localLinks = new Routes(1);
-      const order = buildNearestNeighborChain(beaconStars);
-      for (let i = 0; i < order.length - 1; i++) {
-        const a = this.beacons[order[i]];
-        const b = this.beacons[order[i + 1]];
-        if (a && b) this.backbone.add(a, b, laneTint, 1);
+      const links = buildHyperlaneWeb(beaconStars);
+      for (const link of links) {
+        const a = this.beacons[link.a];
+        const b = this.beacons[link.b];
+        if (a && b) this.backbone.add(a, b, laneTint, 0.84);
       }
       this.backbone.commit();
       this.backbone.object.renderOrder = -2;
