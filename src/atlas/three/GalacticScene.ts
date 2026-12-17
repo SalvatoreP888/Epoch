@@ -152,7 +152,8 @@ export class GalacticScene {
   private field;
   private worker: Worker | undefined;
   private readonly seed: number;
-  private readonly markers = new Dots(4800);
+  private readonly chain: boolean;
+  private readonly markers = new Dots(12000);
   private readonly routes = new Routes(32000);
   private readonly fills = new Fills(16000);
   private readonly positions = new Map<string, THREE.Vector3>();
@@ -191,8 +192,9 @@ export class GalacticScene {
   constructor(sim: Simulation) {
     const { seed } = sim;
     this.seed = seed;
+    this.chain = sim.galaxy === "chain";
     this.root.name = "Three-dimensional galactic disk";
-    this.catalog = new GalacticCatalog(seed, sim.stars);
+    this.catalog = new GalacticCatalog(seed, sim.stars, this.chain);
     this.haze = galacticHaze(seed);
     const cached = fullField?.seed === seed ? fullField : undefined;
     this.field = lightCloud((cached ?? buildStellarField(seed, 0.13)).stars);
@@ -896,14 +898,16 @@ export class GalacticScene {
       const capital = capitals.has(star.id);
       const tint = star.destroyed ? "#9b6b79" : spectrum(star.type);
       const faction = sim.factions[star.owner];
-      const beacon = selected || capital || (!wide && !!faction);
+      const owned = !!faction;
+      const beacon = selected || capital || (!wide && owned);
       const color =
         frame.layer === "resources" ? "#e2be86" : (faction?.color ?? tint);
+      const wideStarSize = this.chain && wide ? (owned ? 7 : 5.4) : wide ? 5 : 8;
       this.markers.add(
         position,
         this.ink(tint),
-        selected ? 26 : beacon ? 16 : wide ? 5 : 8,
-        beacon ? 0.75 : 0.87,
+        selected ? 26 : beacon ? 16 : wideStarSize,
+        beacon ? 0.75 : this.chain && wide ? 0.95 : 0.87,
       );
       if (beacon) {
         const size =
@@ -943,7 +947,7 @@ export class GalacticScene {
     this.addStoryPulses(frame);
     this.addUnrest(frame);
 
-    if (band === "neighborhood") {
+    if (band === "neighborhood" && !this.chain) {
       const radius =
         (span / LIGHT_YEARS_PER_UNIT) * Math.max(1, height / width) * 2;
       const bounds = {
