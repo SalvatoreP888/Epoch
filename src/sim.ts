@@ -1551,10 +1551,21 @@ function launchVessel(
   const prefix = faction.id === 0
     ? "TSS"
     : faction.name.split(" ").slice(0, 2).map((word) => word[0]).join("") + "S";
+  // Keep active ship names readable: if the cyclic name is already flying,
+  // add a running hull number instead of showing duplicate labels in Fleets.
+  let baseName = `${prefix} ${names[id % names.length]}`;
+  let shipName = baseName;
+  if (sim.ships.some((existing) => existing.name === shipName)) {
+    let serial = Math.floor(id / names.length) + 1;
+    do {
+      shipName = `${baseName} ${serial}`;
+      serial++;
+    } while (sim.ships.some((existing) => existing.name === shipName));
+  }
   const ship: Ship = {
     ...vessel,
     id: `ship-${id}`,
-    name: `${prefix} ${names[id % names.length]}`,
+    name: shipName,
     origin: origin.id,
     destination: destination.id,
     owner: origin.owner,

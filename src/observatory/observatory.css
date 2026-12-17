@@ -6242,3 +6242,7 @@
   color: #a8c1c8;
   font-family: var(--mono);
 }
+/* Keep transient notices above the Atlas rail and mission cards on mobile. */
+.observatory .toast {
+  z-index: 80;
+}
