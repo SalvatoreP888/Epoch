@@ -1,13 +1,20 @@
 /**
  * Hyperlane network, multi-hop voyage planning and jump-fuel helpers.
  *
- * The lane network is deterministic from star positions: proximity lanes link
- * every pair within LANE_PROXIMITY_LY and a minimum spanning tree over all
- * primary stars keeps the whole galaxy connected. Voyages are planned with
- * Dijkstra over (star, jumps used since last refuel) states so jump capacity,
- * owned/accord refuel ports and return reserves are respected.
+ * Two network topologies exist:
+ *  - legacy galaxies use proximity lanes between every pair within
+ *    LANE_PROXIMITY_LY plus a minimum spanning tree over all primary stars;
+ *  - `galaxy === "chain"` galaxies use the sparse Stellaris-style hyperlane
+ *    web returned by `buildHyperlaneWeb` (connected, branching, deterministically
+ *    derived from star positions and ids).
+ * Voyages are planned with Dijkstra over (star, jumps used since last refuel)
+ * states so jump capacity, owned/accord refuel ports and return reserves are
+ * respected on any graph.
  */
-import { buildNearestNeighborChain } from "./chainGalaxy";
+import {
+  buildHyperlaneWeb,
+  hopDistancesFrom as cachedHopDistancesFrom,
+} from "./chainGalaxy";
 import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
 import {
   distanceLY,
@@ -36,9 +43,11 @@ export interface LaneNeighbor {
 export interface LaneGraph {
   edges: LaneEdge[];
   neighbors: Map<string, LaneNeighbor[]>;
-  /** Star ids in single-chain order (chain galaxies only). */
+  /**
+   * Legacy chain-order fields, retained only so old readers compile. Hyperlane
+   * web graphs have no linear order and leave both unset.
+   */
   order?: string[];
-  /** Star id -> chain position (chain galaxies only). */
   index?: Map<string, number>;
 }
 export interface VoyagePlan {
@@ -54,7 +63,7 @@ export interface VoyagePlan {
 export interface VoyageOptions {
   fuel?: number;
   reserveReturn?: boolean;
-  /** Chain galaxies only: route hop-by-hop ignoring fuel/capacity limits. */
+  /** Hyperlane-web galaxies only: route hop-by-hop ignoring fuel/capacity limits. */
   allowEmergency?: boolean;
 }
 
@@ -74,9 +83,9 @@ export function fuelCapacityForKind(kind: ShipKind): number {
 }
 
 /**
- * Years one chain hyperlane hop takes at a given drive speed. Slower drives
+ * Years one hyperlane-web hop takes at a given drive speed. Slower drives
  * make every hop take longer (0.2 ly/y -> ~9.32 years, warp -> 3 years),
- * independent of spatial distance, so crossing the galaxy takes many hops
+ * independent of spatial distance, so crossing the web takes many hops
  * and centuries.
  */
 export function chainJumpYearsForSpeed(speed: number): number {
@@ -86,7 +95,7 @@ export function chainJumpYearsForSpeed(speed: number): number {
   return Math.max(3, 6 - Math.log10(speed));
 }
 
-/** Years one chain hyperlane hop takes for `owner`'s current drive. */
+/** Years one hyperlane-web hop takes for `owner`'s current drive. */
 export function chainJumpYears(sim: Simulation, owner = 0): number {
   return chainJumpYearsForSpeed(shipSpeed(sim, owner));
 }
@@ -114,32 +123,35 @@ function primaryLaneNodes(
   return nodes;
 }
 
+/**
+ * Sparse hyperlane web over the primary stars: `buildHyperlaneWeb` returns
+ * index pairs into `nodes`; convert them to star-id edges, dedupe undirected
+ * pairs and sort deterministically by (a, b).
+ */
 function chainLanePlan(
   stars: ReadonlyArray<Pick<Star, "id" | "x" | "y">>,
-): { order: string[]; index: Map<string, number>; edges: LaneEdge[] } {
+): { edges: LaneEdge[] } {
   const nodes = primaryLaneNodes(stars);
-  const chainOrder = buildNearestNeighborChain(nodes);
-  const order: string[] = [];
-  const index = new Map<string, number>();
-  for (let position = 0; position < chainOrder.length; position++) {
-    const star = nodes[chainOrder[position]];
-    order.push(star.id);
-    index.set(star.id, position);
-  }
-  const edges: LaneEdge[] = [];
-  for (let i = 1; i < chainOrder.length; i++) {
-    const first = nodes[chainOrder[i - 1]];
-    const second = nodes[chainOrder[i]];
-    if (first.id === second.id) continue;
+  const links = buildHyperlaneWeb(nodes);
+  const edges = new Map<string, LaneEdge>();
+  for (const link of links) {
+    const first = nodes[link.a];
+    const second = nodes[link.b];
+    if (!first || !second || first.id === second.id) continue;
     const [a, b] = first.id < second.id ? [first, second] : [second, first];
-    edges.push({
+    const key = undirectedKey(a.id, b.id);
+    if (edges.has(key)) continue;
+    edges.set(key, {
       a: a.id,
       b: b.id,
-      distanceLY: starDistanceLY(first, second),
+      distanceLY: starDistanceLY(a, b),
     });
   }
-  edges.sort((x, y) => x.a.localeCompare(y.a) || x.b.localeCompare(y.b));
-  return { order, index, edges };
+  return {
+    edges: [...edges.values()].sort(
+      (x, y) => x.a.localeCompare(y.a) || x.b.localeCompare(y.b),
+    ),
+  };
 }
 
 /** Deterministic lane edges over the primary (non-survey) stars. */
@@ -220,6 +232,26 @@ const laneGraphCache = new WeakMap<
   { signature: string; graph: LaneGraph }
 >();
 
+/** Unweighted lane-hop distances from `fromId` (cached per live lane graph). */
+export function hopDistancesFrom(
+  sim: Simulation,
+  fromId: string,
+): Map<string, number> {
+  return cachedHopDistancesFrom(laneGraph(sim), fromId);
+}
+
+/** Unweighted lane hops between two stars; Infinity when disconnected. */
+export function hopDistance(
+  sim: Simulation,
+  fromId: string,
+  toId: string,
+): number {
+  if (fromId === toId) return 0;
+  return hopDistancesFrom(sim, fromId).get(toId) ?? Infinity;
+}
+
+export { buildHyperlaneWeb };
+
 export function laneGraph(sim: Simulation): LaneGraph {
   const chain = sim.galaxy === "chain";
   let signature = chain ? "chain|" : "";
@@ -230,15 +262,12 @@ export function laneGraph(sim: Simulation): LaneGraph {
   const cached = laneGraphCache.get(sim);
   if (cached && cached.signature === signature) return cached.graph;
   let edges: LaneEdge[];
-  let order: string[] | undefined;
-  let index: Map<string, number> | undefined;
+  let chainNodes: Array<Pick<Star, "id" | "x" | "y">> = [];
   if (chain) {
-    const plan = chainLanePlan(
-      sim.stars.filter((star) => !star.id.startsWith("survey-")),
-    );
-    edges = plan.edges;
-    order = plan.order;
-    index = plan.index;
+    // Include destroyed stars so the hyperlane web stays connected; only
+    // survey entries stay off the lane graph.
+    chainNodes = sim.stars.filter((star) => !star.id.startsWith("survey-"));
+    edges = chainLanePlan(chainNodes).edges;
   } else {
     edges = laneEdgesForStars(
       sim.stars.filter((star) => !star.id.startsWith("survey-") && !star.destroyed),
@@ -253,14 +282,13 @@ export function laneGraph(sim: Simulation): LaneGraph {
     if (b) b.push({ to: edge.a, distanceLY: edge.distanceLY });
     else neighbors.set(edge.b, [{ to: edge.a, distanceLY: edge.distanceLY }]);
   }
-  if (order) {
-    for (const id of order) if (!neighbors.has(id)) neighbors.set(id, []);
+  if (chain) {
+    for (const star of chainNodes)
+      if (!neighbors.has(star.id)) neighbors.set(star.id, []);
   }
   for (const list of neighbors.values())
     list.sort((x, y) => x.to.localeCompare(y.to));
-  const graph: LaneGraph = order
-    ? { edges, neighbors, order, index }
-    : { edges, neighbors };
+  const graph: LaneGraph = { edges, neighbors };
   laneGraphCache.set(sim, { signature, graph });
   return graph;
 }
@@ -400,8 +428,8 @@ function preparePlanner(
   const startingFuel = normalizeStartingFuel(options.fuel, capacity);
   const chain = sim.galaxy === "chain";
   const graph = laneGraph(sim);
-  // Chain galaxies keep destroyed stars in the network so the single chain
-  // never splits; only survey entries stay off the lane graph.
+  // Chain galaxies keep destroyed stars in the hyperlane web so the network
+  // stays connected; only survey entries stay off the lane graph.
   const nodes = sim.stars
     .filter((star) => !star.id.startsWith("survey-") && (chain || !star.destroyed))
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -580,8 +608,9 @@ function buildPlanFromPath(
 }
 
 /**
- * Chain-only emergency route: reconstruct the shortest hop path from a BFS
- * predecessor table, with normal chain jump years but no fuel/capacity limits.
+ * Chain-mode emergency route over the hyperlane web: reconstruct the shortest
+ * hop path from a BFS predecessor table, with normal per-hop jump years but no
+ * fuel/capacity limits.
  */
 function emergencyPlanFromPrev(
   setup: PlannerSetup,

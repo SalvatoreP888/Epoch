@@ -71,7 +71,7 @@ import {
 import type { AlmanacEntry } from "./simApi";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
 import { getWorlds, shipActiveLeg, syncWorlds } from "./worlds";
-import { laneGraph, previewVoyage } from "./hyperlanes";
+import { hopDistancesFrom, previewVoyage } from "./hyperlanes";
 import type {
   AtlasLevel,
   AtlasTarget,
@@ -1071,15 +1071,12 @@ export default function App() {
     `${(n < 10 ? yearsDecimalFormat : yearsWholeFormat).format(n)} yr`;
   const origin = sim.stars.find((s) => s.id === shipOrigin);
   // Chain galaxies: list destinations by real lane hops from the origin so
-  // the default pick is the nearest reachable star along the hyperlane chain.
-  const chainIndex =
-    modal === "dispatch" && sim.galaxy === "chain"
-      ? laneGraph(sim).index
+  // the default pick is the nearest reachable star on the hyperlane network.
+  const hopMap =
+    modal === "dispatch" && sim.galaxy === "chain" && origin
+      ? hopDistancesFrom(sim, origin.id)
       : undefined;
-  const chainHops = (id: string) =>
-    chainIndex && origin
-      ? Math.abs((chainIndex.get(id) ?? 0) - (chainIndex.get(origin.id) ?? 0))
-      : undefined;
+  const chainHops = (id: string) => hopMap?.get(id);
   const destinations =
     modal === "dispatch"
       ? sim.stars
@@ -1094,15 +1091,10 @@ export default function App() {
                   : s.owner >= 0 && s.owner !== origin?.owner),
           )
           .sort((a, b) => {
-            if (chainIndex && origin) {
-              const diff =
-                Math.abs(
-                  (chainIndex.get(a.id) ?? 0) - (chainIndex.get(origin.id) ?? 0),
-                ) -
-                Math.abs(
-                  (chainIndex.get(b.id) ?? 0) - (chainIndex.get(origin.id) ?? 0),
-                );
-              if (diff !== 0) return diff;
+            if (hopMap) {
+              const ha = hopMap.get(a.id) ?? Infinity;
+              const hb = hopMap.get(b.id) ?? Infinity;
+              if (ha !== hb) return ha - hb;
             }
             return (
               Math.hypot(a.x - (origin?.x || 0), a.y - (origin?.y || 0)) -
@@ -1866,18 +1858,20 @@ export default function App() {
                     <b>Follow a crossing</b>
                     {sim.galaxy === "chain" ? (
                       <p>
-                        Every new galaxy is randomly generated as a spiral of
-                        roughly a thousand stars joined by one connected
-                        hyperlane chain. Ships can only jump from one star to
-                        the next along the chain — no shortcuts. Each jump
-                        burns one charge of jump fuel (colony/transport 3
-                        jumps; freighter/warship 4), refilled at your ports or
-                        accord partners' ports; a waypoint that changes hands
-                        grants an emergency jump. Crossing a galaxy means many
-                        hops and a very long voyage. Choose Hyperlanes in Map
-                        layers to see the chain. Scroll in over a ship marker or
-                        choose Inspect ship in Fleets to orbit its hull in deep
-                        space.
+                        Every new galaxy is a random spiral of roughly a
+                        thousand stars joined by a hyperlane network: lanes
+                        connect nearby stars into one connected web with
+                        branches, junctions, loops and chokepoints. Ships jump
+                        only from one star to an adjacent star along a lane — no
+                        direct cross-galaxy shortcuts; crossing the galaxy means
+                        many hops and a very long voyage. Each jump burns one
+                        jump charge of fuel (colony and transport ships 3
+                        jumps; freighters and warships 4), refilled
+                        automatically at your ports or accord partners' ports; a
+                        waypoint that changes hands grants one emergency jump
+                        charge. Choose Hyperlanes in Map layers to see the
+                        network. Scroll in over a ship marker or choose Inspect
+                        ship in Fleets to orbit its hull in deep space.
                       </p>
                     ) : (
                       <p>
@@ -2127,9 +2121,10 @@ export default function App() {
                 <h3>Generate a new galaxy</h3>
                 <p>
                   Every new galaxy is randomly generated as a spiral of over a
-                  thousand stars joined by one hyperlane chain, with humanity in
-                  Sol alongside nine alien civilizations. Leave the seed blank
-                  for a new history, or enter a seed to replay it.
+                  thousand stars joined by a connected hyperlane web, with
+                  humanity in Sol and nine alien civilizations scattered across
+                  the stars. Leave the seed blank for a new history, or enter a
+                  seed to replay it.
                 </p>
                 <label htmlFor="seed-input">PROCEDURAL SEED</label>
                 <input
@@ -2433,8 +2428,8 @@ export default function App() {
               )}
               {sim.galaxy === "chain" && voyagePlan && (
                 <p className="obs-dispatch-chain-note">
-                  Single hyperlane chain — every voyage hops from star to star
-                  along the chain; long crossings take many jumps and years.
+                  Hyperlane network — every voyage hops between adjacent stars
+                  along the lanes; long crossings take many jumps and years.
                 </p>
               )}
               <p className="dispatch-note">

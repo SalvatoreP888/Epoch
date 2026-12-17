@@ -17,6 +17,8 @@ import {
 } from "./sim";
 import {
   chainJumpYears,
+  hopDistance,
+  hopDistancesFrom,
   laneGraph,
   planVoyage,
   previewVoyage,
@@ -106,8 +108,8 @@ function assertGalaxyHealthy(sim: Simulation) {
 }
 
 /**
- * Controlled 4-hop chain stretch starting at Sol inside the real chain
- * galaxy. Sol stays the developed origin; the intermediate chain stars are
+ * Controlled 4-hop hyperlane stretch starting at Sol inside the real web
+ * galaxy. Sol stays the developed origin; the intermediate web stars are
  * unclaimed, offset 3 becomes an owned port-only waypoint, and offset 4 is
  * the unclaimed colony destination. No review clocks are forced to Infinity
  * because that value is not save-stable.
@@ -118,25 +120,60 @@ function newGalaxyChain(waypointFuel: number) {
   sim.nextWarReview = Number.MAX_SAFE_INTEGER;
   sim.ships = [];
   const graph = laneGraph(sim);
-  const order = graph.order!;
-  const index = graph.index!;
   const byId = new Map(sim.stars.map((star) => [star.id, star]));
   const sol = byId.get("sol")!;
-  const solPosition = index.get("sol")!;
-  const direction = solPosition + 4 < order.length ? 1 : -1;
-  const path: Star[] = [];
-  for (let offset = 0; offset <= 4; offset++) {
-    const position = solPosition + direction * offset;
-    assert.ok(position >= 0 && position < order.length, "chain path in bounds");
-    const star = byId.get(order[position]);
-    assert.ok(star, `chain star at ${position} exists`);
-    path.push(star);
+  // BFS over the hyperlane web from Sol, then pick a 4-hop path whose stars
+  // are all unclaimed and intact.
+  const parent = new Map<string, string>();
+  const depth = new Map<string, number>([[sol.id, 0]]);
+  const queue = [sol.id];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    for (const neighbor of graph.neighbors.get(current) ?? []) {
+      if (depth.has(neighbor.to)) continue;
+      depth.set(neighbor.to, (depth.get(current) ?? 0) + 1);
+      parent.set(neighbor.to, current);
+      queue.push(neighbor.to);
+    }
   }
+  const ends = sim.stars
+    .filter((star) => depth.get(star.id) === 4)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  let path: Star[] | undefined;
+  for (const end of ends) {
+    const reversed = [end.id];
+    let current = end.id;
+    while (current !== sol.id) {
+      const previous = parent.get(current);
+      if (previous === undefined) break;
+      reversed.push(previous);
+      current = previous;
+    }
+    if (current !== sol.id || reversed.length !== 5) continue;
+    const candidate = reversed
+      .reverse()
+      .map((id) => byId.get(id))
+      .filter((star): star is Star => Boolean(star));
+    if (
+      candidate.length === 5 &&
+      candidate
+        .slice(1)
+        .every((star) => star.owner === -1 && !star.destroyed)
+    ) {
+      path = candidate;
+      break;
+    }
+  }
+  assert.ok(path, "an unclaimed 4-hop web path from Sol exists");
   const [origin, , , waypoint, destination] = path;
   assert.equal(origin.id, "sol");
-  for (const star of path.slice(1)) {
-    assert.equal(star.owner, -1, `${star.id} starts unclaimed`);
-    assert.equal(star.destroyed, false);
+  for (let i = 1; i < path.length; i++) {
+    assert.ok(
+      (graph.neighbors.get(path[i - 1].id) ?? []).some(
+        (neighbor) => neighbor.to === path[i].id,
+      ),
+      `${path[i - 1].id} -> ${path[i].id} is a hyperlane edge`,
+    );
   }
   waypoint.owner = 0;
   getWorlds(sim, waypoint);
@@ -181,23 +218,22 @@ test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual 
     ownedAt2260.length <= 30,
     `early expansion should stay bounded, got ${ownedAt2260.length}`,
   );
-  // Every colony lives on the single chain lane and belongs to a real faction.
+  // Every colony lives on the hyperlane web and belongs to a real faction.
   const earlyGraph = laneGraph(sim);
-  const earlyOrder = new Set(earlyGraph.order!);
-  const earlyIndex = earlyGraph.index!;
   for (const star of ownedAt2260) {
     const faction = sim.factions[star.owner];
     assert.ok(faction, `owner faction ${star.owner} exists`);
-    assert.ok(earlyOrder.has(star.id), `${star.id} lies on the chain`);
-    // Early colonies sit close along the chain to an existing owned star.
-    const position = earlyIndex.get(star.id)!;
+    assert.ok(
+      earlyGraph.neighbors.has(star.id) && (earlyGraph.neighbors.get(star.id)?.length ?? 0) >= 1,
+      `${star.id} lies on the hyperlane web`,
+    );
+    // Early colonies sit close by hyperlane hops to an existing owned star
+    // of the same faction (expansion crawls outward from owned ports).
+    const fromStar = hopDistancesFrom(sim, star.id);
     let nearestOwned = Infinity;
     for (const other of ownedAt2260) {
       if (other.owner !== star.owner || other.id === star.id) continue;
-      nearestOwned = Math.min(
-        nearestOwned,
-        Math.abs(position - earlyIndex.get(other.id)!),
-      );
+      nearestOwned = Math.min(nearestOwned, fromStar.get(other.id) ?? Infinity);
     }
     if (nearestOwned !== Infinity)
       assert.ok(
@@ -324,20 +360,27 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.equal(sim.factions[0].home, "sol");
   assert.equal(sim.stars.filter((star) => star.owner >= 0).length, 10);
 
-  // Pick unclaimed chain targets relative to Sol: one hop (accepted) and four
+  // Pick unclaimed web targets relative to Sol: one hop (accepted) and four
   // hops away (outside the 3-jump colony tank's reach).
   const graph = laneGraph(sim);
-  const order = graph.order!;
-  const index = graph.index!;
   const byId = new Map(sim.stars.map((star) => [star.id, star]));
   const sol = byId.get("sol")!;
-  const solPosition = index.get("sol")!;
-  const direction = solPosition + 4 < order.length ? 1 : -1;
-  const near = byId.get(order[solPosition + direction])!;
-  const far4 = byId.get(order[solPosition + direction * 4])!;
-  assert.equal(near.owner, -1, "one-hop neighbour starts unclaimed");
-  assert.equal(far4.owner, -1, "four-hop star starts unclaimed");
-  assert.equal(Math.abs(index.get(near.id)! - solPosition), 1);
+  const hopsFromSol = hopDistancesFrom(sim, "sol");
+  const unclaimedAt = (hops: number) =>
+    sim.stars
+      .filter(
+        (star) =>
+          hopsFromSol.get(star.id) === hops &&
+          star.owner < 0 &&
+          !star.destroyed,
+      )
+      .sort((a, b) => a.id.localeCompare(b.id))[0];
+  const near = unclaimedAt(1);
+  const far4 = unclaimedAt(4);
+  assert.ok(near, "a one-hop neighbour starts unclaimed");
+  assert.ok(far4, "a four-hop star starts unclaimed");
+  assert.equal(hopDistance(sim, "sol", near.id), 1);
+  assert.equal(hopDistance(sim, "sol", far4.id), 4);
 
   const far = previewVoyage(sim, "sol", far4.id, "colony");
   assert.equal(far.ok, false);
@@ -357,13 +400,11 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.equal(colony.fuelCapacity, 3);
   assert.equal(colony.fuel, 3);
   assert.equal(colony.route.hops!.length, 1);
-  assert.equal(
-    Math.abs(
-      index.get(colony.route.hops![0].from)! -
-        index.get(colony.route.hops![0].to)!,
+  assert.ok(
+    (graph.neighbors.get("sol") ?? []).some(
+      (neighbor) => neighbor.to === colony.route.hops![0].to,
     ),
-    1,
-    "dispatched hop is chain-adjacent",
+    "dispatched hop is hyperlane-adjacent",
   );
 
   // Return reserve: a non-refuelling four-hop star is normally reachable by a
@@ -375,7 +416,17 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.equal(plain.hops.length, 4);
   assert.equal(plain.hops[0].from, "sol");
   assert.equal(plain.hops[3].to, far4.id);
-  for (const hop of plain.hops) assert.equal(hop.years, jump);
+  for (let i = 0; i < plain.hops.length; i++) {
+    const hop = plain.hops[i];
+    assert.equal(hop.years, jump);
+    assert.ok(
+      (graph.neighbors.get(hop.from) ?? []).some(
+        (neighbor) => neighbor.to === hop.to,
+      ),
+      `hop ${hop.from} -> ${hop.to} is a hyperlane edge`,
+    );
+    if (i > 0) assert.equal(hop.from, plain.hops[i - 1].to);
+  }
   assert.ok(Math.abs(plain.totalYears - 4 * jump) < 1e-9);
   const reserved = planVoyage(sim, sol, far4, 0, "warship", {
     reserveReturn: true,
@@ -383,17 +434,25 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.equal(reserved.ok, false);
   assert.match(reserved.reason ?? "", /No fuelled hyperlane route/);
 
-  // Long chain voyage: 100 hops takes centuries, matching travelYears and
-  // the chain PortDistanceTable timing.
-  const longEnd = byId.get(order[solPosition + 100])!;
-  const expectedYears = 100 * jump;
-  assert.ok(expectedYears > 200, `100 hops should take centuries (${expectedYears}y)`);
+  // Long web voyage: the farthest star from Sol takes many hops and centuries,
+  // matching travelYears and the hyperlane-web PortDistanceTable timing.
+  const longEnd = [...sim.stars]
+    .filter((star) => star.id !== "sol")
+    .sort(
+      (a, b) =>
+        (hopsFromSol.get(b.id) ?? -1) - (hopsFromSol.get(a.id) ?? -1) ||
+        a.id.localeCompare(b.id),
+    )[0];
+  const longHops = hopDistancesFrom(sim, "sol").get(longEnd.id)!;
+  const expectedYears = longHops * jump;
+  assert.ok(longHops >= 25, `expected a long web crossing, got ${longHops} hops`);
+  assert.ok(expectedYears > 200, `${longHops} hops should take centuries (${expectedYears}y)`);
   assert.ok(
     Math.abs(travelYears(sim, sol, longEnd, 0) - expectedYears) < 1e-6,
   );
   const table = new PortDistanceTable(sim, [sol, longEnd]);
   assert.equal(table.chain, true);
-  assert.equal(table.distanceBetween(0, 1), 100);
+  assert.equal(table.distanceBetween(0, 1), longHops);
   assert.ok(Math.abs(table.yearsBetween(0, 1) - expectedYears) < 1e-6);
 });
 
