@@ -32,8 +32,9 @@ export {
   GALAXY_DIAMETER_LY,
   GALAXY_RADIUS,
 } from "./galacticSpace";
+import { generateChainGalaxy, type ChainHomeSlot, type ChainStarSeed } from "./chainGalaxy";
 import { initIdentity } from "./identity";
-import { initialAlienRoster } from "./initialGalaxy";
+import { initialAlienRoster, startingAlienSpecies } from "./initialGalaxy";
 import { initLeaders, onLeaderCapture, reviewLeaders } from "./leaders";
 import {
   noteEvent,
@@ -94,7 +95,10 @@ import type {
 } from "./worlds";
 import {
   canRefuelAt,
+  chainJumpYears,
+  chainJumpYearsForSpeed,
   fuelCapacityForKind,
+  laneGraph,
   planVoyage,
   planVoyagesFrom,
 } from "./hyperlanes";
@@ -507,6 +511,15 @@ export function travelYears(
   destination: Star,
   owner = origin.owner,
 ): number {
+  if (sim.galaxy === "chain") {
+    const index = laneGraph(sim).index;
+    const from = index?.get(origin.id);
+    const to = index?.get(destination.id);
+    if (from !== undefined && to !== undefined) {
+      const hops = Math.abs(from - to);
+      return hops === 0 ? 0 : hops * chainJumpYears(sim, owner);
+    }
+  }
   return yearsFrom(distanceLY(origin, destination), shipSpeed(sim, owner));
 }
 export function getInventory(star: Star): Cargo {
@@ -686,6 +699,18 @@ function routeFields(
   };
 }
 export function getShipRemainingDistance(sim: Simulation, ship: Ship): number {
+  if (sim.galaxy === "chain") {
+    const jumpYears = chainJumpYears(sim, ship.owner);
+    const hops = ship.route?.hops;
+    if (Array.isArray(hops) && hops.length > 0) {
+      const leg = shipActiveLeg(ship);
+      let remainingHops = 0;
+      for (let i = leg.index; i < hops.length; i++)
+        remainingHops += i === leg.index ? 1 - leg.progress : 1;
+      return remainingHops * jumpYears;
+    }
+    return Math.max(0, 1 - ship.progress) * jumpYears;
+  }
   const hops = ship.route?.hops;
   if (Array.isArray(hops) && hops.length > 0) {
     const byId = new Map(sim.stars.map((star) => [star.id, star]));
@@ -1415,9 +1440,273 @@ export function createSimulation(
   return sim;
 }
 
-/** Fresh game galaxy: Terran Union plus the nine starting alien civilizations. */
+function chainStarFromSeed(seedStar: ChainStarSeed): Star {
+  return {
+    id: seedStar.id,
+    name: seedStar.name,
+    x: seedStar.x,
+    y: seedStar.y,
+    region: seedStar.region,
+    regionName: seedStar.regionName,
+    owner: -1,
+    type: seedStar.type,
+    planets: seedStar.planets,
+    population: 0,
+    troops: 0,
+    warships: 0,
+    fleetHealth: 0,
+    salvageMetal: 0,
+    humanShare: 0,
+    stocks: emptyCargo(),
+    facilities: [],
+    haulers: [],
+    richness: seedStar.richness,
+    habitability: seedStar.habitability,
+    defense: 0,
+    fortifications: 0,
+    destroyed: false,
+    worlds: [],
+    receipts: [],
+  };
+}
+
+/**
+ * Fresh single-chain spiral galaxy: every star belongs to one nearest-
+ * neighbour hyperlane chain, with the Terran Union plus the nine starting
+ * alien civilizations on generator-placed homes. Never draws from `sim.rng`.
+ */
+function createChainSimulation(seed = 7): Simulation {
+  const plan = generateChainGalaxy(seed);
+  const sim: Simulation = {
+    version: SIMULATION_VERSION,
+    galaxy: "chain",
+    seed,
+    rng: seed,
+    year: 2200,
+    stars: plan.stars.map(chainStarFromSeed),
+    factions: [],
+    relations: [],
+    ships: [],
+    events: [],
+    techs: technologies(),
+    research: { active: null, progress: 0, completed: [] },
+    ledger: {
+      initial: emptyCargo(),
+      produced: emptyCargo(),
+      consumed: emptyCargo(),
+    },
+    troopsLost: 0,
+    barrenOreExtracted: 0,
+    civilianWarDeaths: 0,
+    conflicts: 0,
+    nextId: 1,
+    remainder: 0,
+    nextAutonomy: 2212,
+    nextWarReview: 2202,
+    almanac: [],
+    leaders: [],
+    sites: [],
+    wars: [],
+    battles: [],
+    era: 0,
+    nextSeasonYear: 2360,
+  };
+  const terran: Faction = {
+    id: 0,
+    name: "Terran Union",
+    color: "#8bc5b1",
+    description:
+      "Humanity’s first interstellar civilization, founded in the Solar System.",
+    home: "sol",
+    disposition: "Expansionist",
+    militarization: dispositionMilitarizationFloor("Expansionist"),
+    lineage: "human",
+    homeFront: { battles: 0, systems: 0 },
+  };
+  sim.factions.push(terran);
+  initIdentity(sim, terran);
+  initLeaders(sim, terran);
+  terran.warSupport ??= 60;
+
+  const homeBySlot = new Map<number, ChainHomeSlot>();
+  for (const home of plan.homes) homeBySlot.set(home.factionSlot, home);
+  const terranHome = homeBySlot.get(0);
+  const sol =
+    (terranHome ? sim.stars[terranHome.starIndex] : undefined) ??
+    sim.stars.find((star) => star.id === "sol");
+  if (!sol) throw new Error(`Chain galaxy seed ${seed} has no Terran home star.`);
+  terran.home = sol.id;
+  sol.owner = 0;
+  sol.population = 8400;
+  sol.troops = 0;
+  sol.warships = 0;
+  sol.fleetHealth = 0;
+  sol.fortifications = 0;
+  sol.salvageMetal = 0;
+  sol.humanShare = 1;
+  sol.defense = 125;
+  delete sol.invasion;
+  sol.haulers = [];
+  sol.receipts = [];
+  sol.habitability = Math.max(0.96, sol.habitability);
+  getWorlds(sim, sol);
+  sol.facilities = facilities(sol.id, true);
+  placeFacilities(sol);
+  syncHabitableWorld(sol);
+  syncWorlds(sol);
+  sol.stocks = getInventory(sol);
+
+  const species = startingAlienSpecies();
+  const alienHomes: Array<{ faction: Faction; star: Star }> = [];
+  for (let slot = 1; slot <= 9; slot++) {
+    const entry = species[slot - 1];
+    const home = homeBySlot.get(slot);
+    if (!entry || !home) continue;
+    const star = sim.stars[home.starIndex];
+    if (!star) continue;
+    const id = sim.factions.length;
+    star.owner = id;
+    star.population = entry.population;
+    star.troops = 0;
+    star.warships = 0;
+    star.fleetHealth = 0;
+    star.fortifications = 0;
+    star.salvageMetal = 0;
+    star.humanShare = 0;
+    star.defense = entry.defense;
+    delete star.invasion;
+    star.haulers = [];
+    star.receipts = [];
+    star.habitability = Math.max(0.75, star.habitability);
+    getWorlds(sim, star);
+    star.facilities = facilities(star.id, entry.developed);
+    placeFacilities(star);
+    syncHabitableWorld(star);
+    syncWorlds(star);
+    star.stocks = getInventory(star);
+    const faction: Faction = {
+      id,
+      name: entry.name,
+      color: entry.color,
+      description: entry.description,
+      home: star.id,
+      disposition: entry.disposition,
+      militarization: dispositionMilitarizationFloor(entry.disposition),
+      lineage: "alien",
+      drive: entry.drive,
+      warSupport: 60,
+      homeFront: { battles: 0, systems: 0 },
+    };
+    for (const existing of sim.factions)
+      sim.relations.push(newRelation(existing.id, id, sim.year));
+    sim.factions.push(faction);
+    initIdentity(sim, faction);
+    initLeaders(sim, faction);
+    alienHomes.push({ faction, star });
+  }
+
+  // Humanity's first colony voyage: a chain-adjacent unclaimed star (prefer
+  // higher habitability, tie by id); if both neighbors are claimed, expand
+  // outward to the first unclaimed star along the chain with a feasible plan.
+  const graph = laneGraph(sim);
+  const order = graph.order ?? [];
+  const index = graph.index ?? new Map<string, number>();
+  const unownedChainNeighbors: Star[] = [];
+  for (const neighbor of graph.neighbors.get(sol.id) ?? []) {
+    const star = sim.stars.find((candidate) => candidate.id === neighbor.to);
+    if (star && star.owner < 0 && !star.destroyed)
+      unownedChainNeighbors.push(star);
+  }
+  unownedChainNeighbors.sort(
+    (a, b) => b.habitability - a.habitability || a.id.localeCompare(b.id),
+  );
+  let colonyTarget: Star | undefined = unownedChainNeighbors[0];
+  const solIndex = index.get(sol.id);
+  if (!colonyTarget && solIndex !== undefined) {
+    for (let step = 1; step < order.length && !colonyTarget; step++) {
+      const candidates: Star[] = [];
+      for (const position of [solIndex - step, solIndex + step]) {
+        if (position < 0 || position >= order.length) continue;
+        const star = sim.stars.find(
+          (candidate) => candidate.id === order[position],
+        );
+        if (star && star.owner < 0 && !star.destroyed) candidates.push(star);
+      }
+      candidates.sort(
+        (a, b) => b.habitability - a.habitability || a.id.localeCompare(b.id),
+      );
+      for (const candidate of candidates) {
+        if (planVoyage(sim, sol, candidate, 0, "colony").ok) {
+          colonyTarget = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!colonyTarget)
+    colonyTarget = sim.stars.find((star) => star.owner < 0 && !star.destroyed);
+  if (!colonyTarget)
+    throw new Error(`Chain galaxy seed ${seed} has no unclaimed colony target.`);
+  dispatchShip(sim, sol.id, colonyTarget.id, "colony");
+  const colonyShip = sim.ships[sim.ships.length - 1];
+  const byKind = (kind: FacilityKind) =>
+    sol.facilities.find((facility) => facility.kind === kind)!;
+  startHauler(sim, sol, byKind("mine"), byKind("refinery"), HAULER_ORE_MANIFEST, 180);
+  startHauler(sim, sol, byKind("refinery"), byKind("port"), HAULER_REFINERY_PORT_MANIFEST);
+  startHauler(sim, sol, byKind("farm"), byKind("port"), HAULER_FOOD_MANIFEST, 6000);
+  sol.haulers.forEach((h, i) => {
+    h.progress = 0.18 + i * 0.19;
+    h.departureYear = sim.year - h.progress * h.totalYears;
+    h.arrivalYear = h.departureYear + h.totalYears;
+    h.originPhase = worldPhase(sol.worlds[h.originWorld], h.departureYear);
+    h.destinationPhase = worldPhase(sol.worlds[h.destinationWorld], h.arrivalYear);
+  });
+  sol.stocks = getInventory(sol);
+  // Refresh Sol's world summary after the colony ship drew passengers and
+  // cargo, so a fresh chain galaxy round-trips through saves.
+  syncWorlds(sol);
+  sim.events = [];
+  for (const { faction, star } of alienHomes) {
+    const event = log(
+      sim,
+      "founding",
+      `${faction.name} holds ${star.name}, an old power in ${star.regionName}.`,
+      star.id,
+      "settlement",
+    );
+    faction.founding = { event };
+    onFactionFounded(sim, faction, star);
+  }
+  const beginning = log(
+    sim,
+    "founding",
+    "The Long Dawn begins in Sol, the birthplace of humanity.",
+    sol.id,
+  );
+  sim.factions[0].founding = { event: beginning };
+  log(
+    sim,
+    "research",
+    "The Terran institute is online. Its local reserves can fund a foundational discovery.",
+    sol.id,
+  );
+  log(
+    sim,
+    "logistics",
+    `${colonyShip.name} departed Sol for ${colonyTarget.name} on humanity’s first colony voyage.`,
+    sol.id,
+  );
+  sim.ledger = {
+    initial: materialTotals(sim),
+    produced: emptyCargo(),
+    consumed: emptyCargo(),
+  };
+  return sim;
+}
+
+/** Fresh game galaxy: single-chain spiral with the Terran Union and nine alien powers. */
 export function createNewGalaxy(seed = 7): Simulation {
-  return createSimulation(seed, { initialAliens: true });
+  return createChainSimulation(seed);
 }
 
 const shipSupplies: Record<ShipKind, Cargo> = {
@@ -2837,6 +3126,26 @@ export function redirectVessel(
       }
     }
   }
+  if (!plan.ok && sim.galaxy === "chain") {
+    // Chain galaxy redirects stay on the lane chain: try a full tank, then a
+    // hop-by-hop emergency route. Never use a direct cross-galaxy crossing.
+    if (fuel < capacity) {
+      const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
+        fuel: capacity,
+      });
+      if (trial.ok) {
+        fuel = capacity;
+        plan = trial;
+      }
+    }
+    if (!plan.ok) {
+      const emergency = planVoyage(sim, from, to, ship.owner, ship.kind, {
+        fuel,
+        allowEmergency: true,
+      });
+      if (emergency.ok) plan = emergency;
+    }
+  }
   if (plan.ok) {
     ship.origin = from.id;
     ship.destination = to.id;
@@ -2849,6 +3158,11 @@ export function redirectVessel(
     ship.fuel = plan.startingFuel;
     ship.fuelCapacity = capacity;
     ship.waitingForFuel = false;
+    return;
+  }
+  if (sim.galaxy === "chain") {
+    // A connected chain always yields an emergency hop route for valid stars;
+    // never fall through to the legacy direct crossing in a chain galaxy.
     return;
   }
   // No fuelled lane route: fall back to the legacy direct crossing so an
@@ -3002,6 +3316,23 @@ function friendlyTerminal(
 ) {
   const home = sim.stars.find((star) => star.id === homeId);
   if (home?.owner === ship.owner && operatingPort(home)) return home;
+  if (sim.galaxy === "chain") {
+    const index = laneGraph(sim).index;
+    const fromIndex = index?.get(from.id);
+    const hopsFrom = (star: Star): number => {
+      const position = index?.get(star.id);
+      return fromIndex !== undefined && position !== undefined
+        ? Math.abs(fromIndex - position)
+        : Infinity;
+    };
+    return sim.stars
+      .filter((star) => star.owner === ship.owner && operatingPort(star))
+      .sort((a, b) => {
+        const ha = hopsFrom(a);
+        const hb = hopsFrom(b);
+        return (ha < hb ? -1 : ha > hb ? 1 : 0) || a.id.localeCompare(b.id);
+      })[0];
+  }
   return sim.stars
     .filter((star) => star.owner === ship.owner && operatingPort(star))
     .sort(
@@ -3070,13 +3401,30 @@ function addBorderPressure(
 
 function recordFrontierSettlement(sim: Simulation, star: Star, ship: Ship) {
   const foreignPorts = new Map<number, { star: Star; distance: number }>();
-  for (const neighbor of sim.stars) {
-    if (neighbor.owner === star.owner || !operatingPort(neighbor)) continue;
-    const distance = distanceLY(star, neighbor);
-    if (distance > 16) continue;
-    const previous = foreignPorts.get(neighbor.owner);
-    if (!previous || distance < previous.distance)
-      foreignPorts.set(neighbor.owner, { star: neighbor, distance });
+  if (sim.galaxy === "chain") {
+    const index = laneGraph(sim).index;
+    const starPosition = index?.get(star.id);
+    for (const neighbor of sim.stars) {
+      if (neighbor.owner === star.owner || !operatingPort(neighbor)) continue;
+      const neighborPosition = index?.get(neighbor.id);
+      const hops =
+        starPosition !== undefined && neighborPosition !== undefined
+          ? Math.abs(starPosition - neighborPosition)
+          : Infinity;
+      if (hops > 4) continue;
+      const previous = foreignPorts.get(neighbor.owner);
+      if (!previous || hops < previous.distance)
+        foreignPorts.set(neighbor.owner, { star: neighbor, distance: hops });
+    }
+  } else {
+    for (const neighbor of sim.stars) {
+      if (neighbor.owner === star.owner || !operatingPort(neighbor)) continue;
+      const distance = distanceLY(star, neighbor);
+      if (distance > 16) continue;
+      const previous = foreignPorts.get(neighbor.owner);
+      if (!previous || distance < previous.distance)
+        foreignPorts.set(neighbor.owner, { star: neighbor, distance });
+    }
   }
   for (const { star: neighbor } of foreignPorts.values()) {
     const relation = relationFor(sim, star.owner, neighbor.owner);
@@ -3500,6 +3848,7 @@ function arrive(sim: Simulation, ship: Ship): Arrival {
   }
   if (ship.kind === "colony" && target.owner < 0) {
     target.owner = ship.owner;
+    getWorlds(sim, target);
     target.facilities = facilities(target.id, false);
     placeFacilities(target);
     for (const f of target.facilities) f.inventory = emptyCargo();
@@ -3629,6 +3978,7 @@ export class PortDistanceTable {
   readonly index: ReadonlyMap<Star, number>;
   readonly distances: Float64Array;
   readonly speedByOwner: ReadonlyMap<number, number>;
+  readonly chain: boolean;
   private readonly speedBySite: Float64Array;
 
   constructor(sim: Simulation, stars: readonly Star[]) {
@@ -3647,12 +3997,24 @@ export class PortDistanceTable {
       }
       speedBySite[i] = speed;
     }
+    const chain = sim.galaxy === "chain";
+    const chainIndex = chain ? laneGraph(sim).index : undefined;
     const distances = new Float64Array(p * p);
     for (let i = 0; i < p; i++) {
       const a = stars[i];
       for (let j = i + 1; j < p; j++) {
         const b = stars[j];
-        const distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+        let distance: number;
+        if (chainIndex) {
+          const ai = chainIndex.get(a.id);
+          const bi = chainIndex.get(b.id);
+          distance =
+            ai !== undefined && bi !== undefined
+              ? Math.abs(ai - bi)
+              : distanceLY(a, b);
+        } else {
+          distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
+        }
         distances[i * p + j] = distance;
         distances[j * p + i] = distance;
       }
@@ -3660,6 +4022,7 @@ export class PortDistanceTable {
     this.index = index;
     this.distances = distances;
     this.speedByOwner = speedByOwner;
+    this.chain = chain;
     this.speedBySite = speedBySite;
   }
 
@@ -3668,7 +4031,10 @@ export class PortDistanceTable {
   }
 
   yearsBetween(from: number, to: number): number {
-    return yearsFrom(this.distanceBetween(from, to), this.speedBySite[from]);
+    const distance = this.distanceBetween(from, to);
+    if (this.chain)
+      return distance * chainJumpYearsForSpeed(this.speedBySite[from]);
+    return yearsFrom(distance, this.speedBySite[from]);
   }
 }
 
@@ -4046,6 +4412,11 @@ function foundCivilization(
   initLeaders(sim, faction);
   faction.warSupport ??= 60;
   faction.homeFront ??= { battles: 0, systems: 0 };
+  if (
+    sim.galaxy === "chain" &&
+    (!Array.isArray(star.worlds) || star.worlds.length === 0)
+  )
+    getWorlds(sim, star);
   star.owner = id;
   // The world's existing garrison and hulls stay with the world under its new owner.
   star.troops ??= 0;
@@ -4290,11 +4661,23 @@ function nearestForeignPortDistance(
   precomputed?: Map<Star, number>,
 ): number {
   if (precomputed) return precomputed.get(star) ?? Infinity;
+  const chainIndex = sim.galaxy === "chain" ? laneGraph(sim).index : undefined;
+  const starPosition = chainIndex?.get(star.id);
   let nearest = Infinity;
   for (const other of sim.stars) {
     if (other.owner < 0 || other.owner === star.owner || other.destroyed) continue;
     if (!operatingPort(other)) continue;
-    nearest = Math.min(nearest, distanceLY(star, other));
+    let distance: number;
+    if (chainIndex && starPosition !== undefined) {
+      const otherPosition = chainIndex.get(other.id);
+      distance =
+        otherPosition !== undefined
+          ? Math.abs(starPosition - otherPosition)
+          : distanceLY(star, other);
+    } else {
+      distance = distanceLY(star, other);
+    }
+    nearest = Math.min(nearest, distance);
   }
   return nearest;
 }
@@ -4396,7 +4779,9 @@ function planSupplyConvoys(
         isFrontierStarWithNeighbours(
           site.star,
           neighboursByStar.get(site.star) ??
-            nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT),
+            (sim.galaxy === "chain"
+              ? chainNeighboursOfStar(sim, site.star)
+              : nearestNeighbourSystems(sim, site.star, FRONTIER_NEIGHBOUR_COUNT)),
         ),
       )
       .filter(
@@ -4457,6 +4842,30 @@ function planSupplyConvoys(
   }
 }
 
+/** Chain-galaxy frontier neighbourhood: the star's adjacent chain systems. */
+function chainNeighboursOfStar(sim: Simulation, star: Star): Star[] {
+  const graph = laneGraph(sim);
+  const byId = new Map<string, Star>();
+  for (const candidate of sim.stars)
+    if (!byId.has(candidate.id)) byId.set(candidate.id, candidate);
+  const neighbours: Star[] = [];
+  for (const neighbor of graph.neighbors.get(star.id) ?? []) {
+    const other = byId.get(neighbor.to);
+    if (other && !other.destroyed) neighbours.push(other);
+  }
+  return neighbours;
+}
+
+function chainNeighboursByStar(
+  sim: Simulation,
+  stars: readonly Star[],
+): Map<Star, Star[]> {
+  const result = new Map<Star, Star[]>();
+  for (const star of stars)
+    result.set(star, chainNeighboursOfStar(sim, star));
+  return result;
+}
+
 /**
  * The two-year war review, run inside the tick's fixed-step loop (see tick)
  * independently of the 12-year autonomy review. Fully deterministic: it
@@ -4481,15 +4890,17 @@ export function reviewWar(sim: Simulation) {
   // pressure are defined separately below, by nearest foreign port in warp
   // range, precisely so crowd-out cannot freeze them.)
   const index = buildRelationIndex(sim.relations, sim.factions.length);
-  const neighboursByStar = nearestNeighbourSystemsMany(
-    sim,
-    portStars,
-    FRONTIER_NEIGHBOUR_COUNT,
-  );
+  const neighboursByStar =
+    sim.galaxy === "chain"
+      ? chainNeighboursByStar(sim, portStars)
+      : nearestNeighbourSystemsMany(sim, portStars, FRONTIER_NEIGHBOUR_COUNT);
   const neighboursOf = (star: Star): Star[] => {
     const cached = neighboursByStar.get(star);
     if (cached) return cached;
-    const computed = nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT);
+    const computed =
+      sim.galaxy === "chain"
+        ? chainNeighboursOfStar(sim, star)
+        : nearestNeighbourSystems(sim, star, FRONTIER_NEIGHBOUR_COUNT);
     neighboursByStar.set(star, computed);
     return computed;
   };
@@ -4642,7 +5053,9 @@ export function reviewWar(sim: Simulation) {
       if (other.owner === star.owner) continue;
       const distance = spatial.distances[rowOffset + j];
       nearestDistance = Math.min(nearestDistance, distance);
-      const years = yearsFrom(distance, speed);
+      const years = spatial.chain
+        ? spatial.yearsBetween(i, j)
+        : yearsFrom(distance, speed);
       if (
         years < nearestYears
         || (years === nearestYears && nearest && other.id < nearest.id)
@@ -5233,6 +5646,7 @@ export function intervene(
     sim.ledger.consumed.metal += sanitizedSalvageMetal(star);
     star.salvageMetal = 0;
     star.humanShare = 0;
+    getWorlds(sim, star);
     star.facilities = facilities(star.id, true);
     placeFacilities(star);
     star.defense = 100;
@@ -5832,6 +6246,8 @@ export function migrateSimulation(value: unknown): Simulation | null {
     !Number.isFinite(sim.seed)
   )
     return null;
+  if (sim.galaxy !== "chain") delete sim.galaxy;
+  const chainGalaxy = sim.galaxy === "chain";
   const version = Number(sim.version);
   if (sim.stars.length === LEGACY_SYSTEM_COUNT && !(version >= 3)) {
     const oldHome = sim.stars.find((star) => star.id === "sol");
@@ -5933,17 +6349,30 @@ export function migrateSimulation(value: unknown): Simulation | null {
   for (const star of sim.stars) {
     if (!Array.isArray(star.facilities) || !Array.isArray(star.haulers))
       return null;
-    getWorlds(sim, star);
-    // Task 8 mantle sanitization: corrupt mantles (negative, null, strings)
-    // are dropped back to the lazy undefined state; consumed normalizes to
-    // the literal true only — anything else means unconsumed.
-    for (const world of star.worlds) {
-      if (
-        world.mantleLeft !== undefined &&
-        !(Number.isFinite(world.mantleLeft) && world.mantleLeft >= 0)
-      )
-        delete world.mantleLeft;
-      if (world.consumed !== true) delete world.consumed;
+    // Untouched unclaimed chain-galaxy stars stay lightweight (worlds are
+    // generated lazily on first colony/colony-ship arrival); legacy stars and
+    // any claimed/active star still regenerate worlds as before.
+    const untouchedChainStar =
+      chainGalaxy &&
+      star.owner < 0 &&
+      (!Array.isArray(star.worlds) || star.worlds.length === 0) &&
+      star.facilities.length === 0 &&
+      star.haulers.length === 0;
+    if (untouchedChainStar) {
+      if (!Array.isArray(star.worlds)) star.worlds = [];
+    } else {
+      getWorlds(sim, star);
+      // Task 8 mantle sanitization: corrupt mantles (negative, null, strings)
+      // are dropped back to the lazy undefined state; consumed normalizes to
+      // the literal true only — anything else means unconsumed.
+      for (const world of star.worlds) {
+        if (
+          world.mantleLeft !== undefined &&
+          !(Number.isFinite(world.mantleLeft) && world.mantleLeft >= 0)
+        )
+          delete world.mantleLeft;
+        if (world.consumed !== true) delete world.consumed;
+      }
     }
     star.humanShare ??= star.population > 0 ? 1 : 0;
     // War fields: older saves gain them as zero — never invented troops or hulls.
