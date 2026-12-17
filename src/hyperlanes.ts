@@ -7,7 +7,11 @@
  * Dijkstra over (star, jumps used since last refuel) states so jump capacity,
  * owned/accord refuel ports and return reserves are respected.
  */
-import { buildNearestNeighborChain } from "./chainGalaxy";
+import {
+  buildNearestNeighborChain,
+  buildHyperlaneWeb,
+  hopDistancesFrom as cachedHopDistancesFrom,
+} from "./chainGalaxy";
 import { LIGHT_YEARS_PER_UNIT } from "./galacticSpace";
 import {
   distanceLY,
@@ -219,6 +223,26 @@ const laneGraphCache = new WeakMap<
   Simulation,
   { signature: string; graph: LaneGraph }
 >();
+
+/** Unweighted lane-hop distances from `fromId` (cached per live lane graph). */
+export function hopDistancesFrom(
+  sim: Simulation,
+  fromId: string,
+): Map<string, number> {
+  return cachedHopDistancesFrom(laneGraph(sim), fromId);
+}
+
+/** Unweighted lane hops between two stars; Infinity when disconnected. */
+export function hopDistance(
+  sim: Simulation,
+  fromId: string,
+  toId: string,
+): number {
+  if (fromId === toId) return 0;
+  return hopDistancesFrom(sim, fromId).get(toId) ?? Infinity;
+}
+
+export { buildHyperlaneWeb };
 
 export function laneGraph(sim: Simulation): LaneGraph {
   const chain = sim.galaxy === "chain";

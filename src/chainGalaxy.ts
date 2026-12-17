@@ -42,8 +42,113 @@ export interface ChainGalaxyPlan {
   starCount: number;
   stars: ChainStarSeed[];
   homes: ChainHomeSlot[];
-  /** Indices into `stars` in hyperlane-chain order. */
+  /** Legacy chain order kept until the Stellaris-web generator replaces this module. */
   chain: number[];
+}
+
+/** One hyperlane edge between two points (indices into the input array). */
+export interface HyperlaneLink {
+  a: number;
+  b: number;
+  distanceLY: number;
+}
+
+/**
+ * Stellaris-style hyperlane web contract: a sparse, connected, deterministic
+ * network of lanes between nearby stars. The generator workstream replaces
+ * this placeholder with a Delaunay-based planar web; travel/render/UI import
+ * this single function so topology lives in one place.
+ */
+export function buildHyperlaneWeb<T extends ChainPoint>(
+  points: readonly T[],
+): HyperlaneLink[] {
+  const n = points.length;
+  if (n <= 1) return [];
+  const distance = (i: number, j: number) =>
+    Math.hypot(points[i].x - points[j].x, points[i].y - points[j].y) * 50;
+  const edges = new Map<string, HyperlaneLink>();
+  const addEdge = (i: number, j: number) => {
+    if (i === j) return;
+    const a = Math.min(i, j);
+    const b = Math.max(i, j);
+    const key = `${a}|${b}`;
+    if (edges.has(key)) return;
+    edges.set(key, { a, b, distanceLY: distance(a, b) });
+  };
+  // Placeholder structure: two nearest neighbours per star + Prim MST.
+  for (let i = 0; i < n; i++) {
+    const nearest: Array<{ j: number; d: number }> = [];
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      nearest.push({ j, d: distance(i, j) });
+    }
+    nearest.sort(
+      (x, y) =>
+        x.d - y.d ||
+        (points[x.j].id ?? `${x.j}`).localeCompare(points[y.j].id ?? `${y.j}`),
+    );
+    for (let k = 0; k < Math.min(2, nearest.length); k++) addEdge(i, nearest[k].j);
+  }
+  const inTree = new Array<boolean>(n).fill(false);
+  const bestDist = new Array<number>(n).fill(Infinity);
+  const bestFrom = new Array<number>(n).fill(-1);
+  inTree[0] = true;
+  for (let j = 1; j < n; j++) {
+    bestDist[j] = distance(0, j);
+    bestFrom[j] = 0;
+  }
+  for (let added = 1; added < n; added++) {
+    let pick = -1;
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      if (pick < 0 || bestDist[j] < bestDist[pick]) pick = j;
+    }
+    if (pick < 0) break;
+    inTree[pick] = true;
+    if (bestFrom[pick] >= 0) addEdge(bestFrom[pick], pick);
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      const d = distance(pick, j);
+      if (d < bestDist[j]) {
+        bestDist[j] = d;
+        bestFrom[j] = pick;
+      }
+    }
+  }
+  return [...edges.values()].sort((x, y) => x.a - y.a || x.b - y.b);
+}
+
+const hopCache = new WeakMap<object, Map<string, Map<string, number>>>();
+/**
+ * Unweighted hyperlane hop distances from `fromId` over the current lane
+ * graph. Cached per graph instance so route/planner calls are O(1) later.
+ */
+export function hopDistancesFrom(
+  graph: {
+    neighbors: Map<string, Array<{ to: string }>>;
+  },
+  fromId: string,
+): Map<string, number> {
+  let bySource = hopCache.get(graph);
+  if (!bySource) {
+    bySource = new Map();
+    hopCache.set(graph, bySource);
+  }
+  const cached = bySource.get(fromId);
+  if (cached) return cached;
+  const distances = new Map<string, number>([[fromId, 0]]);
+  const queue: string[] = [fromId];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    const next = (distances.get(current) ?? 0) + 1;
+    for (const neighbor of graph.neighbors.get(current) ?? []) {
+      if (distances.has(neighbor.to)) continue;
+      distances.set(neighbor.to, next);
+      queue.push(neighbor.to);
+    }
+  }
+  bySource.set(fromId, distances);
+  return distances;
 }
 
 /** Deterministic random star count for a seed, within the playable range. */
