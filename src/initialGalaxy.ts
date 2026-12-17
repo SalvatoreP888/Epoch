@@ -9,6 +9,19 @@
 
 export type InitialAlienTier = "major" | "minor";
 
+/** Species-only roster data used by the chain-galaxy generator. */
+export interface AlienSpeciesSeed {
+  readonly name: string;
+  readonly color: string;
+  readonly disposition: string;
+  readonly drive: number;
+  readonly population: number;
+  readonly defense: number;
+  readonly description: string;
+  readonly tier: InitialAlienTier;
+  readonly developed: boolean;
+}
+
 export interface InitialAlienEntry {
   /** Index into `sim.stars` / `PRIMARY_SYSTEM_COUNT` primary systems. */
   readonly starIndex: number;
@@ -55,7 +68,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 5600,
     defense: 125,
     description:
-      "A martial star-power whose clan-fleets hold the Ashen Reach.",
+      "A martial star-power whose clan-fleets guard their stretch of the hyperlane chain.",
     tier: "major",
   },
   {
@@ -67,7 +80,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 5200,
     defense: 110,
     description:
-      "Patient star-scholars who chart the Lyra Passage from Vega.",
+      "Patient star-scholars who chart the spiral from their quiet homeworld.",
     tier: "major",
   },
   {
@@ -79,7 +92,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 5000,
     defense: 110,
     description:
-      "A close-knit federation of guilds and farms in the Cetus Shoal.",
+      "A close-knit federation of guilds and farms bound together by a single long lane.",
     tier: "major",
   },
   {
@@ -91,7 +104,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 1200,
     defense: 60,
     description:
-      "Independent homesteaders who farm the ash-fiords of the Ashen Reach under loose common law.",
+      "Independent homesteaders who farm hard frontier worlds under loose common law.",
     tier: "minor",
   },
   {
@@ -103,7 +116,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 900,
     defense: 55,
     description:
-      "The last holdouts of a shattered armada, still guarding the old arsenals of the Ashen Reach.",
+      "The last holdouts of a shattered armada, still guarding old arsenals along the chain.",
     tier: "minor",
   },
   {
@@ -115,7 +128,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 1100,
     defense: 55,
     description:
-      "A contemplative order whose observatories sing the Lyra Passage into harmony.",
+      "A contemplative order whose observatories sing the slow lanes into harmony.",
     tier: "minor",
   },
   {
@@ -127,7 +140,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 1000,
     defense: 65,
     description:
-      "Blood-sworn raider clans who carve their histories into the moons of the Lyra Passage.",
+      "Blood-sworn raider clans who carve their histories into the moons of their home stars.",
     tier: "minor",
   },
   {
@@ -139,7 +152,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 1300,
     defense: 60,
     description:
-      "Pearl-fleets and tide-guilds bound by charter across the shallows of the Cetus Shoal.",
+      "Pearl-fleets and tide-guilds bound by charter across a chain of crowded ports.",
     tier: "minor",
   },
   {
@@ -151,7 +164,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 850,
     defense: 55,
     description:
-      "Wanderers following an ancestral beacon through the scattered isles of the Cetus Shoal.",
+      "Wanderers following an ancestral beacon from star to star along the great chain.",
     tier: "minor",
   },
 ];
@@ -162,6 +175,20 @@ const ROSTER: readonly InitialAlienSeed[] = [
  * the simulation before applying anything. Returns fresh copies so callers
  * cannot mutate the shared roster.
  */
+export function startingAlienSpecies(): AlienSpeciesSeed[] {
+  return ROSTER.map((entry) => ({
+    name: entry.name,
+    color: entry.color,
+    disposition: entry.disposition,
+    drive: entry.drive,
+    population: entry.population,
+    defense: entry.defense,
+    description: entry.description,
+    tier: entry.tier,
+    developed: entry.tier === "major",
+  }));
+}
+
 export function initialAlienRoster(seed: number): InitialAlienEntry[] {
   // The roster is seed-invariant; accepted for API symmetry and future use.
   void seed;

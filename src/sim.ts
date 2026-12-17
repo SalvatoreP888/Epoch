@@ -407,6 +407,8 @@ export interface Tech {
 export const SIMULATION_VERSION = 6;
 export interface Simulation {
   version: typeof SIMULATION_VERSION;
+  /** Present on the new single-chain spiral galaxy; legacy saves omit it. */
+  galaxy?: "chain";
   seed: number;
   rng: number;
   year: number;
