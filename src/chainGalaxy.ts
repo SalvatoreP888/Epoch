@@ -55,32 +55,65 @@ export function chainGalaxyStarCount(seed: number): number {
   return CHAIN_GALAXY_MIN_STARS + ((state >>> 0) % span);
 }
 
-/**
- * Build one nearest-neighbour chain through every point: each step jumps to
- * the closest not-yet-visited star (ties by id/index), then a small bounded
- * 2-opt pass uncrosses short detours so the single lane reads as a natural
- * thread through the galaxy. Deterministic for the same points/ids.
- */
-export function buildNearestNeighborChain<T extends ChainPoint>(
+type ChainStartMode = "rightmost" | "leftmost" | "topmost" | "bottommost";
+const CHAIN_START_MODES: readonly ChainStartMode[] = [
+  "rightmost",
+  "leftmost",
+  "topmost",
+  "bottommost",
+];
+const CHAIN_CANDIDATE_NEIGHBOURS = 24;
+const CHAIN_OPT_EPSILON = 1e-9;
+
+/** Deterministic extreme starting star for one greedy nearest-neighbour walk. */
+function chainStartIndex<T extends ChainPoint>(
   points: readonly T[],
-): number[] {
-  const n = points.length;
-  if (n <= 1) return points.map((_, index) => index);
-  if (n === 2) return [0, 1];
-  const tieKey = (index: number) =>
-    points[index].id ?? String(index).padStart(9, "0");
+  mode: ChainStartMode,
+  tieKey: (index: number) => string,
+): number {
   let start = 0;
-  for (let i = 1; i < n; i++) {
+  for (let i = 1; i < points.length; i++) {
     const a = points[i];
     const b = points[start];
-    if (
-      a.x > b.x + 1e-12 ||
-      (Math.abs(a.x - b.x) <= 1e-12 &&
-        (a.y < b.y - 1e-12 ||
-          (Math.abs(a.y - b.y) <= 1e-12 && tieKey(i) < tieKey(start))))
-    )
-      start = i;
+    const tie = tieKey(i) < tieKey(start);
+    let better: boolean;
+    if (mode === "rightmost") {
+      better =
+        a.x > b.x + 1e-12 ||
+        (Math.abs(a.x - b.x) <= 1e-12 &&
+          (a.y < b.y - 1e-12 ||
+            (Math.abs(a.y - b.y) <= 1e-12 && tie)));
+    } else if (mode === "leftmost") {
+      better =
+        a.x < b.x - 1e-12 ||
+        (Math.abs(a.x - b.x) <= 1e-12 &&
+          (a.y < b.y - 1e-12 ||
+            (Math.abs(a.y - b.y) <= 1e-12 && tie)));
+    } else if (mode === "topmost") {
+      better =
+        a.y > b.y + 1e-12 ||
+        (Math.abs(a.y - b.y) <= 1e-12 &&
+          (a.x < b.x - 1e-12 ||
+            (Math.abs(a.x - b.x) <= 1e-12 && tie)));
+    } else {
+      better =
+        a.y < b.y - 1e-12 ||
+        (Math.abs(a.y - b.y) <= 1e-12 &&
+          (a.x < b.x - 1e-12 ||
+            (Math.abs(a.x - b.x) <= 1e-12 && tie)));
+    }
+    if (better) start = i;
   }
+  return start;
+}
+
+/** Greedy nearest-neighbour walk: each step visits the closest unvisited star. */
+function greedyNearestNeighborOrder<T extends ChainPoint>(
+  points: readonly T[],
+  start: number,
+  tieKey: (index: number) => string,
+): number[] {
+  const n = points.length;
   const visited = new Uint8Array(n);
   const order = new Array<number>(n);
   order[0] = start;
@@ -111,37 +144,295 @@ export function buildNearestNeighborChain<T extends ChainPoint>(
     visited[best] = 1;
     current = best;
   }
-  const dist2 = (i: number, j: number) => {
-    const dx = points[order[i]].x - points[order[j]].x;
-    const dy = points[order[i]].y - points[order[j]].y;
-    return dx * dx + dy * dy;
+  return order;
+}
+
+/**
+ * Exact k nearest neighbours for every point (one O(N^2) pass), stored as a
+ * flat n x k table sorted by distance then input index.
+ */
+function nearestNeighborCandidateLists(
+  xs: Float64Array,
+  ys: Float64Array,
+  k: number,
+): Int32Array {
+  const n = xs.length;
+  const lists = new Int32Array(n * k).fill(-1);
+  const dists = new Float64Array(n * k);
+  for (let i = 0; i < n; i++) {
+    const base = i * k;
+    const xi = xs[i];
+    const yi = ys[i];
+    let count = 0;
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const dx = xs[j] - xi;
+      const dy = ys[j] - yi;
+      const d2 = dx * dx + dy * dy;
+      if (count === k && d2 >= dists[base + k - 1]) continue;
+      let slot = count < k ? count : k - 1;
+      while (slot > 0 && dists[base + slot - 1] > d2) {
+        dists[base + slot] = dists[base + slot - 1];
+        lists[base + slot] = lists[base + slot - 1];
+        slot--;
+      }
+      dists[base + slot] = d2;
+      lists[base + slot] = j;
+      if (count < k) count++;
+    }
+  }
+  return lists;
+}
+
+function chainOrderLength(
+  xs: Float64Array,
+  ys: Float64Array,
+  order: readonly number[],
+): number {
+  let total = 0;
+  for (let i = 0; i < order.length - 1; i++) {
+    const a = order[i];
+    const b = order[i + 1];
+    const dx = xs[a] - xs[b];
+    const dy = ys[a] - ys[b];
+    total += Math.sqrt(dx * dx + dy * dy);
+  }
+  return total;
+}
+
+/**
+ * Untangle one open path with unbounded (candidate-list) 2-opt plus a
+ * single-star relocation pass, iterated until neither finds an improvement.
+ *
+ * 2-opt reversals considered for the edge (a, b) at position i:
+ *  - internal: for c among a's nearest spatial neighbours, reverse the slice
+ *    between b and c (both forward and backward along the path), replacing
+ *    (a, b) + (c, d) with (a, c) + (b, d);
+ *  - endpoint: link the path start to b or a to the path end whenever that
+ *    shortens the boundary edge (suffix/prefix reversal).
+ * Relocation lifts one star out of the path and reinserts it beside one of
+ * its nearest spatial neighbours (or at an end) when total length drops.
+ */
+function straightenChainOrder(
+  xs: Float64Array,
+  ys: Float64Array,
+  near: Int32Array,
+  k: number,
+  initialOrder: readonly number[],
+): number[] {
+  const n = initialOrder.length;
+  const order = initialOrder.slice();
+  const pos = new Int32Array(n);
+  for (let i = 0; i < n; i++) pos[order[i]] = i;
+  const EPS = CHAIN_OPT_EPSILON;
+  const distance = (a: number, b: number) => {
+    const dx = xs[a] - xs[b];
+    const dy = ys[a] - ys[b];
+    return Math.sqrt(dx * dx + dy * dy);
   };
-  // Locally straighten the nearest-neighbour walk (bounded window keeps the
-  // graph build fast on a full galaxy while removing visible zig-zags).
-  const WINDOW = 24;
-  for (let pass = 0; pass < 3; pass++) {
-    let improved = false;
-    for (let i = 0; i < n - 2; i++) {
-      for (let j = Math.min(n - 2, i + WINDOW); j >= i + 2; j--) {
-        const before = dist2(i, i + 1) + dist2(j, j + 1);
-        const after = dist2(i, j) + dist2(i + 1, j + 1);
-        if (after + 1e-9 < before) {
-          let lo = i + 1;
-          let hi = j;
-          while (lo < hi) {
-            const tmp = order[lo];
-            order[lo] = order[hi];
-            order[hi] = tmp;
-            lo++;
-            hi--;
+  const reverse = (left: number, right: number) => {
+    let lo = left;
+    let hi = right;
+    while (lo < hi) {
+      const x = order[lo];
+      const y = order[hi];
+      order[lo] = y;
+      order[hi] = x;
+      pos[y] = lo;
+      pos[x] = hi;
+      lo++;
+      hi--;
+    }
+  };
+
+  const twoOptSweep = (): boolean => {
+    let improvedAny = false;
+    for (let pass = 0; pass < 12; pass++) {
+      let improved = false;
+      for (let i = 0; i < n - 1; i++) {
+        const a = order[i];
+        const b = order[i + 1];
+        const ab = distance(a, b);
+        // Prefix reversal: connect the path start to b instead of (a, b).
+        if (i > 0 && distance(order[0], b) + EPS < ab) {
+          reverse(0, i);
+          improved = true;
+          continue;
+        }
+        // Suffix reversal: connect a to the path end instead of (a, b).
+        if (i + 1 < n - 1 && distance(a, order[n - 1]) + EPS < ab) {
+          reverse(i + 1, n - 1);
+          improved = true;
+          continue;
+        }
+        const base = a * k;
+        for (let q = 0; q < k; q++) {
+          const c = near[base + q];
+          if (c < 0) break;
+          const j = pos[c];
+          if (j >= i + 2) {
+            // Forward reversal of order[i+1..j]: (a, b) + (c, d) -> (a, c) + (b, d).
+            if (j === n - 1) {
+              if (distance(a, c) + EPS < ab) {
+                reverse(i + 1, j);
+                improved = true;
+                break;
+              }
+            } else {
+              const d = order[j + 1];
+              if (
+                distance(a, c) + distance(b, d) + EPS <
+                ab + distance(c, d)
+              ) {
+                reverse(i + 1, j);
+                improved = true;
+                break;
+              }
+            }
+          } else if (j <= i - 2) {
+            // Backward reversal of order[j+1..i]: (c, x) + (a, b) -> (c, a) + (x, b).
+            const x = order[j + 1];
+            if (
+              distance(c, a) + distance(x, b) + EPS <
+              distance(c, x) + ab
+            ) {
+              reverse(j + 1, i);
+              improved = true;
+              break;
+            }
           }
+        }
+      }
+      if (!improved) break;
+      improvedAny = true;
+    }
+    return improvedAny;
+  };
+
+  const relocateOneSweep = (): boolean => {
+    let improvedAny = false;
+    for (let pass = 0; pass < 6; pass++) {
+      let improved = false;
+      for (let p = 0; p < n; p++) {
+        const x = order[p];
+        const prev = p > 0 ? order[p - 1] : -1;
+        const next = p < n - 1 ? order[p + 1] : -1;
+        const removeDelta =
+          prev >= 0 && next >= 0
+            ? distance(prev, next) - distance(prev, x) - distance(x, next)
+            : prev >= 0
+              ? -distance(prev, x)
+              : -distance(x, next);
+        let bestDelta = -EPS;
+        let bestIndex = -1;
+        const considerEdge = (u: number, v: number, uPos: number) => {
+          if (u === x || v === x) return;
+          const delta =
+            removeDelta + distance(u, x) + distance(x, v) - distance(u, v);
+          if (delta < bestDelta) {
+            bestDelta = delta;
+            // Final index of x after lifting it out of position p.
+            bestIndex = uPos < p ? uPos + 1 : uPos;
+          }
+        };
+        // Reinsert at either end of the shortened path.
+        const firstPos = p === 0 ? 1 : 0;
+        const lastPos = p === n - 1 ? n - 2 : n - 1;
+        let delta = removeDelta + distance(x, order[firstPos]);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          bestIndex = 0;
+        }
+        delta = removeDelta + distance(order[lastPos], x);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          bestIndex = n - 1;
+        }
+        // Reinsert beside one of x's nearest spatial neighbours.
+        const base = x * k;
+        for (let q = 0; q < k; q++) {
+          const y = near[base + q];
+          if (y < 0) break;
+          const yPos = pos[y];
+          if (yPos > 0) considerEdge(order[yPos - 1], y, yPos - 1);
+          if (yPos < n - 1) considerEdge(y, order[yPos + 1], yPos);
+        }
+        if (bestIndex >= 0 && bestIndex !== p) {
+          if (bestIndex < p) {
+            for (let i = p; i > bestIndex; i--) {
+              const moved = order[i - 1];
+              order[i] = moved;
+              pos[moved] = i;
+            }
+          } else {
+            for (let i = p; i < bestIndex; i++) {
+              const moved = order[i + 1];
+              order[i] = moved;
+              pos[moved] = i;
+            }
+          }
+          order[bestIndex] = x;
+          pos[x] = bestIndex;
           improved = true;
         }
       }
+      if (!improved) break;
+      improvedAny = true;
     }
-    if (!improved) break;
+    return improvedAny;
+  };
+
+  for (let outer = 0; outer < 6; outer++) {
+    const straightened = twoOptSweep();
+    const relocated = relocateOneSweep();
+    if (!straightened && !relocated) break;
   }
+  twoOptSweep();
   return order;
+}
+
+/**
+ * Build one nearest-neighbour chain through every point: run deterministic
+ * nearest-neighbour walks from the four extreme stars (rightmost, leftmost,
+ * topmost, bottommost; ties by id/index), straighten each with open-path
+ * 2-opt using spatial candidate lists plus single-star relocation, and keep
+ * the shortest resulting thread. The result is a permutation visiting every
+ * star once (so every star has at most two chain links), reads as a clean
+ * winding route with local hops, bridges only where the galaxy leaves real
+ * gaps, and is deterministic for the same points/ids.
+ */
+export function buildNearestNeighborChain<T extends ChainPoint>(
+  points: readonly T[],
+): number[] {
+  const n = points.length;
+  if (n <= 1) return points.map((_, index) => index);
+  if (n === 2) return [0, 1];
+  const tieKey = (index: number) =>
+    points[index].id ?? String(index).padStart(9, "0");
+  const xs = new Float64Array(n);
+  const ys = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    xs[i] = points[i].x;
+    ys[i] = points[i].y;
+  }
+  const k = Math.min(CHAIN_CANDIDATE_NEIGHBOURS, n - 1);
+  const near = nearestNeighborCandidateLists(xs, ys, k);
+  let bestOrder: number[] | null = null;
+  let bestLength = Infinity;
+  const triedStarts = new Set<number>();
+  for (const mode of CHAIN_START_MODES) {
+    const start = chainStartIndex(points, mode, tieKey);
+    if (triedStarts.has(start)) continue;
+    triedStarts.add(start);
+    const walk = greedyNearestNeighborOrder(points, start, tieKey);
+    const order = straightenChainOrder(xs, ys, near, k, walk);
+    const length = chainOrderLength(xs, ys, order);
+    if (bestOrder === null || length < bestLength - CHAIN_OPT_EPSILON) {
+      bestOrder = order;
+      bestLength = length;
+    }
+  }
+  return bestOrder ?? points.map((_, index) => index);
 }
 
 // ---------------------------------------------------------------------------
