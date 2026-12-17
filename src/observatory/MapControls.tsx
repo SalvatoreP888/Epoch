@@ -353,7 +353,7 @@ export default function MapControls({
             {isChart && layer === "logistics" && (
               <p className="obs-layer-note">
                 {isChain
-                  ? "One single hyperlane chain links every star to its neighbours. Scroll in over a ship marker to inspect its crossing."
+                  ? "Explore the hyperlane web — lanes link each star to nearby stars, with branches, junctions and loops. Scroll in over a ship marker to inspect its crossing."
                   : "Follow the network and scroll in over a ship marker to inspect its crossing."}
               </p>
             )}
