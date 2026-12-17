@@ -532,6 +532,8 @@ export default function App() {
     const current = simRef.current;
     const known = current.stars.find((s) => s.id === id);
     if (known) return known;
+    // Chain galaxies only have their real stars; never materialize survey stars.
+    if (current.galaxy === "chain") return;
     const entry = lookupSurveySystem(current.seed, id);
     if (!entry) return;
     const star = surveySystem(current, entry);
@@ -1504,7 +1506,9 @@ export default function App() {
                     subtitle={
                       exploration.level === "galaxy"
                         ? band === "galaxy"
-                          ? `${numberFormat.format(PRIMARY_SYSTEM_COUNT + SURVEY_CAPACITY)} systems · Seed ${String(sim.seed).padStart(3, "0")}`
+                          ? sim.galaxy === "chain"
+                            ? `${numberFormat.format(sim.stars.length)} systems · Seed ${String(sim.seed).padStart(3, "0")}`
+                            : `${numberFormat.format(PRIMARY_SYSTEM_COUNT + SURVEY_CAPACITY)} systems · Seed ${String(sim.seed).padStart(3, "0")}`
                           : `${lightYears(exploration.spanLY ?? 0)} in view`
                         : exploration.level === "system"
                           ? `${worlds.length} worlds`
@@ -1818,8 +1822,10 @@ export default function App() {
                     <b>Explore the atlas</b>
                     <p>
                       Drag to pan the galaxy. Right-drag or use Tilt galaxy to
-                      see the disk from another angle. Scroll or pinch to zoom.
-                      Double-click a catalogued star to enter its system.
+                      see the disk from another angle. Scroll or pinch to zoom.{" "}
+                      {sim.galaxy === "chain"
+                        ? "Double-click a star to enter its system."
+                        : "Double-click a catalogued star to enter its system."}
                     </p>
                   </span>
                 </div>
@@ -1837,17 +1843,34 @@ export default function App() {
                   <Rocket />
                   <span>
                     <b>Follow a crossing</b>
-                    <p>
-                      Ships travel only along hyperlanes, star to star. Choose
-                      Hyperlanes in Map layers to see the lane network. Ships
-                      carry limited jump fuel (colony and transport ships 3
-                      jumps; freighters and warships 4) and refill their jump
-                      tanks automatically at your ports or accord partners'
-                      ports. A ship caught without fuel at a changed waypoint
-                      draws on an emergency jump charge. Scroll in over a ship
-                      marker or choose
-                      Inspect ship in Fleets to orbit its hull in deep space.
-                    </p>
+                    {sim.galaxy === "chain" ? (
+                      <p>
+                        Every new galaxy is randomly generated as a spiral of
+                        roughly a thousand stars joined by one connected
+                        hyperlane chain. Ships can only jump from one star to
+                        the next along the chain — no shortcuts. Each jump
+                        burns one charge of jump fuel (colony/transport 3
+                        jumps; freighter/warship 4), refilled at your ports or
+                        accord partners' ports; a waypoint that changes hands
+                        grants an emergency jump. Crossing a galaxy means many
+                        hops and a very long voyage. Choose Hyperlanes in Map
+                        layers to see the chain. Scroll in over a ship marker or
+                        choose Inspect ship in Fleets to orbit its hull in deep
+                        space.
+                      </p>
+                    ) : (
+                      <p>
+                        Ships travel only along hyperlanes, star to star. Choose
+                        Hyperlanes in Map layers to see the lane network. Ships
+                        carry limited jump fuel (colony and transport ships 3
+                        jumps; freighters and warships 4) and refill their jump
+                        tanks automatically at your ports or accord partners'
+                        ports. A ship caught without fuel at a changed waypoint
+                        draws on an emergency jump charge. Scroll in over a ship
+                        marker or choose
+                        Inspect ship in Fleets to orbit its hull in deep space.
+                      </p>
+                    )}
                   </span>
                 </div>
                 <div>
@@ -2082,9 +2105,10 @@ export default function App() {
               <div className="settings-block">
                 <h3>Generate a new galaxy</h3>
                 <p>
-                  Every new galaxy begins with humanity in Sol alongside nine
-                  alien civilizations. Leave the seed blank for a new history,
-                  or enter a seed to replay it.
+                  Every new galaxy is randomly generated as a spiral of over a
+                  thousand stars joined by one hyperlane chain, with humanity in
+                  Sol alongside nine alien civilizations. Leave the seed blank
+                  for a new history, or enter a seed to replay it.
                 </p>
                 <label htmlFor="seed-input">PROCEDURAL SEED</label>
                 <input
@@ -2379,6 +2403,12 @@ export default function App() {
                     </span>
                   )}
                 </div>
+              )}
+              {sim.galaxy === "chain" && voyagePlan && (
+                <p className="obs-dispatch-chain-note">
+                  Single hyperlane chain — every voyage hops from star to star
+                  along the chain; long crossings take many jumps and years.
+                </p>
               )}
               <p className="dispatch-note">
                 Ships travel star to star along hyperlanes and refuel at
