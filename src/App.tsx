@@ -1841,10 +1841,11 @@ export default function App() {
                       Ships travel only along hyperlanes, star to star. Choose
                       Hyperlanes in Map layers to see the lane network. Ships
                       carry limited jump fuel (colony and transport ships 3
-                      jumps; freighters and warships 4) and refuel
-                      automatically at your ports or accord partners' ports,
-                      using 5 kt deuterium per jump. A ship that runs dry waits
-                      at a waypoint. Scroll in over a ship marker or choose
+                      jumps; freighters and warships 4) and refill their jump
+                      tanks automatically at your ports or accord partners'
+                      ports. A ship caught without fuel at a changed waypoint
+                      draws on an emergency jump charge. Scroll in over a ship
+                      marker or choose
                       Inspect ship in Fleets to orbit its hull in deep space.
                     </p>
                   </span>

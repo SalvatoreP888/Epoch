@@ -19,7 +19,6 @@ import {
 } from "./sim";
 import {
   canRefuelAt,
-  FUEL_PER_JUMP,
   fuelCapacityForKind,
   LANE_PROXIMITY_LY,
   laneEdgesForStars,
@@ -486,7 +485,7 @@ test("planVoyagesFrom matches planVoyage in one pass for every destination and f
   }
 });
 
-test("dispatch sets hops, fuel and totalYears; tick traverses hops and refuels consuming exact port deuterium", () => {
+test("dispatch sets hops, fuel and totalYears; tick traverses hops and refills the jump tank at the waypoint port", () => {
   const { sim, sol, w, d } = chainFixture(12);
   const beforePortFuel = w.facilities[0].inventory.fuel;
   const result = dispatchShip(sim, "sol", d.id, "colony");
@@ -508,14 +507,14 @@ test("dispatch sets hops, fuel and totalYears; tick traverses hops and refuels c
   assert.equal(ship.waitingForFuel, undefined);
   const fuelBefore = materialTotals(sim).fuel;
 
-  // Cross three hop boundaries: the third lands at tau-ceti with 0 jump
-  // charges left, so it buys 2 charges (10 kt) from the 12 kt port stock.
+  // Cross three hop boundaries and refill the jump tank for free at the
+  // owned waypoint; no port deuterium or ledger fuel is consumed.
   tick(sim, 300);
   assert.equal(sim.ships.length, 1);
-  assert.equal(ship.fuel, 2);
-  assert.equal(w.facilities[0].inventory.fuel, beforePortFuel - 10);
-  assert.equal(sim.ledger.consumed.fuel, 10);
-  assert.equal(materialTotals(sim).fuel, fuelBefore - 10);
+  assert.equal(ship.fuel, 3);
+  assert.equal(w.facilities[0].inventory.fuel, beforePortFuel);
+  assert.equal(sim.ledger.consumed.fuel, 0);
+  assert.equal(materialTotals(sim).fuel, fuelBefore);
   assertMaterialInvariant(sim);
   const progressAtWaypoint = ship.progress;
   assert.ok(ship.progress > 0 && ship.progress < 1);
@@ -525,48 +524,30 @@ test("dispatch sets hops, fuel and totalYears; tick traverses hops and refuels c
   assert.equal(sim.ships.length, 0);
   assert.equal(d.owner, 0);
   assert.equal(ship.progress, 1);
-  assert.equal(sim.ledger.consumed.fuel, 10);
+  assert.equal(ship.fuel, 2);
+  assert.equal(sim.ledger.consumed.fuel, 0);
   assert.ok(progressAtWaypoint < 1);
   assertMaterialInvariant(sim);
 });
 
-test("a dry waypoint makes the ship wait, logs once, and resumes after deuterium arrives", () => {
-  const { sim, w, d } = chainFixture(0);
+test("a waypoint that changes hands mid-flight grants an emergency jump instead of stranding the ship", () => {
+  const { sim, w, d } = chainFixture(12);
   assert.ok(dispatchShip(sim, "sol", d.id, "colony").ok);
   const ship = sim.ships.at(-1)!;
+  // The planned refuelling stop is captured before the ship arrives.
+  w.owner = -1;
   tick(sim, 300);
-  assert.equal(ship.waitingForFuel, true);
-  assert.equal(ship.fuel, 0);
   assert.equal(sim.ships.length, 1);
-  const heldProgress = ship.progress;
-  const waitingEvents = () =>
-    sim.events.filter(
-      (event) =>
-        event.type === "logistics" &&
-        event.message ===
-          `${ship.name} is waiting at ${w.name} for deuterium to refuel.`,
-    );
-  assert.equal(waitingEvents().length, 1);
-  assert.equal(waitingEvents()[0].starId, w.id);
-  assert.equal(waitingEvents()[0].message, `${ship.name} is waiting at ${w.name} for deuterium to refuel.`);
-
-  const eventsBefore = sim.events.length;
-  tick(sim, 50);
-  assert.equal(ship.waitingForFuel, true);
-  assert.equal(ship.progress, heldProgress);
-  assert.equal(sim.ships.length, 1);
-  assert.equal(waitingEvents().length, 1, "waiting log is written once");
-  assert.equal(sim.events.length, eventsBefore, "holding position emits no spam");
-  assertMaterialInvariant(sim);
-
-  w.facilities[0].inventory.fuel += FUEL_PER_JUMP;
-  sim.ledger.produced.fuel += FUEL_PER_JUMP;
-  tick(sim, 0.1);
-  assert.equal(ship.waitingForFuel, false);
-  assert.equal(ship.fuel, 1);
-  assert.equal(w.facilities[0].inventory.fuel, 0);
-  assert.equal(sim.ledger.consumed.fuel, FUEL_PER_JUMP);
-  assert.ok(ship.progress > heldProgress);
+  assert.equal(ship.fuel, 1, "emergency jump charge");
+  assert.equal(ship.waitingForFuel, undefined);
+  const emergency = sim.events.filter(
+    (event) =>
+      event.type === "logistics" &&
+      event.message ===
+        `${ship.name} draws on an emergency jump charge at ${w.name}.`,
+  );
+  assert.equal(emergency.length, 1);
+  assert.equal(emergency[0].starId, w.id);
   assertMaterialInvariant(sim);
 
   tick(sim, 100);
@@ -640,16 +621,16 @@ test("redirectVessel plans hopped routes, refuels at the origin only when needed
   const border = ship.departureYear;
   assert.equal(border, sim.year);
 
-  // Low fuel at an owned port: the redirect tops up from port deuterium only
-  // because the route is infeasible with the remaining charge.
+  // Low fuel at an owned port: the redirect refills the jump tank for free
+  // only because the route is infeasible with the remaining charge.
   ship.fuel = 1;
   const solPort = sol.facilities.find((f) => f.kind === "port")!;
   const portFuelBefore = solPort.inventory.fuel;
   const consumedBefore = sim.ledger.consumed.fuel;
   redirectVessel(sim, ship, sol, b);
   assert.equal(ship.fuel, 3);
-  assert.equal(sim.ledger.consumed.fuel, consumedBefore + 10);
-  assert.equal(solPort.inventory.fuel, portFuelBefore - 10);
+  assert.equal(sim.ledger.consumed.fuel, consumedBefore);
+  assert.equal(solPort.inventory.fuel, portFuelBefore);
   assert.deepEqual(ship.route.hops, planVoyage(sim, sol, b, 0, "colony").hops);
   assertMaterialInvariant(sim);
 

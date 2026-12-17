@@ -1,6 +1,6 @@
 # EPOCH — A galaxy in motion
 
-A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch humanity depart Sol, follow colonies as they form new civilizations, and see their fleets trade and fight shifting, endless wars of counted garrisons, transports, fleets and supply convoys. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2. Epoch is an observer simulation with no win/lose ending: fronts move, empires rise and fade, and the wars go on.
+A live 3D galaxy observatory built with Three.js, React, TypeScript and Vite. Watch humanity depart Sol alongside nine alien civilizations, follow colonies as they spread step by step along the hyperlane network, and see their fleets trade and fight shifting, endless wars of counted garrisons, transports, fleets and supply convoys. The galactic atlas, fleet camera and chronicle all read from the same simulation. The 3D atlas requires WebGL2. Epoch is an observer simulation with no win/lose ending: fronts move, empires rise and fade, and the wars go on.
 
 ## Play in your browser
 
@@ -37,7 +37,7 @@ Open **Field guide** in the playback bar for the map controls. Each session star
 - Select a civilization on the **Observation deck** to see its population, vessels and inhabited systems. Choose **Hyperlanes** in Map layers to reveal the network and active crossings.
 - Scroll in over a ship marker or choose **Inspect ship** in Fleets to orbit its hull in deep space. **Track route** follows a crossing on the chart. Drag to orbit and scroll or pinch to zoom. **Back to chart** or Escape returns to the atlas. **Industry** shows the facilities on the selected world.
 - Drag the galactic map to pan. Right-drag or Alt-drag rotates the disk, and twisting two fingers rotates it on touchscreens. Scroll or use +/− to zoom and press Home to reset the camera. Search finds named stars and survey designations.
-- Time advances at 0.25 simulated years per real second at 1×, up to 250 years per second at 1,000×. Space pauses.
+- Time advances at 0.25 simulated years per real second at 1×, up to 250 years per second at 1,000×. Space pauses. At 1× the atlas interpolates ship, hauler and planetary motion smoothly between the fixed 0.1-year simulation steps.
 - Pause also freezes weather, engines and stellar activity. The atlas respects the device’s reduced-motion setting for camera travel and ambient animation. Ship positions and planetary orbits still track the simulation clock.
 - **Chronicle** records fleet movements, settlements, diplomacy, conflicts and discoveries. The **Civilization origins** filter preserves founding stories. Select a located event to visit its system or track a linked ship that is still in flight.
 - Open **Relations** in Civilizations to see each accord, rivalry, war or truce and the event that caused it. **Diplomacy map** draws the links on the atlas. The **Trade voyages** filter in Fleets shows which freighters are taking an offer out or carrying imports home.
@@ -47,7 +47,9 @@ Open **Field guide** in the playback bar for the map controls. Each session star
 
 ## Simulation rules
 
-The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Sol is the only inhabited system at the start. The TSS Peregrine carries humanity’s first settlers to Proxima Centauri. A Terran ship starts at 0.20 light-years per simulated year. At 10× playback, the first crossing takes about 8.5 seconds.
+The galaxy begins in 2200 with 160 primary systems and 32,768 additional survey systems, distributed across a disk approximately 100,000 light-years across. Ten civilizations wake at the start: the Terran Union in Sol, three major alien powers in the other home regions (Ithari Dominion at Arcturus, Vellari Concord at Vega, Ossari Compact at Tau Ceti), and six smaller single-world alien pockets nearby. The TSS Peregrine carries humanity’s first settlers to Proxima Centauri. A Terran ship starts at 0.20 light-years per simulated year. At 10× playback, the first crossing takes about 8.5 seconds.
+
+Ships travel only along the hyperlane network: local lanes link every star within 35 light-years, and a deterministic backbone links the home regions and arms into one connected web. The **Hyperlanes** map layer draws the real network. Multi-hop voyages are planned star by star, and each ship carries a limited jump tank — colony and transport ships 3 jumps, freighters and warships 4. A jump is spent at every lane boundary; ships refill their jump tank automatically at ports owned by their own faction or an accord partner. A ship that finds a waypoint has changed hands draws one emergency jump charge rather than stranding. Hostile return voyages must keep a jump in reserve. Colony ships can only settle unclaimed worlds reachable by a fuelled lane route, which keeps expansion gradual and region-bound until faster drives and a chain of ports open the wider galaxy.
 
 Sol’s lab can develop ion propulsion, nuclear pulse engines, fusion torches, antimatter drives, and warp in order. Warp covers 100,000 light-years in about 27 seconds at 10×. Each new leg uses the ship owner’s current drive, with a two-year minimum transit. Voyages already underway keep their scheduled arrival. Opening a survey system generates its worlds and preserves subsequent changes. Search for a designation such as EC-01917 to visit one directly.
 
@@ -78,7 +80,7 @@ npm test
 npm run build
 ```
 
-The engine suite covers deterministic time stepping, Sol’s first colony, divergent histories, independence, alien empires, trade and cargo conservation, diplomatic escalation, propulsion research, save migration, real garrisons and metal-built orbital defence, troop transports and sieges, fleet battles and blockades, supply convoys and mobilization, a seeded 2200–3800 endless-war long run, and the browser persistence wrapper (v5 saves load without a fresh-galaxy fallback, saves stamp version 6 outside and in, and untouched survey stars compact while war-touched ones save in full). Browser playtests cover map controls, the ship camera, research, trade voyages, event navigation, save and reload, and desktop and touch layouts.
+The engine suite covers deterministic time stepping, Sol’s first colony, divergent histories, independence, alien empires, the ten-civilization starting galaxy, hyperlane network and fuel-aware multi-hop routing, refuelling and emergency jumps, lane-bound expansion pacing, trade and cargo conservation, diplomatic escalation, propulsion research, save migration, real garrisons and metal-built orbital defence, troop transports and sieges, fleet battles and blockades, supply convoys and mobilization, endless-war long runs, and the browser persistence wrapper (v5 saves load without a fresh-galaxy fallback, saves stamp version 6 outside and in, and untouched survey stars compact while war-touched ones save in full). Browser playtests cover map controls, the ship camera, smooth 1× playback, hyperlane layer, fleet fuel display, research, trade voyages, event navigation, save and reload, and desktop and touch layouts.
 
 ## Code
 
@@ -86,7 +88,9 @@ The engine suite covers deterministic time stepping, Sol’s first colony, diver
 - `src/war.ts`: garrisons, troop transports, orbital and ground battle, supply upkeep, mobilization and frontline helpers.
 - `src/Galaxy.tsx`: WebGL lifecycle and atlas canvas.
 - `src/atlas/three/`: Three.js scene, camera, picking, route and hull rendering. Other atlas modules provide the survey catalog, artwork and inspector.
-- `src/worlds.ts`: orbital elements, planet generation and facility assignments.
+- `src/worlds.ts`: orbital elements, planet generation, facility assignments and route-leg helpers.
+- `src/hyperlanes.ts`: deterministic hyperlane network, fuel-aware voyage planning and jump-tank constants.
+- `src/initialGalaxy.ts`: roster for the nine starting alien civilizations.
 - `src/observatory/`: observer navigation, map controls, observation deck, civilization profiles, fleet tracking and chronicle.
 - `src/App.tsx`: simulation clock, camera navigation, inspectors and optional sandbox controls.
 - `src/persistence.ts`: local browser save/load and numeric formatting.

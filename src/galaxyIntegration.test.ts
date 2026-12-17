@@ -235,7 +235,7 @@ test("new galaxy tick chunking is invariant", () => {
   assertGalaxyHealthy(bulk);
 });
 
-test("new galaxy: save/load round-trips an active multi-hop refuelling state and a dry waypoint wait", () => {
+test("new galaxy: save/load round-trips an active multi-hop refuelling state and an emergency jump", () => {
   const { sim, waypoint, destination } = newGalaxyChain(12);
   const launched = dispatchShip(sim, "sol", destination.id, "colony");
   assert.ok(launched.ok, launched.message);
@@ -250,29 +250,36 @@ test("new galaxy: save/load round-trips an active multi-hop refuelling state and
     Math.abs(ship.progress - 0.75) < 1e-6,
     `waypoint progress=${ship.progress}`,
   );
-  // Three jumps empty the 3-charge colony tank at the owned waypoint; the port
-  // sells 2 charges (10 kt) from its 12 kt stock, leaving 2 kt and 2 charges.
-  assert.equal(ship.fuel, 2);
+  // The owned waypoint refills the 3-charge colony tank for free; no port
+  // deuterium or ledger fuel is consumed.
+  assert.equal(ship.fuel, 3);
   assert.ok(!ship.waitingForFuel);
-  assert.equal(waypoint.facilities[0].inventory.fuel, 2);
-  assert.ok(sim.ledger.consumed.fuel >= 10);
+  assert.equal(waypoint.facilities[0].inventory.fuel, 12);
   assertGalaxyHealthy(sim);
   for (const star of sim.stars) syncWorlds(star);
   assert.deepEqual(loadSimulation(saveSimulation(sim)), sim);
 
-  // Dry waypoint: same route with zero deuterium; the ship waits at the
-  // waypoint with no jump charges and that waiting state survives save/load.
-  const dry = newGalaxyChain(0);
-  const dryLaunch = dispatchShip(dry.sim, "sol", dry.destination.id, "colony");
-  assert.ok(dryLaunch.ok, dryLaunch.message);
-  const waiting = dry.sim.ships.at(-1)!;
-  tick(dry.sim, 300, observer);
-  assert.equal(waiting.waitingForFuel, true);
-  assert.equal(waiting.fuel, 0);
-  assert.ok(waiting.progress > 0 && waiting.progress < 1);
-  assert.ok(dry.sim.ships.includes(waiting));
-  for (const star of dry.sim.stars) syncWorlds(star);
-  assert.deepEqual(loadSimulation(saveSimulation(dry.sim)), dry.sim);
+  // Waypoint captured mid-flight: the ship draws an emergency jump charge so
+  // it is never stranded, and that state survives save/load.
+  const emergency = newGalaxyChain(0);
+  const emergencyLaunch = dispatchShip(
+    emergency.sim,
+    "sol",
+    emergency.destination.id,
+    "colony",
+  );
+  assert.ok(emergencyLaunch.ok, emergencyLaunch.message);
+  const stranded = emergency.sim.ships.at(-1)!;
+  emergency.waypoint.owner = -1;
+  tick(emergency.sim, 300, observer);
+  assert.equal(stranded.fuel, 1);
+  assert.ok(stranded.progress > 0 && stranded.progress < 1);
+  assert.ok(emergency.sim.ships.includes(stranded));
+  for (const star of emergency.sim.stars) syncWorlds(star);
+  assert.deepEqual(
+    loadSimulation(saveSimulation(emergency.sim)),
+    emergency.sim,
+  );
 });
 
 test("new galaxy defaults: 10 factions, fuelled dispatch, preview reach and return reserve", () => {

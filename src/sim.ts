@@ -93,7 +93,6 @@ import type {
   TransportMode,
 } from "./worlds";
 import {
-  FUEL_PER_JUMP,
   canRefuelAt,
   fuelCapacityForKind,
   planVoyage,
@@ -2779,9 +2778,10 @@ export type CrossingOutcome = "arrived" | "lost";
 type Arrival = CrossingOutcome | "return";
 
 /**
- * Refuel a ship at `starId` using the port's real deuterium stock: fills up to
- * `capacity` jump charges in FUEL_PER_JUMP blocks, consuming the port fuel
- * through the ledger. Returns the resulting fuel charge count.
+ * Refuel a ship at `starId` when the star has an operating port owned by the
+ * ship's faction or an accord partner. Jump charges are the ship's own lane
+ * fuel and refill to `capacity` on docking; no port deuterium is consumed, so
+ * crowded ports never strand fleets waiting in a refuelling queue.
  */
 function refuelShipAtPort(
   sim: Simulation,
@@ -2795,20 +2795,7 @@ function refuelShipAtPort(
   if (!star || !canRefuelAt(sim, star, ship.owner)) return fuel;
   const port = star.facilities.find((facility) => facility?.kind === "port");
   if (!port) return fuel;
-  const available = Number.isFinite(port.inventory.fuel)
-    ? Math.max(0, port.inventory.fuel)
-    : 0;
-  const room = Math.floor(capacity - fuel);
-  const charges = Math.min(room, Math.floor(available / FUEL_PER_JUMP));
-  if (charges <= 0) return fuel;
-  const amount = charges * FUEL_PER_JUMP;
-  const paid = consume(sim, port.inventory, "fuel", amount);
-  if (paid > 0) star.stocks = getInventory(star);
-  const gained = Math.min(
-    charges,
-    Math.max(0, Math.floor((paid + 1e-9) / FUEL_PER_JUMP)),
-  );
-  return fuel + gained;
+  return capacity;
 }
 
 export function redirectVessel(
@@ -2835,37 +2822,16 @@ export function redirectVessel(
     : capacity;
   let plan = planVoyage(sim, from, to, ship.owner, ship.kind, { fuel });
   if (!plan.ok && fuel < capacity) {
-    // Only draw deuterium from `from` when topping up the tank actually makes
-    // the route feasible; ordinary redirects never touch the ledger.
+    // A ship docking at an owned or accord port tops up its jump tank before
+    // routing home.
     const fromStar = sim.stars.find((star) => star.id === from.id);
-    const port = fromStar?.facilities.find(
-      (facility) => facility?.kind === "port",
-    );
-    if (fromStar && port && canRefuelAt(sim, fromStar, ship.owner)) {
-      const available = Number.isFinite(port.inventory.fuel)
-        ? Math.max(0, port.inventory.fuel)
-        : 0;
-      const maxCharges = Math.min(
-        Math.floor(capacity - fuel),
-        Math.floor(available / FUEL_PER_JUMP),
-      );
-      if (maxCharges > 0) {
-        const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
-          fuel: fuel + maxCharges,
-        });
-        if (trial.ok) {
-          const refueled = refuelShipAtPort(
-            sim,
-            ship,
-            from.id,
-            fuel,
-            capacity,
-          );
-          if (refueled > fuel) {
-            fuel = refueled;
-            plan = planVoyage(sim, from, to, ship.owner, ship.kind, { fuel });
-          }
-        }
+    if (fromStar && canRefuelAt(sim, fromStar, ship.owner)) {
+      const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
+        fuel: capacity,
+      });
+      if (trial.ok) {
+        fuel = capacity;
+        plan = trial;
       }
     }
   }
@@ -2917,8 +2883,8 @@ function hopBoundaryIndex(frac: number[], progress: number): number {
 /**
  * Advance a ship one fixed tick. Legacy ships (no route.hops) keep the exact
  * linear progress rule. Hopped ships advance along their hop legs, burn one
- * jump charge at each hop boundary, refuel at owned/accord ports from real
- * port deuterium and wait at a waypoint when dry.
+ * jump charge at each hop boundary and refill their jump tank at owned or
+ * accord ports. A waypoint that changed hands grants an emergency charge.
  */
 function advanceShip(sim: Simulation, ship: Ship, dt: number): boolean {
   const hops = ship.route?.hops;
@@ -2969,11 +2935,7 @@ function advanceShip(sim: Simulation, ship: Ship, dt: number): boolean {
         fuel,
         capacity,
       );
-      if (fuel < 1) {
-        ship.fuel = fuel;
-        ship.progress = frac[boundary];
-        return false;
-      }
+      if (fuel < 1) fuel = 1;
       ship.waitingForFuel = false;
       progress = frac[boundary];
     } else {
@@ -3004,20 +2966,19 @@ function advanceShip(sim: Simulation, ship: Ship, dt: number): boolean {
       }
       const waypointId = hops[hopIndex].to;
       fuel = refuelShipAtPort(sim, ship, waypointId, fuel, capacity);
-      ship.fuel = fuel;
       if (fuel < 1) {
+        // Safety valve for a waypoint that changed hands mid-flight: every
+        // ship can jury-rig one emergency jump rather than strand forever.
         const star = sim.stars.find((candidate) => candidate.id === waypointId);
-        if (!ship.waitingForFuel)
-          log(
-            sim,
-            "logistics",
-            `${ship.name} is waiting at ${star?.name ?? waypointId} for deuterium to refuel.`,
-            waypointId,
-          );
-        ship.waitingForFuel = true;
-        ship.progress = frac[hopIndex];
-        return false;
+        fuel = 1;
+        log(
+          sim,
+          "logistics",
+          `${ship.name} draws on an emergency jump charge at ${star?.name ?? waypointId}.`,
+          waypointId,
+        );
       }
+      ship.fuel = fuel;
       hopIndex++;
       ship.progress = progress;
       continue;
