@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { buildNearestNeighborChain } from "../../chainGalaxy";
 import { LIGHT_YEARS_PER_UNIT } from "../../galacticSpace";
 import { laneEdgesForStars } from "../../hyperlanes";
 import type { Star } from "../../sim";
@@ -37,13 +38,36 @@ export class GalacticCatalog {
   constructor(
     private readonly seed: number,
     stars: Star[],
+    private readonly chainMode = false,
   ) {
-    this.sources = [...surveySources(seed)];
-    this.positions = this.sources.map((source) => starPosition(source));
     const beaconStars = stars.filter(
       (star) => !star.id.startsWith("survey-"),
     );
     this.beacons = beaconStars.map((star) => starPosition(star));
+    if (chainMode) {
+      // Single-chain galaxy: every star is real, so the decorative survey
+      // catalogue, its local links and junctions are never generated.
+      this.sources = [];
+      this.positions = [];
+      this.groupJunctions = [];
+      this.dots = new Dots(1, true);
+      this.backbone = new Routes(
+        Math.max(beaconStars.length * 8, 4096),
+      );
+      this.localLinks = new Routes(1);
+      const order = buildNearestNeighborChain(beaconStars);
+      for (let i = 0; i < order.length - 1; i++) {
+        const a = this.beacons[order[i]];
+        const b = this.beacons[order[i + 1]];
+        if (a && b) this.backbone.add(a, b, laneTint, 1);
+      }
+      this.backbone.commit();
+      this.backbone.object.renderOrder = -2;
+      this.root.add(this.backbone.object);
+      return;
+    }
+    this.sources = [...surveySources(seed)];
+    this.positions = this.sources.map((source) => starPosition(source));
     this.dots = new Dots(this.sources.length, true);
     const laneEdges = laneEdgesForStars(beaconStars);
     this.backbone = new Routes(
@@ -98,6 +122,10 @@ export class GalacticCatalog {
     lanes: boolean,
   ) {
     const wide = band === "galaxy";
+    if (this.chainMode) {
+      this.backbone.object.material.opacity = lanes ? 0.95 : 0.35;
+      return;
+    }
     this.dots.setPixelRatio(density);
     this.dots.setSizeScale(
       1 + 0.93 * clamp(1 - Math.log10(span / 30) / 3.55, 0, 1),
@@ -152,6 +180,7 @@ export class GalacticCatalog {
     point: Point,
     radius: number,
   ) {
+    if (this.chainMode) return undefined;
     this.projection.multiplyMatrices(
       camera.projectionMatrix,
       camera.matrixWorldInverse,
