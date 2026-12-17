@@ -71,7 +71,7 @@ import {
 import type { AlmanacEntry } from "./simApi";
 import { SIM_YEARS_PER_SECOND } from "./observatory/time";
 import { getWorlds, shipActiveLeg, syncWorlds } from "./worlds";
-import { previewVoyage } from "./hyperlanes";
+import { laneGraph, previewVoyage } from "./hyperlanes";
 import type {
   AtlasLevel,
   AtlasTarget,
@@ -1070,6 +1070,16 @@ export default function App() {
   const yearsLabel = (n: number) =>
     `${(n < 10 ? yearsDecimalFormat : yearsWholeFormat).format(n)} yr`;
   const origin = sim.stars.find((s) => s.id === shipOrigin);
+  // Chain galaxies: list destinations by real lane hops from the origin so
+  // the default pick is the nearest reachable star along the hyperlane chain.
+  const chainIndex =
+    modal === "dispatch" && sim.galaxy === "chain"
+      ? laneGraph(sim).index
+      : undefined;
+  const chainHops = (id: string) =>
+    chainIndex && origin
+      ? Math.abs((chainIndex.get(id) ?? 0) - (chainIndex.get(origin.id) ?? 0))
+      : undefined;
   const destinations =
     modal === "dispatch"
       ? sim.stars
@@ -1083,11 +1093,22 @@ export default function App() {
                   ? s.owner < 0
                   : s.owner >= 0 && s.owner !== origin?.owner),
           )
-          .sort(
-            (a, b) =>
+          .sort((a, b) => {
+            if (chainIndex && origin) {
+              const diff =
+                Math.abs(
+                  (chainIndex.get(a.id) ?? 0) - (chainIndex.get(origin.id) ?? 0),
+                ) -
+                Math.abs(
+                  (chainIndex.get(b.id) ?? 0) - (chainIndex.get(origin.id) ?? 0),
+                );
+              if (diff !== 0) return diff;
+            }
+            return (
               Math.hypot(a.x - (origin?.x || 0), a.y - (origin?.y || 0)) -
-              Math.hypot(b.x - (origin?.x || 0), b.y - (origin?.y || 0)),
-          )
+              Math.hypot(b.x - (origin?.x || 0), b.y - (origin?.y || 0))
+            );
+          })
       : [];
   const voyagePlan =
     modal === "dispatch"
@@ -2312,14 +2333,20 @@ export default function App() {
                     value={shipDestination}
                     onChange={(e) => setShipDestination(e.target.value)}
                   >
-                    {destinations.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ·{" "}
-                        {s.owner >= 0
-                          ? sim.factions[s.owner]?.name
-                          : "Unclaimed"}
-                      </option>
-                    ))}
+                    {destinations.map((s) => {
+                      const hops = chainHops(s.id);
+                      return (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ·{" "}
+                          {s.owner >= 0
+                            ? sim.factions[s.owner]?.name
+                            : "Unclaimed"}
+                          {hops !== undefined
+                            ? ` · ${hops} ${hops === 1 ? "hop" : "hops"}`
+                            : ""}
+                        </option>
+                      );
+                    })}
                   </select>
                 </label>
                 <label>
