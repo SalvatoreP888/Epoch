@@ -126,6 +126,87 @@ function pathLength(
   return total;
 }
 
+function pathMaxHop(
+  points: readonly ChainPoint[],
+  order: readonly number[],
+): number {
+  let max = 0;
+  for (let i = 1; i < order.length; i++)
+    max = Math.max(max, distance(points[order[i - 1]], points[order[i]]));
+  return max;
+}
+
+/** Proper interior intersections between non-adjacent path segments. */
+function pathCrossings(
+  points: readonly ChainPoint[],
+  order: readonly number[],
+): number {
+  const segments: number[][] = [];
+  for (let i = 0; i < order.length - 1; i++) {
+    const a = points[order[i]];
+    const b = points[order[i + 1]];
+    segments.push([a.x, a.y, b.x, b.y]);
+  }
+  let count = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const [ax, ay, bx, by] = segments[i];
+    for (let j = i + 2; j < segments.length; j++) {
+      const [cx, cy, dx, dy] = segments[j];
+      const d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+      const d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+      const d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+      const d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+      if (d1 * d2 < 0 && d3 * d4 < 0) count++;
+    }
+  }
+  return count;
+}
+
+/** Pure greedy nearest-neighbour walk from the rightmost star (no 2-opt). */
+function rawNearestNeighborWalk(points: readonly ChainPoint[]): number[] {
+  const n = points.length;
+  const tieKey = (index: number) =>
+    points[index].id ?? String(index).padStart(9, "0");
+  let start = 0;
+  for (let i = 1; i < n; i++) {
+    const a = points[i];
+    const b = points[start];
+    if (
+      a.x > b.x + 1e-12 ||
+      (Math.abs(a.x - b.x) <= 1e-12 &&
+        (a.y < b.y - 1e-12 ||
+          (Math.abs(a.y - b.y) <= 1e-12 && tieKey(i) < tieKey(start))))
+    )
+      start = i;
+  }
+  const visited = new Set<number>([start]);
+  const order = [start];
+  let current = start;
+  while (order.length < n) {
+    let best = -1;
+    let bestDistance = Infinity;
+    for (let j = 0; j < n; j++) {
+      if (visited.has(j)) continue;
+      const dx = points[j].x - points[current].x;
+      const dy = points[j].y - points[current].y;
+      const squared = dx * dx + dy * dy;
+      if (
+        squared < bestDistance - 1e-12 ||
+        (Math.abs(squared - bestDistance) <= 1e-12 &&
+          best >= 0 &&
+          tieKey(j) < tieKey(best))
+      ) {
+        bestDistance = squared;
+        best = j;
+      }
+    }
+    visited.add(best);
+    order.push(best);
+    current = best;
+  }
+  return order;
+}
+
 test("same seed rebuilds the exact same galaxy", () => {
   for (const seed of [7, 42, 2026, -12345]) {
     assert.deepEqual(generateChainGalaxy(seed), generateChainGalaxy(seed));
@@ -459,8 +540,8 @@ test("chain is one permutation of every star and survives re-running the builder
   }
 });
 
-test("chain links are local on median and the chain spans the whole galaxy", () => {
-  for (const seed of [7, 42, 500, 1000, 2026, 31337]) {
+test("chain links are local, untangled and the chain spans the whole galaxy", () => {
+  for (const seed of [7, 424242, 12345, 999, 42, 500, 1000, 2026]) {
     const plan = generateChainGalaxy(seed);
     const { stars, chain, starCount: n } = plan;
     const links: number[] = [];
@@ -468,16 +549,48 @@ test("chain links are local on median and the chain spans the whole galaxy", () 
       links.push(distance(stars[chain[i]], stars[chain[i + 1]]));
     assert.ok(links.every((length) => Number.isFinite(length) && length > 0));
     const sortedLinks = [...links].sort((a, b) => a - b);
-    const medianLink = sortedLinks[Math.floor(sortedLinks.length / 2)];
+    const percentile = (p: number) =>
+      sortedLinks[Math.min(sortedLinks.length - 1, Math.floor(sortedLinks.length * p))];
+    const medianLink = percentile(0.5);
     assert.ok(
-      medianLink < 60 && medianLink < GALAXY_RADIUS * 0.06,
+      medianLink < 30 && medianLink < GALAXY_RADIUS * 0.03,
       `seed ${seed}: median link ${medianLink.toFixed(1)} is not local`,
+    );
+    // 2-opt + relocation keep nearly every hop local; only sparse rim stars
+    // need bridge lanes, and no hop should cross the whole disk.
+    assert.ok(
+      percentile(0.9) < 70,
+      `seed ${seed}: p90 link ${percentile(0.9).toFixed(1)} too long`,
+    );
+    assert.ok(
+      percentile(0.95) < 95,
+      `seed ${seed}: p95 link ${percentile(0.95).toFixed(1)} too long`,
+    );
+    assert.ok(
+      percentile(0.99) < 185,
+      `seed ${seed}: p99 link ${percentile(0.99).toFixed(1)} too long`,
+    );
+    const maxLink = sortedLinks[sortedLinks.length - 1];
+    assert.ok(
+      maxLink <= 420,
+      `seed ${seed}: longest hop ${maxLink.toFixed(0)} units is not a local bridge`,
+    );
+    const bridgeHops = links.filter((length) => length > 250).length;
+    assert.ok(
+      bridgeHops <= 4,
+      `seed ${seed}: ${bridgeHops} hops longer than 250 units`,
     );
     const shareWithin150 =
       links.filter((length) => length <= 150).length / links.length;
     assert.ok(
-      shareWithin150 >= 0.9,
+      shareWithin150 >= 0.98,
       `seed ${seed}: only ${(shareWithin150 * 100).toFixed(1)}% of links within 150 units`,
+    );
+    // A clean thread does not cross itself into a web.
+    assert.equal(
+      pathCrossings(stars, chain),
+      0,
+      `seed ${seed}: chain links cross each other`,
     );
 
     // 100 random consecutive links should look local, not like galaxy jumps.
@@ -489,15 +602,15 @@ test("chain links are local on median and the chain spans the whole galaxy", () 
     }
     const sortedSample = [...sampled].sort((a, b) => a - b);
     assert.ok(
-      sortedSample[50] < 80,
+      sortedSample[50] < 40,
       `seed ${seed}: sampled median link ${sortedSample[50].toFixed(1)} too long`,
     );
     assert.ok(
-      sampled.filter((length) => length <= 150).length >= 85,
+      sampled.filter((length) => length <= 150).length >= 90,
       `seed ${seed}: too few sampled links within 150 units`,
     );
     assert.ok(
-      Math.max(...sampled) <= GALAXY_RADIUS * 1.5,
+      Math.max(...sampled) <= 450,
       `seed ${seed}: absurd jump of ${Math.max(...sampled).toFixed(0)} units`,
     );
 
@@ -720,7 +833,7 @@ test("buildNearestNeighborChain breaks exact ties by id and leaves input untouch
   assert.deepEqual(tiedStart, snapshot);
 });
 
-test("bounded 2-opt straightens the nearest-neighbour walk deterministically", () => {
+test("candidate-list 2-opt untangles the nearest-neighbour walk deterministically", () => {
   const points: ChainPoint[] = [
     { x: 99, y: 66, id: "a" },
     { x: 42, y: 50, id: "b" },
@@ -737,45 +850,7 @@ test("bounded 2-opt straightens the nearest-neighbour walk deterministically", (
     { x: 62, y: 16, id: "m" },
   ];
   const pointsById = [...points].sort((a, b) => a.id!.localeCompare(b.id!));
-  // Pure nearest-neighbour walk (same start and tie rules, no 2-opt pass).
-  const tieKey = (index: number) => points[index].id!;
-  let start = 0;
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i];
-    const b = points[start];
-    if (
-      a.x > b.x + 1e-12 ||
-      (Math.abs(a.x - b.x) <= 1e-12 &&
-        (a.y < b.y - 1e-12 ||
-          (Math.abs(a.y - b.y) <= 1e-12 && tieKey(i) < tieKey(start))))
-    )
-      start = i;
-  }
-  const visited = new Set<number>([start]);
-  const nearestOnly = [start];
-  let current = start;
-  while (nearestOnly.length < points.length) {
-    let best = -1;
-    let bestDistance = Infinity;
-    for (let j = 0; j < points.length; j++) {
-      if (visited.has(j)) continue;
-      const dx = points[j].x - points[current].x;
-      const dy = points[j].y - points[current].y;
-      const squared = dx * dx + dy * dy;
-      if (
-        squared < bestDistance - 1e-12 ||
-        (Math.abs(squared - bestDistance) <= 1e-12 &&
-          best >= 0 &&
-          tieKey(j) < tieKey(best))
-      ) {
-        bestDistance = squared;
-        best = j;
-      }
-    }
-    visited.add(best);
-    nearestOnly.push(best);
-    current = best;
-  }
+  const nearestOnly = rawNearestNeighborWalk(points);
 
   const chain = buildNearestNeighborChain(points);
   assert.deepEqual(
@@ -785,10 +860,47 @@ test("bounded 2-opt straightens the nearest-neighbour walk deterministically", (
   const before = pathLength(points, nearestOnly);
   const after = pathLength(points, chain);
   assert.ok(
-    after < before - 1e-6,
+    after < before - 1,
     `expected 2-opt to shorten the walk (${before.toFixed(2)} -> ${after.toFixed(2)})`,
+  );
+  assert.ok(
+    pathMaxHop(points, chain) < pathMaxHop(points, nearestOnly),
+    "2-opt should trim the longest hop",
   );
   // Deterministic and independent of call order.
   assert.deepEqual(buildNearestNeighborChain(points), chain);
   assert.deepEqual(buildNearestNeighborChain(pointsById).length, points.length);
+});
+
+test("open-path 2-opt removes crossings and greedy tail jumps on a spiral fixture", () => {
+  // Deterministic two-arm spiral cloud with light scatter; the raw greedy
+  // nearest-neighbour walk crosses itself and ends in a long tail jump.
+  let state = 987654321;
+  const random = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const points: ChainPoint[] = [];
+  for (let i = 0; i < 80; i++) {
+    const arm = i % 2;
+    const t = random();
+    const angle = arm * Math.PI + 3.2 * t + (random() - 0.5) * 0.12;
+    const radius = 40 + t * 320 + (random() - 0.5) * 18;
+    points.push({
+      x: Math.cos(angle) * radius + (random() - 0.5) * 20,
+      y: Math.sin(angle) * radius + (random() - 0.5) * 20,
+      id: `s${String(i).padStart(3, "0")}`,
+    });
+  }
+  const raw = rawNearestNeighborWalk(points);
+  const chain = buildNearestNeighborChain(points);
+  assert.deepEqual(
+    [...chain].sort((a, b) => a - b),
+    points.map((_, index) => index),
+  );
+  assert.ok(pathLength(points, chain) < pathLength(points, raw) * 0.9);
+  assert.ok(pathMaxHop(points, chain) < pathMaxHop(points, raw) * 0.5);
+  assert.ok(pathCrossings(points, raw) > 0, "fixture should provoke a raw crossing");
+  assert.equal(pathCrossings(points, chain), 0);
+  assert.deepEqual(buildNearestNeighborChain(points), chain);
 });
