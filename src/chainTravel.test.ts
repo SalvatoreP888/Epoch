@@ -13,8 +13,10 @@ import {
   redirectVessel,
   RESOURCES,
   saveSimulation,
+  shipSpeed,
   tick,
   travelYears,
+  yearsFrom,
   type Facility,
   type Simulation,
   type Star,
@@ -23,15 +25,18 @@ import {
   chainJumpYears,
   chainJumpYearsForSpeed,
   fuelCapacityForKind,
+  hopDistance,
+  hopDistancesFrom,
   laneEdgesForStars,
   laneGraph,
   planVoyage,
   planVoyagesFrom,
   previewVoyage,
+  type LaneGraph,
 } from "./hyperlanes";
 import { startingAlienSpecies } from "./initialGalaxy";
 import { generateChainGalaxy } from "./chainGalaxy";
-import { syncWorlds } from "./worlds";
+import { syncWorlds, type RouteHop } from "./worlds";
 
 const approx = (actual: number, expected: number, tolerance = 1e-9, label = "") =>
   assert.ok(
@@ -82,55 +87,83 @@ function clearStar(star: Star) {
   delete star.occupation;
 }
 
-/**
- * Build a controlled contiguous chain stretch inside a real chain galaxy.
- * With `fromSol`, Sol stays the developed origin and offsets 1..length are
- * cleared; every `portEvery`-th intermediate star becomes an owned port and
- * the final star is an unclaimed target. Otherwise the stretch starts at chain
- * position 0 and every `portEvery`-th star (origin included, before target)
- * is an owned port.
- */
-function chainSegmentFixture(
-  seed: number,
-  options: { fromSol: boolean; length: number; portEvery?: number },
-) {
-  const sim = createNewGalaxy(seed);
-  sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
-  sim.nextWarReview = Number.MAX_SAFE_INTEGER;
-  sim.ships = [];
+function resetLedger(sim: Simulation) {
   sim.ledger = {
     initial: materialTotals(sim),
     produced: emptyCargo(),
     consumed: emptyCargo(),
   };
-  const graph = laneGraph(sim);
-  const order = graph.order!;
-  const index = graph.index!;
-  const byId = new Map(sim.stars.map((star) => [star.id, star]));
-  const sol = sim.stars.find((star) => star.id === "sol")!;
-  const solPosition = index.get(sol.id)!;
-  let startPosition = 0;
-  let direction = 1;
-  if (options.fromSol) {
-    startPosition = solPosition;
-    direction = startPosition + options.length < order.length ? 1 : -1;
+}
+
+function bfsTree(graph: LaneGraph, startId: string) {
+  const dist = new Map<string, number>([[startId, 0]]);
+  const parent = new Map<string, string>();
+  const queue = [startId];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    for (const neighbor of graph.neighbors.get(current) ?? []) {
+      if (dist.has(neighbor.to)) continue;
+      dist.set(neighbor.to, (dist.get(current) ?? 0) + 1);
+      parent.set(neighbor.to, current);
+      queue.push(neighbor.to);
+    }
   }
-  const path: Star[] = [];
-  for (let offset = 0; offset <= options.length; offset++) {
-    const position = startPosition + direction * offset;
-    if (position < 0 || position >= order.length)
-      throw new Error("chain fixture exceeds chain bounds");
-    path.push(byId.get(order[position])!);
+  return { dist, parent };
+}
+
+function treePath(
+  parent: Map<string, string>,
+  startId: string,
+  endId: string,
+): string[] | null {
+  const reversed = [endId];
+  let current = endId;
+  while (current !== startId) {
+    const previous = parent.get(current);
+    if (previous === undefined) return null;
+    reversed.push(previous);
+    current = previous;
   }
-  const portEvery = options.portEvery ?? 3;
-  for (let offset = options.fromSol ? 1 : 0; offset < options.length; offset++) {
-    const star = path[offset];
-    clearStar(star);
-    if (offset % portEvery === 0) givePort(star);
+  return reversed.reverse();
+}
+
+function farthestFrom(sim: Simulation, fromId: string) {
+  const hops = hopDistancesFrom(sim, fromId);
+  let farId = fromId;
+  let farHops = 0;
+  for (const star of sim.stars) {
+    const d = hops.get(star.id);
+    if (d !== undefined && d > farHops) {
+      farHops = d;
+      farId = star.id;
+    }
   }
-  const target = path[options.length];
-  clearStar(target);
-  return { sim, graph, order, index, path, origin: path[0], target, sol };
+  return { id: farId, hops: farHops };
+}
+
+/** Deterministic far-apart web pair via two BFS sweeps. */
+function webDiameter(sim: Simulation) {
+  const first = farthestFrom(sim, sim.stars[0].id);
+  const second = farthestFrom(sim, first.id);
+  return { originId: first.id, targetId: second.id, hops: second.hops };
+}
+
+function assertWebHops(
+  graph: LaneGraph,
+  hops: readonly RouteHop[],
+  jumpYears?: number,
+) {
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i];
+    const neighbors = graph.neighbors.get(hop.from) ?? [];
+    assert.ok(
+      neighbors.some((neighbor) => neighbor.to === hop.to),
+      `hop ${hop.from} -> ${hop.to} must be an actual hyperlane edge`,
+    );
+    if (jumpYears !== undefined)
+      approx(hop.years, jumpYears, 1e-9, `hop ${i} years`);
+    if (i > 0) assert.equal(hop.from, hops[i - 1].to, "hops are continuous");
+  }
 }
 
 test("chainJumpYearsForSpeed follows the drive-based hop duration table", () => {
@@ -152,93 +185,128 @@ test("chainJumpYearsForSpeed follows the drive-based hop duration table", () => 
   );
 });
 
-test("chain galaxy lane graph is one connected chain with degree <= 2 and chain order is a permutation", () => {
+test("hyperlane web lane graph is one connected, branching, sparse web with symmetric deterministic adjacency", () => {
   const sim = createNewGalaxy(7);
   assert.equal(sim.galaxy, "chain");
   assert.ok(sim.stars.length >= 1000 && sim.stars.length <= 1400);
   assert.ok(sim.stars.every((star) => !star.id.startsWith("survey-")));
   const graph = laneGraph(sim);
-  assert.ok(graph.order);
-  assert.ok(graph.index);
-  const { order, index, edges, neighbors } = graph;
-  const n = order.length;
-  assert.equal(n, sim.stars.length);
-  assert.equal(new Set(order).size, n, "chain order is a permutation");
+  assert.equal(graph.order, undefined, "hyperlane web has no linear chain order");
+  assert.equal(graph.index, undefined, "hyperlane web has no chain index");
+  const n = sim.stars.length;
+  assert.equal(graph.neighbors.size, n);
   const byId = new Map(sim.stars.map((star) => [star.id, star]));
-  for (let i = 0; i < n; i++) {
-    assert.ok(byId.has(order[i]));
-    assert.equal(index.get(order[i]), i);
+  const edgeKeys = new Set<string>();
+  const edgeDegree = new Map<string, number>();
+  for (const edge of graph.edges) {
+    assert.ok(edge.a < edge.b, "edges canonical a < b");
+    const key = keyOfPair(edge.a, edge.b);
+    assert.ok(!edgeKeys.has(key), `duplicate edge ${key}`);
+    edgeKeys.add(key);
+    const a = byId.get(edge.a);
+    const b = byId.get(edge.b);
+    assert.ok(a && b, "edge endpoints exist");
+    approx(edge.distanceLY, distanceLY(a, b), 1e-9, "edge distance");
+    const fromA = graph.neighbors.get(edge.a) ?? [];
+    const fromB = graph.neighbors.get(edge.b) ?? [];
+    assert.ok(fromA.some((neighbor) => neighbor.to === edge.b), "adjacency a -> b");
+    assert.ok(fromB.some((neighbor) => neighbor.to === edge.a), "adjacency b -> a");
+    edgeDegree.set(edge.a, (edgeDegree.get(edge.a) ?? 0) + 1);
+    edgeDegree.set(edge.b, (edgeDegree.get(edge.b) ?? 0) + 1);
   }
-  assert.equal(edges.length, n - 1, "a chain over n stars has n-1 edges");
-  const edgeKeys = new Set(edges.map((edge) => keyOfPair(edge.a, edge.b)));
-  assert.equal(edgeKeys.size, n - 1, "no duplicate edges");
-  for (let i = 1; i < n; i++) {
-    const a = order[i - 1];
-    const b = order[i];
-    assert.ok(edgeKeys.has(keyOfPair(a, b)), `edge ${a}-${b}`);
-    const from = byId.get(a)!;
-    const to = byId.get(b)!;
-    const edge = edges.find((candidate) => keyOfPair(candidate.a, candidate.b) === keyOfPair(a, b))!;
-    approx(edge.distanceLY, distanceLY(from, to), 1e-9, "edge distance");
-  }
-  for (const id of order) {
-    const list = neighbors.get(id)!;
-    assert.ok(Array.isArray(list));
-    assert.ok(list.length <= 2, `${id} degree ${list.length}`);
-    const sorted = [...list].sort((a, b) => a.to.localeCompare(b.to));
-    assert.deepEqual(list, sorted, "neighbors sorted by id");
-    const position = index.get(id)!;
-    const expected = [order[position - 1], order[position + 1]].filter(
-      (neighbor): neighbor is string => neighbor !== undefined,
-    );
+  assert.deepEqual(
+    graph.edges,
+    [...graph.edges].sort(
+      (x, y) => x.a.localeCompare(y.a) || x.b.localeCompare(y.b),
+    ),
+    "edges sorted deterministically",
+  );
+  let maxDegree = 0;
+  let branchingStars = 0;
+  for (const star of sim.stars) {
+    const list = graph.neighbors.get(star.id);
+    assert.ok(Array.isArray(list), `${star.id} has a web node`);
     assert.deepEqual(
-      list.map((neighbor) => neighbor.to).sort(),
-      expected.sort(),
-      `only consecutive chain neighbors for ${id}`,
+      list,
+      [...list].sort((a, b) => a.to.localeCompare(b.to)),
+      "neighbors sorted by id",
     );
+    assert.equal(
+      list.length,
+      edgeDegree.get(star.id) ?? 0,
+      `adjacency symmetric for ${star.id}`,
+    );
+    maxDegree = Math.max(maxDegree, list.length);
+    if (list.length > 2) branchingStars++;
   }
-  assert.equal(neighbors.get(order[0])!.length, 1);
-  assert.equal(neighbors.get(order[n - 1])!.length, 1);
-  // Walk from one endpoint reaches every star.
-  const reached = new Set<string>([order[0]]);
-  const queue = [order[0]];
-  while (queue.length) {
-    const current = queue.shift()!;
-    for (const neighbor of neighbors.get(current) ?? []) {
-      if (reached.has(neighbor.to)) continue;
-      reached.add(neighbor.to);
-      queue.push(neighbor.to);
-    }
-  }
-  assert.equal(reached.size, n, "single chain connects every star");
+  assert.ok(branchingStars > 0 && maxDegree >= 3, "web branches (degrees > 2)");
+  assert.ok(
+    graph.edges.length >= n,
+    "web has loops (more edges than a spanning tree)",
+  );
+  assert.ok(graph.edges.length <= 2.5 * n, "web stays sparse");
+  assert.ok((graph.neighbors.get("sol") ?? []).length >= 1, "Sol is on the web");
+  // One connected component over all primary stars, measured in hop distances.
+  const hopsFromSol = hopDistancesFrom(sim, "sol");
+  assert.equal(hopsFromSol.size, n, "single connected web component");
+  for (const star of sim.stars) assert.ok(hopsFromSol.has(star.id));
+  const far = farthestFrom(sim, "sol");
+  assert.ok(far.hops >= 1);
+  assert.equal(hopDistance(sim, "sol", far.id), far.hops);
+  assert.equal(hopDistance(sim, far.id, far.id), 0);
+  assert.equal(hopDistance(sim, "sol", "survey-missing"), Infinity);
   // laneEdgesForStars(..., "chain") matches the lane graph and is deterministic.
   const edgesDirect = laneEdgesForStars(sim.stars, "chain");
-  assert.deepEqual(edgesDirect, edges);
+  assert.deepEqual(edgesDirect, graph.edges);
   assert.deepEqual(laneEdgesForStars(sim.stars, "chain"), edgesDirect);
-  // Destroyed stars stay in the chain so the network never splits.
-  const middleId = order[Math.floor(n / 2)];
+  // Survey entries stay off the web.
+  const surveyStar = {
+    ...sim.stars[0],
+    id: "survey-probe",
+    x: sim.stars[0].x + 1,
+    y: sim.stars[0].y + 1,
+  };
+  assert.deepEqual(
+    laneEdgesForStars([...sim.stars, surveyStar], "chain"),
+    edgesDirect,
+  );
+  // Destroyed stars stay in the web so the network never splits; cache and
+  // hop-distance caches follow the rebuilt graph.
+  const middleId = graph.edges[Math.floor(graph.edges.length / 2)].a;
   const middle = byId.get(middleId)!;
+  const beforeHops = hopDistancesFrom(sim, "sol");
   middle.destroyed = true;
   const afterDestroy = laneGraph(sim);
   assert.notEqual(afterDestroy, graph, "destroyed state invalidates the lane cache");
-  assert.equal(afterDestroy.order?.length, n);
-  assert.ok(afterDestroy.order?.includes(middleId));
+  assert.equal(afterDestroy.neighbors.size, n);
   assert.ok((afterDestroy.neighbors.get(middleId) ?? []).length >= 1);
+  assert.deepEqual(afterDestroy.edges, graph.edges);
+  const reached = hopDistancesFrom(sim, "sol");
+  assert.equal(reached.size, n, "destroyed star stays connected in the web");
+  assert.notEqual(reached, beforeHops, "hop cache follows the rebuilt graph");
   assert.equal(laneGraph(sim), afterDestroy, "cached graph reused until inputs change");
 });
 
-test("chain planning enforces fuel limits and return reserves, and allowEmergency keeps hop routes", () => {
+test("hyperlane web planning enforces fuel limits and return reserves, and allowEmergency keeps hop-by-hop web routes", () => {
   const sim = createNewGalaxy(7);
   sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
   sim.nextWarReview = Number.MAX_SAFE_INTEGER;
   const graph = laneGraph(sim);
-  const order = graph.order!;
-  const index = graph.index!;
   const byId = new Map(sim.stars.map((star) => [star.id, star]));
-  const sol = sim.stars.find((star) => star.id === "sol")!;
-  const solPosition = index.get(sol.id)!;
-  const direction = solPosition + 4 < order.length ? 1 : -1;
-  const target = byId.get(order[solPosition + direction * 4])!;
+  const sol = byId.get("sol")!;
+  const tree = bfsTree(graph, sol.id);
+  const targetEntry = sim.stars.find(
+    (star) => star.id !== sol.id && tree.dist.get(star.id) === 4,
+  );
+  assert.ok(targetEntry, "a star four web hops from Sol exists");
+  const target = targetEntry;
+  const path = treePath(tree.parent, sol.id, target.id);
+  assert.ok(path && path.length === 5);
+  // Strip every port except Sol so refuelling is fully controlled.
+  for (const star of sim.stars) clearStar(star);
+  givePort(sol);
+  clearStar(target);
+  resetLedger(sim);
   const jump = chainJumpYears(sim, 0);
 
   const colony = planVoyage(sim, sol, target, 0, "colony");
@@ -248,10 +316,11 @@ test("chain planning enforces fuel limits and return reserves, and allowEmergenc
   const warship = planVoyage(sim, sol, target, 0, "warship");
   assert.ok(warship.ok);
   assert.equal(warship.hops.length, 4);
+  assert.equal(warship.hops.length, hopDistance(sim, sol.id, target.id));
   assert.equal(warship.fuelCapacity, fuelCapacityForKind("warship"));
   assert.equal(warship.startingFuel, 4);
   assert.deepEqual(warship.refuelStops, []);
-  for (const hop of warship.hops) assert.equal(hop.years, jump);
+  assertWebHops(graph, warship.hops, jump);
   approx(warship.totalYears, 4 * jump, 1e-9);
   approx(travelYears(sim, sol, target, 0), 4 * jump, 1e-6);
   assert.deepEqual(previewVoyage(sim, sol.id, target.id, "warship"), warship);
@@ -260,6 +329,8 @@ test("chain planning enforces fuel limits and return reserves, and allowEmergenc
     reserveReturn: true,
   });
   assert.equal(reserved.ok, false, "return reserve needs one jump left at a hostile target");
+  const emergencyOnly = planVoyage(sim, sol, target, 0, "colony", { fuel: 0 });
+  assert.equal(emergencyOnly.ok, false, "zero fuel cannot move without allowEmergency");
 
   const emergency = planVoyage(sim, sol, target, 0, "colony", {
     fuel: 0,
@@ -267,84 +338,205 @@ test("chain planning enforces fuel limits and return reserves, and allowEmergenc
   });
   assert.ok(emergency.ok);
   assert.equal(emergency.hops.length, 4);
+  assert.equal(emergency.hops.length, hopDistance(sim, sol.id, target.id));
   assert.equal(emergency.startingFuel, 0);
   assert.equal(emergency.fuelCapacity, fuelCapacityForKind("colony"));
-  for (const hop of emergency.hops) assert.equal(hop.years, jump);
+  assertWebHops(graph, emergency.hops, jump);
   approx(emergency.totalYears, 4 * jump, 1e-9);
   const emergencyPlans = planVoyagesFrom(sim, sol, 0, "colony", {
     fuel: 0,
     allowEmergency: true,
   });
   assert.deepEqual(emergencyPlans.get(target.id), emergency);
-  // Every hop remains a chain-adjacent leg, never a spatial skip.
-  for (const hop of emergency.hops)
-    assert.equal(Math.abs(index.get(hop.from)! - index.get(hop.to)!), 1);
+
+  // An owned intermediate port turns the 4-hop colony crossing feasible and
+  // is reported as the refuel stop; an accord port works the same way.
+  const waypoint = byId.get(path[2])!;
+  givePort(waypoint);
+  resetLedger(sim);
+  const refuelled = planVoyage(sim, sol, target, 0, "colony");
+  assert.ok(refuelled.ok, refuelled.reason);
+  assert.equal(refuelled.hops.length, 4);
+  assert.deepEqual(refuelled.refuelStops, [waypoint.id]);
+  assertWebHops(graph, refuelled.hops, jump);
+  approx(refuelled.totalYears, 4 * jump, 1e-9);
+
+  waypoint.owner = 1;
+  const relation = sim.relations.find(
+    (candidate) =>
+      (candidate.factions[0] === 0 && candidate.factions[1] === 1) ||
+      (candidate.factions[0] === 1 && candidate.factions[1] === 0),
+  );
+  assert.ok(relation);
+  relation.status = "accord";
+  const accordPlan = planVoyage(sim, sol, target, 0, "colony");
+  assert.ok(accordPlan.ok, accordPlan.reason);
+  assert.equal(accordPlan.hops.length, 4);
+  assert.deepEqual(accordPlan.refuelStops, [waypoint.id]);
+  assertWebHops(graph, accordPlan.hops, jump);
 });
 
-test("long chain voyage spans 119 hops, refuels at chain ports, and matches travelYears and PortDistanceTable", () => {
-  const hopsTarget = 119;
-  const { sim, index, path, origin, target } = chainSegmentFixture(7, {
-    fromSol: false,
-    length: hopsTarget,
-    portEvery: 3,
-  });
-  const jump = chainJumpYears(sim, 0);
-  const plan = planVoyage(sim, origin, target, 0, "colony");
-  assert.ok(plan.ok);
-  assert.equal(plan.hops.length, hopsTarget);
-  assert.equal(plan.hops[0].from, origin.id);
-  assert.equal(plan.hops[plan.hops.length - 1].to, target.id);
-  for (let i = 0; i < plan.hops.length; i++) {
-    const hop = plan.hops[i];
-    assert.equal(hop.years, jump);
-    assert.equal(Math.abs(index.get(hop.from)! - index.get(hop.to)!), 1);
-    if (i > 0) assert.equal(hop.from, plan.hops[i - 1].to);
+test("long web voyage crosses the galaxy hop by hop, refuels at owned/accord ports, and matches travelYears and PortDistanceTable", () => {
+  const sim = createNewGalaxy(7);
+  sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
+  sim.nextWarReview = Number.MAX_SAFE_INTEGER;
+  sim.ships = [];
+  const graph = laneGraph(sim);
+  const byId = new Map(sim.stars.map((star) => [star.id, star]));
+  const { originId, targetId, hops: hopsTarget } = webDiameter(sim);
+  assert.ok(hopsTarget >= 20, `expected a long web crossing, got ${hopsTarget} hops`);
+  const tree = bfsTree(graph, originId);
+  const pathIds = treePath(tree.parent, originId, targetId);
+  assert.ok(pathIds, "BFS path exists");
+  assert.equal(pathIds.length, hopsTarget + 1);
+  assert.equal(
+    hopDistance(sim, originId, targetId),
+    hopsTarget,
+    "BFS path is a shortest web route",
+  );
+  const path = pathIds.map((id) => byId.get(id)!);
+  for (const star of sim.stars) clearStar(star);
+  const relation = sim.relations.find(
+    (candidate) =>
+      (candidate.factions[0] === 0 && candidate.factions[1] === 1) ||
+      (candidate.factions[0] === 1 && candidate.factions[1] === 0),
+  );
+  assert.ok(relation);
+  relation.status = "accord";
+  const portEvery = 3;
+  const portIds = new Set<string>();
+  for (let offset = 0; offset < hopsTarget; offset++) {
+    if (offset % portEvery !== 0) continue;
+    const star = path[offset];
+    clearStar(star);
+    givePort(star);
+    if ((offset / portEvery) % 2 === 1) star.owner = 1; // accord partner port
+    portIds.add(star.id);
   }
-  const expectedStops = Array.from({ length: 39 }, (_, k) => path[3 * (k + 1)].id);
-  assert.deepEqual(plan.refuelStops, expectedStops);
-  // Fuel capacity is respected between refuel stops.
+  clearStar(path[hopsTarget]);
+  resetLedger(sim);
+  const jump = chainJumpYears(sim, 0);
+  const plan = planVoyage(sim, path[0], path[hopsTarget], 0, "colony");
+  assert.ok(plan.ok, plan.reason);
+  assert.equal(
+    plan.hops.length,
+    hopsTarget,
+    "shortest-hop feasible web route is planned without detours",
+  );
+  assert.equal(plan.hops[0].from, originId);
+  assert.equal(plan.hops[plan.hops.length - 1].to, targetId);
+  assertWebHops(graph, plan.hops, jump);
+  const stops = new Set(plan.refuelStops);
+  assert.ok(plan.refuelStops.length > 0, "long voyage needs refuel stops");
+  for (const stop of plan.refuelStops) {
+    assert.ok(portIds.has(stop), `refuel stop ${stop} is an owned/accord port`);
+    assert.notEqual(stop, targetId, "target is unclaimed, not a refuel stop");
+  }
   let used = 0;
   for (let i = 0; i < plan.hops.length; i++) {
     used++;
-    assert.ok(used <= plan.fuelCapacity, `segment jump ${used} > ${plan.fuelCapacity}`);
-    if (i < plan.hops.length - 1 && plan.refuelStops.includes(plan.hops[i].to))
+    assert.ok(
+      used <= plan.fuelCapacity,
+      `segment jump ${used} exceeds capacity ${plan.fuelCapacity}`,
+    );
+    if (i < plan.hops.length - 1 && stops.has(plan.hops[i].to)) {
+      assert.ok(portIds.has(plan.hops[i].to));
       used = 0;
+    }
   }
   approx(plan.totalYears, hopsTarget * jump, 1e-6);
-  assert.ok(plan.totalYears >= 100 * jump);
-  assert.ok(plan.totalYears > 300, "crossing a long chain stretch takes centuries");
-  approx(travelYears(sim, origin, target, 0), plan.totalYears, 1e-6);
-  assert.deepEqual(previewVoyage(sim, origin.id, target.id, "colony", 0), plan);
-  const many = planVoyagesFrom(sim, origin, 0, "colony");
-  assert.deepEqual(many.get(target.id), plan);
+  assert.ok(
+    plan.totalYears >= 20 * jump - 1e-9,
+    "long journey spans many hops and years",
+  );
+  approx(travelYears(sim, path[0], path[hopsTarget], 0), plan.totalYears, 1e-6);
+  approx(
+    travelYears(sim, path[0], path[hopsTarget], 1),
+    hopsTarget * chainJumpYears(sim, 1),
+    1e-6,
+    "travelYears uses the requesting owner's drive",
+  );
+  assert.deepEqual(previewVoyage(sim, originId, targetId, "colony", 0), plan);
+  const many = planVoyagesFrom(sim, path[0], 0, "colony");
+  assert.deepEqual(many.get(targetId), plan);
 
-  const table = new PortDistanceTable(sim, [origin, path[60], target]);
+  const midOffset = Math.floor(hopsTarget / 2);
+  const table = new PortDistanceTable(sim, [
+    path[0],
+    path[midOffset],
+    path[hopsTarget],
+  ]);
   assert.equal(table.chain, true);
-  assert.equal(table.distanceBetween(0, 2), hopsTarget);
-  assert.equal(table.distanceBetween(0, 1), 60);
+  assert.equal(table.distanceBetween(0, 2), hopsTarget, "chain table stores hops");
+  assert.equal(table.distanceBetween(2, 0), hopsTarget, "hop matrix symmetric");
+  assert.equal(table.distanceBetween(0, 1), midOffset);
   approx(
     table.yearsBetween(0, 2),
     hopsTarget * chainJumpYearsForSpeed(0.2),
     1e-6,
   );
   approx(table.yearsBetween(0, 2), plan.totalYears, 1e-6);
+  approx(
+    table.yearsBetween(0, 1),
+    midOffset * chainJumpYearsForSpeed(0.2),
+    1e-6,
+  );
+
+  // Survey stars outside the network fall back to the direct legacy formula.
+  const surveyStar: Star = {
+    ...path[0],
+    id: "survey-probe",
+    x: path[0].x + 2,
+    y: path[0].y + 2,
+    owner: -1,
+    destroyed: false,
+  };
+  assert.equal(hopDistance(sim, path[0].id, surveyStar.id), Infinity);
+  approx(
+    travelYears(sim, path[0], surveyStar, 0),
+    yearsFrom(distanceLY(path[0], surveyStar), shipSpeed(sim, 0)),
+    1e-9,
+    "disconnected survey fallback",
+  );
 });
 
-test("chain dispatch traverses hops, burns and refills jump fuel, and settles the target", () => {
-  const { sim, path, sim: _same, sol, target } = chainSegmentFixture(7, {
-    fromSol: true,
-    length: 12,
-    portEvery: 3,
-  });
-  void _same;
+test("web dispatch traverses hops, burns and refills jump fuel, and settles the target", () => {
+  const sim = createNewGalaxy(7);
+  sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
+  sim.nextWarReview = Number.MAX_SAFE_INTEGER;
+  sim.ships = [];
+  const graph = laneGraph(sim);
+  const byId = new Map(sim.stars.map((star) => [star.id, star]));
+  const sol = byId.get("sol")!;
+  const tree = bfsTree(graph, sol.id);
+  const targetEntry = sim.stars.find(
+    (star) => star.id !== sol.id && tree.dist.get(star.id) === 12,
+  );
+  assert.ok(targetEntry, "a star twelve web hops from Sol exists");
+  const target = targetEntry;
+  const pathIds = treePath(tree.parent, sol.id, target.id);
+  assert.ok(pathIds);
+  assert.equal(pathIds.length, 13);
+  const path = pathIds.map((id) => byId.get(id)!);
+  for (const star of sim.stars) if (star.id !== sol.id) clearStar(star);
+  for (let offset = 1; offset < 12; offset++) {
+    if (offset % 3 !== 0) continue;
+    const star = path[offset];
+    clearStar(star);
+    givePort(star);
+  }
+  clearStar(target);
+  syncWorlds(sol);
+  sol.stocks = getInventory(sol);
+  resetLedger(sim);
   const jump = chainJumpYears(sim, 0);
   const plan = planVoyage(sim, sol, target, 0, "colony");
-  assert.ok(plan.ok);
+  assert.ok(plan.ok, plan.reason);
   assert.equal(plan.hops.length, 12);
-  assert.deepEqual(
-    plan.refuelStops,
-    [path[3].id, path[6].id, path[9].id],
-  );
+  assert.deepEqual(plan.refuelStops, [path[3].id, path[6].id, path[9].id]);
+  assertWebHops(graph, plan.hops, jump);
+  assert.equal(hopDistance(sim, sol.id, target.id), 12);
+
   const launched = dispatchShip(sim, sol.id, target.id, "colony");
   assert.ok(launched.ok, launched.message);
   const ship = sim.ships.at(-1)!;
@@ -382,7 +574,7 @@ test("chain dispatch traverses hops, burns and refills jump fuel, and settles th
   assert.equal(target.settlement?.factionId, 0);
 });
 
-test("createNewGalaxy builds the chain galaxy with ten factions, homes and opening state", () => {
+test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and opening state", () => {
   const sim = createNewGalaxy(7);
   assert.equal(sim.galaxy, "chain");
   assert.equal(sim.seed, 7);
@@ -495,9 +687,11 @@ test("createNewGalaxy builds the chain galaxy with ten factions, homes and openi
   const plan = generateChainGalaxy(7);
   assert.equal(plan.stars.length, sim.stars.length);
   assert.equal(plan.homes.length, 10);
+  assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 10);
   for (const home of plan.homes) {
     assert.equal(sim.factions[home.factionSlot].home, home.starId);
     assert.equal(sim.stars[home.starIndex].id, home.starId);
+    assert.equal(sim.stars[home.starIndex].name, home.name);
     assert.equal(sim.stars[home.starIndex].owner, home.factionSlot);
   }
 
@@ -522,24 +716,56 @@ test("createNewGalaxy builds the chain galaxy with ten factions, homes and openi
     10,
   );
 
-  // Humanity's first colony ship is already in transit to a chain neighbor.
+  // Humanity's first colony ship is already in transit along a web neighbor.
   assert.equal(sim.ships.length, 1);
   const ship = sim.ships[0];
   assert.equal(ship.name, "TSS Peregrine");
   assert.equal(ship.owner, 0);
   assert.equal(ship.kind, "colony");
   assert.equal(ship.origin, "sol");
-  assert.equal(ship.route.hops?.length, 1);
-  const hop = ship.route.hops![0];
-  assert.equal(hop.from, "sol");
+  const routeHops = ship.route.hops!;
+  assert.ok(Array.isArray(routeHops) && routeHops.length >= 1);
   const graph = laneGraph(sim);
-  const index = graph.index!;
-  const target = sim.stars.find((star) => star.id === hop.to)!;
-  assert.ok(target);
-  assert.equal(target.owner, -1);
-  assert.equal(Math.abs(index.get(hop.to)! - index.get("sol")!), 1);
-  assert.equal(hop.years, chainJumpYears(sim, 0));
-  approx(ship.totalYears, chainJumpYears(sim, 0), 1e-9);
+  assertWebHops(graph, routeHops, chainJumpYears(sim, 0));
+  assert.equal(routeHops[0].from, "sol");
+  const routeTargetId = routeHops[routeHops.length - 1].to;
+  assert.equal(
+    routeHops.length,
+    hopDistance(sim, "sol", routeTargetId),
+    "initial colony route follows shortest web hops",
+  );
+  assert.ok(routeHops.length <= 3, "initial colony route fits a fresh 3-jump tank");
+  const routeTarget = sim.stars.find((star) => star.id === routeTargetId)!;
+  assert.ok(routeTarget);
+  assert.equal(routeTarget.owner, -1);
+  const unownedWebNeighbors = (graph.neighbors.get("sol") ?? [])
+    .map((neighbor) => sim.stars.find((star) => star.id === neighbor.to))
+    .filter(
+      (star): star is Star =>
+        star !== undefined && star.owner < 0 && !star.destroyed,
+    )
+    .sort(
+      (a, b) =>
+        b.habitability - a.habitability ||
+        b.richness - a.richness ||
+        a.id.localeCompare(b.id),
+    );
+  if (unownedWebNeighbors.length) {
+    assert.equal(routeHops.length, 1, "unclaimed web neighbour is a 1-hop launch");
+    assert.ok(
+      (graph.neighbors.get("sol") ?? []).some(
+        (neighbor) => neighbor.to === routeTargetId,
+      ),
+      "colony target is a web neighbour of Sol",
+    );
+    assert.equal(
+      routeTargetId,
+      unownedWebNeighbors[0].id,
+      "colony target prefers habitability then richness then id",
+    );
+  }
+  assert.equal(routeHops[0].years, chainJumpYears(sim, 0));
+  approx(ship.totalYears, routeHops.length * chainJumpYears(sim, 0), 1e-9);
   assert.equal(ship.fuel, 3);
   assert.equal(ship.fuelCapacity, 3);
   approx(sol.population + ship.population, 8400, 1e-9);
@@ -554,15 +780,16 @@ test("createNewGalaxy builds the chain galaxy with ten factions, homes and openi
   assert.equal(createNewGalaxy(7).rng, 7);
 });
 
-test("initial colony ship settles a chain neighbor with generated worlds and facilities", () => {
+test("initial colony ship settles a web neighbor with generated worlds and facilities", () => {
   const sim = createNewGalaxy(7);
   const ship = sim.ships[0];
-  const targetId = ship.route.hops![0].to;
+  const hops = ship.route.hops!;
+  const targetId = hops[hops.length - 1].to;
   const target = sim.stars.find((star) => star.id === targetId)!;
   assert.equal(target.owner, -1);
   assert.equal(target.worlds.length, 0);
   const jump = chainJumpYears(sim, 0);
-  tick(sim, jump + 0.6);
+  tick(sim, ship.totalYears + 0.6);
   assert.equal(target.owner, 0);
   assert.ok(target.worlds.length > 0);
   assert.equal(target.facilities.length, 5);
@@ -574,33 +801,37 @@ test("initial colony ship settles a chain neighbor with generated worlds and fac
   assert.equal(target.settlement?.factionId, 0);
   assert.equal(target.settlement?.originId, "sol");
   assert.equal(sim.ships.includes(ship), false);
-  assert.ok(sim.year < 2212, "arrival happens before the first autonomy review");
+  if (hops.length === 1) {
+    approx(ship.totalYears, jump, 1e-9);
+    assert.ok(sim.year < 2212, "arrival happens before the first autonomy review");
+  }
 });
 
-test("chain redirect stays hop-by-hop and emergency fuel completes the voyage", () => {
+test("web redirect stays hop-by-hop and emergency fuel completes the voyage", () => {
   const sim = createNewGalaxy(7);
   sim.nextAutonomy = Number.MAX_SAFE_INTEGER;
   sim.nextWarReview = Number.MAX_SAFE_INTEGER;
   const graph = laneGraph(sim);
-  const order = graph.order!;
-  const index = graph.index!;
-  const byId = new Map(sim.stars.map((star) => [star.id, star]));
   const sol = sim.stars.find((star) => star.id === "sol")!;
-  const solPosition = index.get(sol.id)!;
+  const hopsFromSol = hopDistancesFrom(sim, sol.id);
   let farStar: Star | undefined;
-  for (let offset = 5; offset < 80 && !farStar; offset++) {
-    for (const position of [solPosition + offset, solPosition - offset]) {
-      if (position < 0 || position >= order.length) continue;
-      const candidate = byId.get(order[position])!;
-      if (candidate.owner !== 0 && !candidate.destroyed) {
-        farStar = candidate;
-        break;
-      }
+  let farHops = Infinity;
+  for (const star of sim.stars) {
+    if (star.id === sol.id || star.owner === 0 || star.destroyed) continue;
+    const d = hopsFromSol.get(star.id);
+    if (d === undefined || d < 5) continue;
+    if (
+      d < farHops ||
+      (d === farHops && farStar !== undefined && star.id < farStar.id)
+    ) {
+      farStar = star;
+      farHops = d;
     }
   }
-  assert.ok(farStar, "a far non-Terran chain star exists");
-  const hopsHome = Math.abs(index.get(farStar.id)! - solPosition);
-  assert.ok(hopsHome >= 5);
+  assert.ok(farStar, "a non-Terran star at least 5 web hops from Sol exists");
+  assert.ok(farHops >= 5);
+  assert.equal(hopDistance(sim, farStar.id, sol.id), farHops);
+  const jump = chainJumpYears(sim, 0);
 
   const ship = sim.ships[0];
   ship.fuel = 0;
@@ -613,16 +844,11 @@ test("chain redirect stays hop-by-hop and emergency fuel completes the voyage", 
   assert.equal(ship.fuel, 0);
   const hops = ship.route.hops!;
   assert.ok(hops.length > 1);
-  assert.equal(hops.length, hopsHome);
+  assert.equal(hops.length, farHops, "redirect takes shortest web hops, never a direct skip");
   assert.equal(hops[0].from, farStar.id);
   assert.equal(hops[hops.length - 1].to, sol.id);
-  for (let i = 0; i < hops.length; i++) {
-    const hop = hops[i];
-    assert.equal(Math.abs(index.get(hop.from)! - index.get(hop.to)!), 1, "chain-adjacent hop");
-    assert.equal(hop.years, chainJumpYears(sim, 0));
-    if (i > 0) assert.equal(hop.from, hops[i - 1].to);
-  }
-  approx(ship.totalYears, hops.length * chainJumpYears(sim, 0), 1e-9);
+  assertWebHops(graph, hops, jump);
+  approx(ship.totalYears, hops.length * jump, 1e-9);
 
   tick(sim, ship.totalYears + 1);
   assert.equal(sim.ships.includes(ship), false);
@@ -633,7 +859,7 @@ test("chain redirect stays hop-by-hop and emergency fuel completes the voyage", 
   );
 });
 
-test("chain save/load round-trips and tick chunking is deterministic", () => {
+test("web save/load round-trips and tick chunking is deterministic", () => {
   const fresh = createNewGalaxy(7);
   const loadedFresh = loadSimulation(saveSimulation(fresh));
   assert.ok(loadedFresh);
@@ -655,7 +881,7 @@ test("chain save/load round-trips and tick chunking is deterministic", () => {
   }
 });
 
-test("legacy createSimulation stays on the old proximity layout while createNewGalaxy uses chain", () => {
+test("legacy createSimulation stays on the old proximity layout while createNewGalaxy uses the hyperlane web", () => {
   const legacy = createSimulation(7);
   assert.equal(legacy.galaxy, undefined);
   assert.equal(legacy.factions.length, 1);
@@ -670,13 +896,30 @@ test("legacy createSimulation stays on the old proximity layout while createNewG
   assert.equal(legacyGraph.neighbors.size, 160);
   assert.equal(legacyGraph.order, undefined);
   assert.equal(legacyGraph.index, undefined);
+  const legacyTable = new PortDistanceTable(legacy, [
+    legacy.stars[0],
+    legacy.stars[4],
+  ]);
+  assert.equal(legacyTable.chain, false);
+  approx(
+    legacyTable.distanceBetween(0, 1),
+    distanceLY(legacy.stars[0], legacy.stars[4]),
+    1e-9,
+    "legacy table stores light-years",
+  );
+  approx(
+    legacyTable.yearsBetween(0, 1),
+    travelYears(legacy, legacy.stars[0], legacy.stars[4], legacy.stars[0].owner),
+    1e-9,
+    "legacy table years are distance / speed",
+  );
   const loadedLegacy = loadSimulation(saveSimulation(legacy));
   assert.ok(loadedLegacy);
   assert.equal(Object.prototype.hasOwnProperty.call(loadedLegacy, "galaxy"), false);
 
   const chain = createNewGalaxy(7);
   assert.equal(chain.galaxy, "chain");
-  assert.ok(laneGraph(chain).order);
-  assert.ok(laneGraph(chain).index);
+  assert.equal(laneGraph(chain).order, undefined);
+  assert.equal(laneGraph(chain).index, undefined);
   assert.notEqual(chain.stars.length, 160);
 });

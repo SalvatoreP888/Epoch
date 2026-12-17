@@ -98,6 +98,8 @@ import {
   chainJumpYears,
   chainJumpYearsForSpeed,
   fuelCapacityForKind,
+  hopDistance,
+  hopDistancesFrom,
   laneGraph,
   planVoyage,
   planVoyagesFrom,
@@ -411,7 +413,7 @@ export interface Tech {
 export const SIMULATION_VERSION = 6;
 export interface Simulation {
   version: typeof SIMULATION_VERSION;
-  /** Present on the new single-chain spiral galaxy; legacy saves omit it. */
+  /** Present on the new hyperlane-web spiral galaxy; legacy saves omit it. */
   galaxy?: "chain";
   seed: number;
   rng: number;
@@ -512,13 +514,9 @@ export function travelYears(
   owner = origin.owner,
 ): number {
   if (sim.galaxy === "chain") {
-    const index = laneGraph(sim).index;
-    const from = index?.get(origin.id);
-    const to = index?.get(destination.id);
-    if (from !== undefined && to !== undefined) {
-      const hops = Math.abs(from - to);
+    const hops = hopDistance(sim, origin.id, destination.id);
+    if (Number.isFinite(hops))
       return hops === 0 ? 0 : hops * chainJumpYears(sim, owner);
-    }
   }
   return yearsFrom(distanceLY(origin, destination), shipSpeed(sim, owner));
 }
@@ -1471,9 +1469,9 @@ function chainStarFromSeed(seedStar: ChainStarSeed): Star {
 }
 
 /**
- * Fresh single-chain spiral galaxy: every star belongs to one nearest-
- * neighbour hyperlane chain, with the Terran Union plus the nine starting
- * alien civilizations on generator-placed homes. Never draws from `sim.rng`.
+ * Fresh hyperlane-web spiral galaxy: every star sits on a sparse Stellaris-style
+ * hyperlane web, with the Terran Union plus the nine starting alien
+ * civilizations on generator-placed homes. Never draws from `sim.rng`.
  */
 function createChainSimulation(seed = 7): Simulation {
   const plan = generateChainGalaxy(seed);
@@ -1605,36 +1603,33 @@ function createChainSimulation(seed = 7): Simulation {
     alienHomes.push({ faction, star });
   }
 
-  // Humanity's first colony voyage: a chain-adjacent unclaimed star (prefer
-  // higher habitability, tie by id); if both neighbors are claimed, expand
-  // outward to the first unclaimed star along the chain with a feasible plan.
+  // Humanity's first colony voyage: an unclaimed web neighbour of Sol (prefer
+  // higher habitability, then richness, tie by id); if every neighbour is
+  // claimed, BFS outward up to 3 hyperlane hops for a feasible unclaimed star.
   const graph = laneGraph(sim);
-  const order = graph.order ?? [];
-  const index = graph.index ?? new Map<string, number>();
-  const unownedChainNeighbors: Star[] = [];
+  const sortColonyCandidates = (a: Star, b: Star) =>
+    b.habitability - a.habitability ||
+    b.richness - a.richness ||
+    a.id.localeCompare(b.id);
+  const unownedWebNeighbors: Star[] = [];
   for (const neighbor of graph.neighbors.get(sol.id) ?? []) {
     const star = sim.stars.find((candidate) => candidate.id === neighbor.to);
     if (star && star.owner < 0 && !star.destroyed)
-      unownedChainNeighbors.push(star);
+      unownedWebNeighbors.push(star);
   }
-  unownedChainNeighbors.sort(
-    (a, b) => b.habitability - a.habitability || a.id.localeCompare(b.id),
-  );
-  let colonyTarget: Star | undefined = unownedChainNeighbors[0];
-  const solIndex = index.get(sol.id);
-  if (!colonyTarget && solIndex !== undefined) {
-    for (let step = 1; step < order.length && !colonyTarget; step++) {
-      const candidates: Star[] = [];
-      for (const position of [solIndex - step, solIndex + step]) {
-        if (position < 0 || position >= order.length) continue;
-        const star = sim.stars.find(
-          (candidate) => candidate.id === order[position],
-        );
-        if (star && star.owner < 0 && !star.destroyed) candidates.push(star);
-      }
-      candidates.sort(
-        (a, b) => b.habitability - a.habitability || a.id.localeCompare(b.id),
-      );
+  unownedWebNeighbors.sort(sortColonyCandidates);
+  let colonyTarget: Star | undefined = unownedWebNeighbors[0];
+  if (!colonyTarget) {
+    const hopsFromSol = hopDistancesFrom(sim, sol.id);
+    for (let hops = 1; hops <= 3 && !colonyTarget; hops++) {
+      const candidates = sim.stars
+        .filter(
+          (star) =>
+            star.owner < 0 &&
+            !star.destroyed &&
+            hopsFromSol.get(star.id) === hops,
+        )
+        .sort(sortColonyCandidates);
       for (const candidate of candidates) {
         if (planVoyage(sim, sol, candidate, 0, "colony").ok) {
           colonyTarget = candidate;
@@ -1663,7 +1658,7 @@ function createChainSimulation(seed = 7): Simulation {
   });
   sol.stocks = getInventory(sol);
   // Refresh Sol's world summary after the colony ship drew passengers and
-  // cargo, so a fresh chain galaxy round-trips through saves.
+  // cargo, so a fresh hyperlane galaxy round-trips through saves.
   syncWorlds(sol);
   sim.events = [];
   for (const { faction, star } of alienHomes) {
@@ -1704,7 +1699,7 @@ function createChainSimulation(seed = 7): Simulation {
   return sim;
 }
 
-/** Fresh game galaxy: single-chain spiral with the Terran Union and nine alien powers. */
+/** Fresh game galaxy: hyperlane-web spiral with the Terran Union and nine alien powers. */
 export function createNewGalaxy(seed = 7): Simulation {
   return createChainSimulation(seed);
 }
@@ -3127,8 +3122,8 @@ export function redirectVessel(
     }
   }
   if (!plan.ok && sim.galaxy === "chain") {
-    // Chain galaxy redirects stay on the lane chain: try a full tank, then a
-    // hop-by-hop emergency route. Never use a direct cross-galaxy crossing.
+    // Chain-galaxy redirects stay on the hyperlane web: try a full tank, then
+    // a hop-by-hop emergency route. Never use a direct cross-galaxy crossing.
     if (fuel < capacity) {
       const trial = planVoyage(sim, from, to, ship.owner, ship.kind, {
         fuel: capacity,
@@ -3161,7 +3156,7 @@ export function redirectVessel(
     return;
   }
   if (sim.galaxy === "chain") {
-    // A connected chain always yields an emergency hop route for valid stars;
+    // A connected web always yields an emergency hop route for valid stars;
     // never fall through to the legacy direct crossing in a chain galaxy.
     return;
   }
@@ -3317,14 +3312,9 @@ function friendlyTerminal(
   const home = sim.stars.find((star) => star.id === homeId);
   if (home?.owner === ship.owner && operatingPort(home)) return home;
   if (sim.galaxy === "chain") {
-    const index = laneGraph(sim).index;
-    const fromIndex = index?.get(from.id);
-    const hopsFrom = (star: Star): number => {
-      const position = index?.get(star.id);
-      return fromIndex !== undefined && position !== undefined
-        ? Math.abs(fromIndex - position)
-        : Infinity;
-    };
+    const hopsFromMap = hopDistancesFrom(sim, from.id);
+    const hopsFrom = (star: Star): number =>
+      hopsFromMap.get(star.id) ?? Infinity;
     return sim.stars
       .filter((star) => star.owner === ship.owner && operatingPort(star))
       .sort((a, b) => {
@@ -3402,15 +3392,10 @@ function addBorderPressure(
 function recordFrontierSettlement(sim: Simulation, star: Star, ship: Ship) {
   const foreignPorts = new Map<number, { star: Star; distance: number }>();
   if (sim.galaxy === "chain") {
-    const index = laneGraph(sim).index;
-    const starPosition = index?.get(star.id);
+    const hopsFromStar = hopDistancesFrom(sim, star.id);
     for (const neighbor of sim.stars) {
       if (neighbor.owner === star.owner || !operatingPort(neighbor)) continue;
-      const neighborPosition = index?.get(neighbor.id);
-      const hops =
-        starPosition !== undefined && neighborPosition !== undefined
-          ? Math.abs(starPosition - neighborPosition)
-          : Infinity;
+      const hops = hopsFromStar.get(neighbor.id) ?? Infinity;
       if (hops > 4) continue;
       const previous = foreignPorts.get(neighbor.owner);
       if (!previous || hops < previous.distance)
@@ -3967,11 +3952,13 @@ function portStarsFrom(ports: Map<number, PortSite[]>): Star[] {
 
 /**
  * Per-review distance matrix over the operating port sites (P <= 160).
- * Distances use the exact `distanceLY` arithmetic (hypot * LIGHT_YEARS_PER_UNIT;
- * hypot is sign-symmetric so the symmetric matrix equals both argument orders).
- * Owner speeds are resolved once per owner (shipSpeed's own values, owner 0's
- * tech scan included) and `yearsBetween` uses `yearsFrom`, the same
- * max(2, distance / speed) arithmetic as `travelYears`.
+ * Legacy galaxies store light-years using the exact `distanceLY` arithmetic
+ * (hypot * LIGHT_YEARS_PER_UNIT; hypot is sign-symmetric so the symmetric
+ * matrix equals both argument orders) and `yearsBetween` uses `yearsFrom`, the
+ * same max(2, distance / speed) arithmetic as `travelYears`.
+ * Hyperlane-web galaxies (`chain` flag) store unweighted hop counts from the
+ * cached BFS hop distances and `yearsBetween` multiplies them by the origin
+ * site owner's drive-based jump duration.
  */
 export class PortDistanceTable {
   readonly stars: readonly Star[];
@@ -3998,20 +3985,16 @@ export class PortDistanceTable {
       speedBySite[i] = speed;
     }
     const chain = sim.galaxy === "chain";
-    const chainIndex = chain ? laneGraph(sim).index : undefined;
     const distances = new Float64Array(p * p);
     for (let i = 0; i < p; i++) {
       const a = stars[i];
+      const hopsFromA = chain ? hopDistancesFrom(sim, a.id) : undefined;
       for (let j = i + 1; j < p; j++) {
         const b = stars[j];
         let distance: number;
-        if (chainIndex) {
-          const ai = chainIndex.get(a.id);
-          const bi = chainIndex.get(b.id);
-          distance =
-            ai !== undefined && bi !== undefined
-              ? Math.abs(ai - bi)
-              : distanceLY(a, b);
+        if (hopsFromA) {
+          const hops = hopsFromA.get(b.id);
+          distance = hops !== undefined ? hops : distanceLY(a, b);
         } else {
           distance = Math.hypot(a.x - b.x, a.y - b.y) * LIGHT_YEARS_PER_UNIT;
         }
@@ -4661,22 +4644,15 @@ function nearestForeignPortDistance(
   precomputed?: Map<Star, number>,
 ): number {
   if (precomputed) return precomputed.get(star) ?? Infinity;
-  const chainIndex = sim.galaxy === "chain" ? laneGraph(sim).index : undefined;
-  const starPosition = chainIndex?.get(star.id);
+  const hopsFromStar =
+    sim.galaxy === "chain" ? hopDistancesFrom(sim, star.id) : undefined;
   let nearest = Infinity;
   for (const other of sim.stars) {
     if (other.owner < 0 || other.owner === star.owner || other.destroyed) continue;
     if (!operatingPort(other)) continue;
-    let distance: number;
-    if (chainIndex && starPosition !== undefined) {
-      const otherPosition = chainIndex.get(other.id);
-      distance =
-        otherPosition !== undefined
-          ? Math.abs(starPosition - otherPosition)
-          : distanceLY(star, other);
-    } else {
-      distance = distanceLY(star, other);
-    }
+    const distance = hopsFromStar
+      ? (hopsFromStar.get(other.id) ?? distanceLY(star, other))
+      : distanceLY(star, other);
     nearest = Math.min(nearest, distance);
   }
   return nearest;
@@ -4842,7 +4818,7 @@ function planSupplyConvoys(
   }
 }
 
-/** Chain-galaxy frontier neighbourhood: the star's adjacent chain systems. */
+/** Chain-galaxy frontier neighbourhood: the star's adjacent hyperlane-web systems. */
 function chainNeighboursOfStar(sim: Simulation, star: Star): Star[] {
   const graph = laneGraph(sim);
   const byId = new Map<string, Star>();
