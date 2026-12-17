@@ -1,16 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildHyperlaneWeb,
   buildNearestNeighborChain,
   chainGalaxyStarCount,
   CHAIN_GALAXY_MAX_STARS,
   CHAIN_GALAXY_MIN_STARS,
   generateChainGalaxy,
-  type ChainGalaxyPlan,
+  hopDistancesFrom,
   type ChainPoint,
   type ChainStarSeed,
+  type HyperlaneLink,
 } from "./chainGalaxy";
-import { diskArmPoint, GALAXY_RADIUS } from "./galacticSpace";
+import {
+  diskArmPoint,
+  GALAXY_RADIUS,
+  LIGHT_YEARS_PER_UNIT,
+} from "./galacticSpace";
 import { startingAlienSpecies } from "./initialGalaxy";
 
 const ALLOWED_TYPES = [
@@ -85,15 +91,6 @@ function distance(
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-/** chain position for every star index. */
-function chainPositions(plan: ChainGalaxyPlan): number[] {
-  const positions = new Array<number>(plan.starCount).fill(-1);
-  plan.chain.forEach((starIndex, position) => {
-    positions[starIndex] = position;
-  });
-  return positions;
-}
-
 function quadrantOf(star: { x: number; y: number }): number {
   const angle = Math.atan2(star.y, star.x);
   if (angle >= 0) return angle < Math.PI / 2 ? 0 : 1;
@@ -115,6 +112,280 @@ function nearestNeighborDistance(
   }
   return Math.sqrt(best);
 }
+
+// --- Web topology helpers ---------------------------------------------------
+
+function adjacencyFromLanes(
+  n: number,
+  lanes: readonly HyperlaneLink[],
+): number[][] {
+  const adjacency = Array.from({ length: n }, () => [] as number[]);
+  for (const lane of lanes) {
+    adjacency[lane.a].push(lane.b);
+    adjacency[lane.b].push(lane.a);
+  }
+  return adjacency;
+}
+
+function bfsHops(adjacency: readonly number[][], start: number): Int32Array {
+  const n = adjacency.length;
+  const hops = new Int32Array(n).fill(-1);
+  hops[start] = 0;
+  const queue = [start];
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    for (const neighbor of adjacency[current]) {
+      if (hops[neighbor] !== -1) continue;
+      hops[neighbor] = hops[current] + 1;
+      queue.push(neighbor);
+    }
+  }
+  return hops;
+}
+
+function degreeCounts(
+  n: number,
+  lanes: readonly HyperlaneLink[],
+): Int32Array {
+  const degree = new Int32Array(n);
+  for (const lane of lanes) {
+    degree[lane.a]++;
+    degree[lane.b]++;
+  }
+  return degree;
+}
+
+/**
+ * Count proper interior crossings between non-adjacent lane segments using
+ * strict orientation tests and bounding-box rejection.
+ */
+function webCrossings(
+  points: readonly { x: number; y: number }[],
+  lanes: ReadonlyArray<{ a: number; b: number }>,
+): number {
+  const segments = lanes.map((edge) => {
+    const a = points[edge.a];
+    const b = points[edge.b];
+    return {
+      a: edge.a,
+      b: edge.b,
+      ax: a.x,
+      ay: a.y,
+      bx: b.x,
+      by: b.y,
+      minX: Math.min(a.x, b.x),
+      maxX: Math.max(a.x, b.x),
+      minY: Math.min(a.y, b.y),
+      maxY: Math.max(a.y, b.y),
+    };
+  });
+  let crossings = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const p = segments[i];
+    for (let j = i + 1; j < segments.length; j++) {
+      const q = segments[j];
+      if (p.a === q.a || p.a === q.b || p.b === q.a || p.b === q.b) continue;
+      if (
+        q.minX > p.maxX ||
+        q.maxX < p.minX ||
+        q.minY > p.maxY ||
+        q.maxY < p.minY
+      )
+        continue;
+      const o1 = (p.bx - p.ax) * (q.ay - p.ay) - (p.by - p.ay) * (q.ax - p.ax);
+      const o2 = (p.bx - p.ax) * (q.by - p.ay) - (p.by - p.ay) * (q.bx - p.ax);
+      const o3 = (q.bx - q.ax) * (p.ay - q.ay) - (q.by - q.ay) * (p.ax - q.ax);
+      const o4 = (q.bx - q.ax) * (p.by - q.ay) - (q.by - q.ay) * (p.bx - q.ax);
+      if (
+        ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+        ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+      )
+        crossings++;
+    }
+  }
+  return crossings;
+}
+
+function kruskalMstWeight(
+  n: number,
+  edges: ReadonlyArray<{ a: number; b: number; weight: number }>,
+): number {
+  const sorted = [...edges].sort(
+    (x, y) => x.weight - y.weight || x.a - y.a || x.b - y.b,
+  );
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => {
+    let root = x;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[x] !== root) {
+      const next = parent[x];
+      parent[x] = root;
+      x = next;
+    }
+    return root;
+  };
+  let total = 0;
+  let used = 0;
+  for (const edge of sorted) {
+    const ra = find(edge.a);
+    const rb = find(edge.b);
+    if (ra === rb) continue;
+    parent[ra] = rb;
+    total += edge.weight;
+    used++;
+  }
+  return used === n - 1 ? total : Infinity;
+}
+
+/** Euclidean MST weight over the complete graph (Prim), in spatial units. */
+function completeMstWeight(
+  points: readonly { x: number; y: number }[],
+): number {
+  const n = points.length;
+  if (n <= 1) return 0;
+  const inTree = new Uint8Array(n);
+  const best = new Float64Array(n).fill(Infinity);
+  inTree[0] = 1;
+  for (let j = 1; j < n; j++) best[j] = distance(points[0], points[j]);
+  let total = 0;
+  for (let added = 1; added < n; added++) {
+    let pick = -1;
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      if (
+        pick < 0 ||
+        best[j] < best[pick] ||
+        (best[j] === best[pick] && j < pick)
+      )
+        pick = j;
+    }
+    inTree[pick] = 1;
+    total += best[pick];
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      const candidate = distance(points[pick], points[j]);
+      if (candidate < best[j]) best[j] = candidate;
+    }
+  }
+  return total;
+}
+
+function webMstWeight(
+  points: readonly { x: number; y: number }[],
+  lanes: ReadonlyArray<{ a: number; b: number }>,
+): number {
+  return kruskalMstWeight(
+    points.length,
+    lanes.map((edge) => ({
+      a: edge.a,
+      b: edge.b,
+      weight: distance(points[edge.a], points[edge.b]),
+    })),
+  );
+}
+
+function assertValidWeb(
+  n: number,
+  points: readonly { x: number; y: number }[],
+  lanes: readonly HyperlaneLink[],
+  label: string,
+): void {
+  let previousA = -1;
+  let previousB = -1;
+  const seen = new Set<number>();
+  for (const lane of lanes) {
+    assert.ok(
+      Number.isInteger(lane.a) && Number.isInteger(lane.b),
+      `${label}: non-integer edge ${lane.a}-${lane.b}`,
+    );
+    assert.ok(
+      lane.a >= 0 && lane.b < n && lane.a < lane.b,
+      `${label}: edge out of range or not normalized: ${lane.a}-${lane.b}`,
+    );
+    assert.ok(
+      lane.a > previousA || (lane.a === previousA && lane.b > previousB),
+      `${label}: lanes not sorted at ${lane.a}-${lane.b}`,
+    );
+    previousA = lane.a;
+    previousB = lane.b;
+    const key = lane.a * n + lane.b;
+    assert.ok(!seen.has(key), `${label}: duplicate edge ${lane.a}-${lane.b}`);
+    seen.add(key);
+    const expected =
+      distance(points[lane.a], points[lane.b]) * LIGHT_YEARS_PER_UNIT;
+    assert.ok(expected > 0, `${label}: zero-length edge ${lane.a}-${lane.b}`);
+    assert.ok(
+      Number.isFinite(lane.distanceLY) &&
+        Math.abs(lane.distanceLY - expected) <=
+          1e-6 * Math.max(1, expected),
+      `${label}: bad distanceLY for ${lane.a}-${lane.b}`,
+    );
+  }
+}
+
+function assertWebConnected(
+  n: number,
+  lanes: readonly HyperlaneLink[],
+  label: string,
+): void {
+  if (n <= 1) return;
+  const adjacency = adjacencyFromLanes(n, lanes);
+  const seen = new Uint8Array(n);
+  const queue = [0];
+  seen[0] = 1;
+  for (let head = 0; head < queue.length; head++) {
+    for (const neighbor of adjacency[queue[head]]) {
+      if (seen[neighbor]) continue;
+      seen[neighbor] = 1;
+      queue.push(neighbor);
+    }
+  }
+  assert.equal(queue.length, n, `${label}: web disconnected (${queue.length}/${n})`);
+}
+
+function assertFixturesFastAndDeterministic(
+  points: readonly ChainPoint[],
+  label: string,
+): HyperlaneLink[] {
+  const lanes = buildHyperlaneWeb(points);
+  assertValidWeb(points.length, points, lanes, label);
+  assertWebConnected(points.length, lanes, label);
+  assert.deepEqual(buildHyperlaneWeb(points), lanes, `${label}: not deterministic`);
+  const rewritten = points.map((point, index) => ({
+    id: `renamed-${index}`,
+    y: point.y,
+    x: point.x,
+  }));
+  assert.deepEqual(
+    buildHyperlaneWeb(rewritten),
+    lanes,
+    `${label}: output changed when point objects/ids changed`,
+  );
+  return lanes;
+}
+
+function assertFixtureProperties(
+  points: readonly ChainPoint[],
+  label: string,
+): HyperlaneLink[] {
+  const lanes = assertFixturesFastAndDeterministic(points, label);
+  const n = points.length;
+  assert.equal(webCrossings(points, lanes), 0, `${label}: lanes cross`);
+  const degree = degreeCounts(n, lanes);
+  for (let i = 0; i < n; i++) {
+    assert.ok(degree[i] >= 1, `${label}: star ${i} has no lanes`);
+    assert.ok(degree[i] <= 5, `${label}: star ${i} degree ${degree[i]} > 5`);
+  }
+  const fullWeight = completeMstWeight(points);
+  const weight = webMstWeight(points, lanes);
+  assert.ok(
+    Math.abs(weight - fullWeight) <= 1e-6 * Math.max(1, fullWeight),
+    `${label}: web MST weight ${weight} != complete MST ${fullWeight}`,
+  );
+  return lanes;
+}
+
+// --- Legacy nearest-neighbour chain helpers (kept for the helper builder) ---
 
 function pathLength(
   points: readonly ChainPoint[],
@@ -207,6 +478,10 @@ function rawNearestNeighborWalk(points: readonly ChainPoint[]): number[] {
   return order;
 }
 
+// ---------------------------------------------------------------------------
+// Galaxy generation, star attributes and spiral structure
+// ---------------------------------------------------------------------------
+
 test("same seed rebuilds the exact same galaxy", () => {
   for (const seed of [7, 42, 2026, -12345]) {
     assert.deepEqual(generateChainGalaxy(seed), generateChainGalaxy(seed));
@@ -231,7 +506,11 @@ test("star counts are random within the playable range and match chainGalaxyStar
     );
     assert.equal(plan.starCount, expected);
     assert.equal(plan.stars.length, expected);
-    assert.equal(plan.chain.length, expected);
+    assert.ok(
+      plan.lanes.length >= Math.round(expected * 1.35) &&
+        plan.lanes.length <= Math.round(expected * 1.45),
+      `seed ${seed}: ${plan.lanes.length} lanes for ${expected} stars`,
+    );
     counts.add(expected);
     min = Math.min(min, expected);
     max = Math.max(max, expected);
@@ -254,7 +533,10 @@ test("different seeds produce clearly different galaxies, counts, layouts and ho
     const positions = plan.stars
       .map((star) => `${star.x.toFixed(3)},${star.y.toFixed(3)}`)
       .join(";");
-    return `${plan.starCount}#${homes}#${positions}`;
+    const lanes = plan.lanes
+      .map((lane) => `${lane.a}-${lane.b}`)
+      .join(",");
+    return `${plan.starCount}#${homes}#${positions}#${lanes}`;
   });
   assert.equal(new Set(fingerprints).size, seeds.length);
   const counts = new Set(plans.map((plan) => plan.starCount));
@@ -414,205 +696,10 @@ test("thirteen region sectors cover the galaxy with compact, populated wedges", 
   }
 });
 
-test("homes: ten interior, well-spaced chain slots with reserved names; Sol is Terran", () => {
-  const reserved = new Set(RESERVED_HOME_NAMES);
-  for (const seed of [7, 42, 2026, 1000, 555555, 31337]) {
-    const plan = generateChainGalaxy(seed);
-    const n = plan.starCount;
-    const positions = chainPositions(plan);
-    assert.equal(plan.homes.length, 10);
-    assert.deepEqual(
-      plan.homes.map((home) => home.factionSlot),
-      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    );
-    assert.deepEqual(
-      plan.homes.map((home) => home.name),
-      RESERVED_HOME_NAMES,
-    );
-    // Nine alien slots + Terran slot 0.
-    assert.equal(startingAlienSpecies().length, 9);
-
-    const chainSlots = plan.homes.map((home) => positions[home.starIndex]);
-    const sorted = [...chainSlots].sort((a, b) => a - b);
-    const margin = Math.max(2, Math.floor(n * 0.02));
-    assert.ok(sorted[0] >= margin, `first home too close to chain start: ${sorted[0]}`);
-    assert.ok(
-      sorted[sorted.length - 1] <= n - 1 - margin,
-      `last home too close to chain end: ${sorted[sorted.length - 1]}`,
-    );
-    const minGap = Math.max(2, Math.floor(n / 18));
-    for (let i = 1; i < sorted.length; i++) {
-      const gap = sorted[i] - sorted[i - 1];
-      assert.ok(gap >= minGap, `homes only ${gap} chain steps apart (< ${minGap})`);
-      assert.ok(gap <= Math.ceil(n * 0.2), `homes ${gap} chain steps apart (too clustered)`);
-    }
-    // Roughly every N/10: one home inside each chain decile.
-    assert.deepEqual(
-      sorted.map((position) => Math.floor((position * 10) / n)),
-      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    );
-
-    assert.equal(new Set(plan.homes.map((home) => home.starIndex)).size, 10);
-    assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 10);
-    const homeIndices = new Set(plan.homes.map((home) => home.starIndex));
-
-    const sol = plan.homes[0];
-    assert.equal(sol.name, "Sol");
-    assert.equal(sol.starId, "sol");
-    assert.equal(plan.stars[sol.starIndex].id, "sol");
-    assert.equal(plan.stars[sol.starIndex].name, "Sol");
-    assert.equal(plan.stars.filter((star) => star.name === "Sol").length, 1);
-    assert.ok(
-      !plan.stars.some((star) => star.id === `star-${sol.starIndex}`),
-      "Sol's original star-<n> id should be freed",
-    );
-
-    for (const home of plan.homes) {
-      const star = plan.stars[home.starIndex];
-      assert.ok(star, `home star index ${home.starIndex} out of range`);
-      assert.ok(home.starIndex >= 0 && home.starIndex < n);
-      assert.equal(home.starId, star.id);
-      assert.equal(home.name, star.name);
-      assert.ok(star.habitability >= 0.8 && star.habitability <= 0.9);
-      assert.ok(star.planets >= 4 && star.planets <= 10);
-      assert.ok(star.richness >= 1 && star.richness <= 1.85);
-    }
-    // Reserved names belong only to home stars and never repeat elsewhere.
-    const reservedStars = plan.stars.filter((star) => reserved.has(star.name));
-    assert.equal(reservedStars.length, 10);
-    for (let i = 0; i < plan.stars.length; i++) {
-      if (!homeIndices.has(i)) assert.ok(!reserved.has(plan.stars[i].name));
-    }
-  }
-});
-
-test("home slots are shuffled and Terran lands at a random stretch of the chain", () => {
-  const solDeciles = new Set<number>();
-  const homeOrders = new Set<string>();
-  let minSolFraction = Infinity;
-  let maxSolFraction = -Infinity;
-  for (let k = 0; k < 25; k++) {
-    const seed = 1000 + k * 7919;
-    const plan = generateChainGalaxy(seed);
-    const positions = chainPositions(plan);
-    const n = plan.starCount;
-    const solPosition = positions[plan.homes[0].starIndex];
-    solDeciles.add(Math.floor((solPosition * 10) / n));
-    minSolFraction = Math.min(minSolFraction, solPosition / n);
-    maxSolFraction = Math.max(maxSolFraction, solPosition / n);
-    const slotByDecile = new Array<number>(10).fill(-1);
-    for (const home of plan.homes) {
-      const decile = Math.floor((positions[home.starIndex] * 10) / n);
-      slotByDecile[decile] = home.factionSlot;
-    }
-    homeOrders.add(slotByDecile.join(","));
-  }
-  assert.ok(
-    solDeciles.size >= 6,
-    `expected Terran to roam the chain, saw only deciles ${[...solDeciles].sort()}`,
-  );
-  assert.ok(
-    maxSolFraction - minSolFraction > 0.5,
-    `Terran chain position barely moved: ${minSolFraction}..${maxSolFraction}`,
-  );
-  assert.ok(
-    homeOrders.size >= 20,
-    `expected shuffled faction assignments, got ${homeOrders.size} of 25`,
-  );
-  assert.ok(!homeOrders.has("0,1,2,3,4,5,6,7,8,9"));
-});
-
-test("chain is one permutation of every star and survives re-running the builder", () => {
-  for (const seed of [7, 42, 500, 1000, 2026]) {
-    const plan = generateChainGalaxy(seed);
-    const n = plan.starCount;
-    assert.equal(plan.chain.length, n);
-    const seen = new Uint8Array(n);
-    for (const index of plan.chain) {
-      assert.ok(Number.isInteger(index) && index >= 0 && index < n);
-      assert.equal(seen[index], 0, `duplicate chain index ${index}`);
-      seen[index] = 1;
-    }
-    assert.equal(seen.reduce((sum, flag) => sum + flag, 0), n);
-    // Rebuilding from the final stars (including the "sol" rename) must give
-    // the exact same physical chain order.
-    assert.deepEqual(plan.chain, buildNearestNeighborChain(plan.stars));
-  }
-});
-
-test("chain links are local, untangled and the chain spans the whole galaxy", () => {
+test("spiral stars fill inner, middle and outer radii, every quadrant and radial bin", () => {
   for (const seed of [7, 424242, 12345, 999, 42, 500, 1000, 2026]) {
     const plan = generateChainGalaxy(seed);
-    const { stars, chain, starCount: n } = plan;
-    const links: number[] = [];
-    for (let i = 0; i < n - 1; i++)
-      links.push(distance(stars[chain[i]], stars[chain[i + 1]]));
-    assert.ok(links.every((length) => Number.isFinite(length) && length > 0));
-    const sortedLinks = [...links].sort((a, b) => a - b);
-    const percentile = (p: number) =>
-      sortedLinks[Math.min(sortedLinks.length - 1, Math.floor(sortedLinks.length * p))];
-    const medianLink = percentile(0.5);
-    assert.ok(
-      medianLink < 30 && medianLink < GALAXY_RADIUS * 0.03,
-      `seed ${seed}: median link ${medianLink.toFixed(1)} is not local`,
-    );
-    // 2-opt + relocation keep nearly every hop local; only sparse rim stars
-    // need bridge lanes, and no hop should cross the whole disk.
-    assert.ok(
-      percentile(0.9) < 70,
-      `seed ${seed}: p90 link ${percentile(0.9).toFixed(1)} too long`,
-    );
-    assert.ok(
-      percentile(0.95) < 95,
-      `seed ${seed}: p95 link ${percentile(0.95).toFixed(1)} too long`,
-    );
-    assert.ok(
-      percentile(0.99) < 185,
-      `seed ${seed}: p99 link ${percentile(0.99).toFixed(1)} too long`,
-    );
-    const maxLink = sortedLinks[sortedLinks.length - 1];
-    assert.ok(
-      maxLink <= 420,
-      `seed ${seed}: longest hop ${maxLink.toFixed(0)} units is not a local bridge`,
-    );
-    const bridgeHops = links.filter((length) => length > 250).length;
-    assert.ok(
-      bridgeHops <= 4,
-      `seed ${seed}: ${bridgeHops} hops longer than 250 units`,
-    );
-    const shareWithin150 =
-      links.filter((length) => length <= 150).length / links.length;
-    assert.ok(
-      shareWithin150 >= 0.98,
-      `seed ${seed}: only ${(shareWithin150 * 100).toFixed(1)}% of links within 150 units`,
-    );
-    // A clean thread does not cross itself into a web.
-    assert.equal(
-      pathCrossings(stars, chain),
-      0,
-      `seed ${seed}: chain links cross each other`,
-    );
-
-    // 100 random consecutive links should look local, not like galaxy jumps.
-    const random = seededRandom(seed);
-    const sampled: number[] = [];
-    for (let s = 0; s < 100; s++) {
-      const i = 2 + Math.floor(random() * (links.length - 4));
-      sampled.push(links[i]);
-    }
-    const sortedSample = [...sampled].sort((a, b) => a - b);
-    assert.ok(
-      sortedSample[50] < 40,
-      `seed ${seed}: sampled median link ${sortedSample[50].toFixed(1)} too long`,
-    );
-    assert.ok(
-      sampled.filter((length) => length <= 150).length >= 90,
-      `seed ${seed}: too few sampled links within 150 units`,
-    );
-    assert.ok(
-      Math.max(...sampled) <= 450,
-      `seed ${seed}: absurd jump of ${Math.max(...sampled).toFixed(0)} units`,
-    );
+    const { stars, starCount: n } = plan;
 
     // No pockets: sampled stars have close neighbours at a healthy median.
     const nnRandom = seededRandom(seed ^ 0x5bd1e995);
@@ -653,15 +740,19 @@ test("chain links are local, untangled and the chain spans the whole galaxy", ()
     for (const count of quadrants)
       assert.ok(count / n >= 0.1, `seed ${seed}: quadrant has only ${count}/${n} stars`);
 
-    // The chain thread itself touches inner, middle and outer galaxy and every quadrant.
-    const chainSample = chain.filter((_, position) => position % 25 === 0);
-    const sampleRadii = chainSample.map((index) =>
-      Math.hypot(stars[index].x, stars[index].y),
-    );
-    assert.ok(Math.min(...sampleRadii) < 300, `seed ${seed}: chain never nears the core`);
-    assert.ok(Math.max(...sampleRadii) > 650, `seed ${seed}: chain never reaches the rim`);
-    const sampleQuadrants = new Set(chainSample.map((index) => quadrantOf(stars[index])));
-    assert.equal(sampleQuadrants.size, 4, `seed ${seed}: chain misses a quadrant`);
+    // The lane web touches every star, core, rim and all four quadrants.
+    const endpoints = new Set<number>();
+    for (const lane of plan.lanes) {
+      endpoints.add(lane.a);
+      endpoints.add(lane.b);
+    }
+    assert.equal(endpoints.size, n, `seed ${seed}: some stars have no lanes`);
+    const endpointStars = [...endpoints].map((index) => stars[index]);
+    const radii = endpointStars.map((star) => Math.hypot(star.x, star.y));
+    assert.ok(Math.min(...radii) < 300, `seed ${seed}: web never nears the core`);
+    assert.ok(Math.max(...radii) > 650, `seed ${seed}: web never reaches the rim`);
+    const endpointQuadrants = new Set(endpointStars.map((star) => quadrantOf(star)));
+    assert.equal(endpointQuadrants.size, 4, `seed ${seed}: web misses a quadrant`);
   }
 });
 
@@ -762,6 +853,348 @@ test("fully random every time: many seeds give distinct layouts, orientations an
   assert.ok(spread > 1.2, `core orientation barely varies across seeds (${spread.toFixed(2)} rad)`);
 });
 
+// ---------------------------------------------------------------------------
+// Homes
+// ---------------------------------------------------------------------------
+
+test("homes: ten well-spread web stars with reserved names; Sol is Terran", () => {
+  const reserved = new Set(RESERVED_HOME_NAMES);
+  for (const seed of [7, 42, 2026, 1000, 555555, 31337]) {
+    const plan = generateChainGalaxy(seed);
+    const n = plan.starCount;
+    assert.equal(plan.homes.length, 10);
+    assert.deepEqual(
+      plan.homes.map((home) => home.factionSlot),
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    );
+    assert.deepEqual(
+      plan.homes.map((home) => home.name),
+      RESERVED_HOME_NAMES,
+    );
+    // Nine alien slots + Terran slot 0.
+    assert.equal(startingAlienSpecies().length, 9);
+
+    assert.equal(new Set(plan.homes.map((home) => home.starIndex)).size, 10);
+    assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 10);
+    const homeIndices = plan.homes.map((home) => home.starIndex);
+    const homeIndexSet = new Set(homeIndices);
+
+    // Graph-aware spread: homes are well separated by hyperlane hops.
+    const adjacency = adjacencyFromLanes(n, plan.lanes);
+    let minHops = Infinity;
+    for (const start of homeIndices) {
+      const hops = bfsHops(adjacency, start);
+      for (const other of homeIndices) {
+        if (other === start) continue;
+        assert.ok(hops[other] >= 0, `seed ${seed}: home unreachable from home`);
+        minHops = Math.min(minHops, hops[other]);
+      }
+    }
+    assert.ok(
+      minHops >= 4,
+      `seed ${seed}: homes only ${minHops} hops apart`,
+    );
+
+    // Spatial spread across the galaxy radius and quadrants.
+    const radii = homeIndices.map((index) =>
+      Math.hypot(plan.stars[index].x, plan.stars[index].y),
+    );
+    const minRadius = Math.min(...radii);
+    const maxRadius = Math.max(...radii);
+    assert.ok(
+      maxRadius >= 500,
+      `seed ${seed}: homes never reach the outer galaxy (max radius ${maxRadius.toFixed(0)})`,
+    );
+    assert.ok(
+      minRadius <= 650,
+      `seed ${seed}: homes all hug the rim (min radius ${minRadius.toFixed(0)})`,
+    );
+    assert.ok(
+      maxRadius - minRadius >= 250,
+      `seed ${seed}: home radii barely spread (${minRadius.toFixed(0)}..${maxRadius.toFixed(0)})`,
+    );
+    const homeQuadrants = new Set(
+      homeIndices.map((index) => quadrantOf(plan.stars[index])),
+    );
+    assert.ok(
+      homeQuadrants.size >= 3,
+      `seed ${seed}: homes cover only ${homeQuadrants.size} quadrants`,
+    );
+
+    const sol = plan.homes[0];
+    assert.equal(sol.name, "Sol");
+    assert.equal(sol.starId, "sol");
+    assert.equal(plan.stars[sol.starIndex].id, "sol");
+    assert.equal(plan.stars[sol.starIndex].name, "Sol");
+    assert.equal(plan.stars.filter((star) => star.name === "Sol").length, 1);
+    assert.ok(
+      !plan.stars.some((star) => star.id === `star-${sol.starIndex}`),
+      "Sol's original star-<n> id should be freed",
+    );
+
+    for (const home of plan.homes) {
+      const star = plan.stars[home.starIndex];
+      assert.ok(star, `home star index ${home.starIndex} out of range`);
+      assert.ok(home.starIndex >= 0 && home.starIndex < n);
+      assert.equal(home.starId, star.id);
+      assert.equal(home.name, star.name);
+      assert.ok(star.habitability >= 0.8 && star.habitability <= 0.9);
+      assert.ok(star.planets >= 4 && star.planets <= 10);
+      assert.ok(star.richness >= 1 && star.richness <= 1.85);
+    }
+    // Reserved names belong only to home stars and never repeat elsewhere.
+    const reservedStars = plan.stars.filter((star) => reserved.has(star.name));
+    assert.equal(reservedStars.length, 10);
+    for (let i = 0; i < plan.stars.length; i++) {
+      if (!homeIndexSet.has(i)) assert.ok(!reserved.has(plan.stars[i].name));
+    }
+  }
+});
+
+test("home slots are shuffled and Terran lands at varied spots across the web", () => {
+  const solQuadrants = new Set<number>();
+  const solStars = new Set<number>();
+  const solRadii: number[] = [];
+  const homeOrders = new Set<string>();
+  for (let k = 0; k < 25; k++) {
+    const seed = 1000 + k * 7919;
+    const plan = generateChainGalaxy(seed);
+    const sol = plan.homes[0];
+    const solStar = plan.stars[sol.starIndex];
+    solQuadrants.add(quadrantOf(solStar));
+    solStars.add(sol.starIndex);
+    solRadii.push(Math.hypot(solStar.x, solStar.y));
+    const slotByStarOrder = [...plan.homes]
+      .sort((a, b) => a.starIndex - b.starIndex)
+      .map((home) => home.factionSlot)
+      .join(",");
+    homeOrders.add(slotByStarOrder);
+  }
+  assert.ok(
+    solQuadrants.size >= 3,
+    `expected Terran to roam the galaxy, saw only quadrants ${[...solQuadrants].sort()}`,
+  );
+  const radiusSpread = Math.max(...solRadii) - Math.min(...solRadii);
+  assert.ok(
+    radiusSpread > 300,
+    `Terran radius barely moved: ${Math.min(...solRadii).toFixed(0)}..${Math.max(...solRadii).toFixed(0)}`,
+  );
+  assert.ok(
+    solStars.size >= 20,
+    `expected Terran to land on different stars, saw ${solStars.size} of 25`,
+  );
+  assert.ok(
+    homeOrders.size >= 20,
+    `expected shuffled faction assignments, got ${homeOrders.size} of 25`,
+  );
+  assert.ok(!homeOrders.has("0,1,2,3,4,5,6,7,8,9"));
+});
+
+// ---------------------------------------------------------------------------
+// Hyperlane web: full galaxies
+// ---------------------------------------------------------------------------
+
+test("galaxy lanes match buildHyperlaneWeb on final stars and are id-independent", () => {
+  for (const seed of [7, 424242, 12345, 999]) {
+    const plan = generateChainGalaxy(seed);
+    assert.ok(plan.lanes.length > 0);
+    assert.deepEqual(plan.lanes, buildHyperlaneWeb(plan.stars));
+    // Renaming every star (including Sol) must not change lane topology.
+    const renamed = plan.stars.map((star, index) => ({
+      ...star,
+      id: `renamed-${index}`,
+      name: `Renamed ${index}`,
+    }));
+    assert.deepEqual(
+      buildHyperlaneWeb(renamed).map(({ a, b }) => ({ a, b })),
+      plan.lanes.map(({ a, b }) => ({ a, b })),
+    );
+    // Attribute/home boosts do not move stars or alter the web.
+    const mutated = plan.stars.map((star) => ({ ...star }));
+    const solStar = mutated[plan.homes[0].starIndex];
+    solStar.name = "Not Sol";
+    solStar.habitability = 0.1;
+    assert.deepEqual(buildHyperlaneWeb(mutated), plan.lanes);
+  }
+});
+
+test("full galaxies form connected sparse planar webs with branches and loops", (t) => {
+  for (const seed of [7, 424242, 12345, 999]) {
+    const plan = generateChainGalaxy(seed);
+    const { stars, lanes, starCount: n } = plan;
+    assertValidWeb(n, stars, lanes, `seed ${seed}`);
+    assertWebConnected(n, lanes, `seed ${seed}`);
+
+    const degree = degreeCounts(n, lanes);
+    let minDegree = Infinity;
+    let maxDegree = 0;
+    let branchNodes = 0;
+    let leaves = 0;
+    for (let i = 0; i < n; i++) {
+      minDegree = Math.min(minDegree, degree[i]);
+      maxDegree = Math.max(maxDegree, degree[i]);
+      if (degree[i] >= 3) branchNodes++;
+      if (degree[i] === 1) leaves++;
+    }
+    const edgeRatio = lanes.length / n;
+    const averageDegree = (2 * lanes.length) / n;
+    const cycles = lanes.length - n + 1;
+    assert.ok(
+      edgeRatio >= 1.35 && edgeRatio <= 1.45,
+      `seed ${seed}: edge ratio ${edgeRatio.toFixed(3)} outside 1.35..1.45`,
+    );
+    assert.ok(
+      averageDegree >= 2.6 && averageDegree <= 3.0,
+      `seed ${seed}: average degree ${averageDegree.toFixed(3)} outside 2.6..3.0`,
+    );
+    assert.ok(minDegree >= 1, `seed ${seed}: isolated star`);
+    assert.ok(maxDegree <= 5, `seed ${seed}: degree ${maxDegree} exceeds cap 5`);
+    assert.ok(
+      branchNodes / n >= 0.25,
+      `seed ${seed}: only ${(100 * branchNodes / n).toFixed(1)}% branch nodes (degree >= 3)`,
+    );
+    assert.ok(
+      cycles >= 0.25 * n,
+      `seed ${seed}: only ${cycles} loops (${(cycles / n).toFixed(2)}N)`,
+    );
+    assert.ok(
+      leaves >= 1 && leaves / n <= 0.35,
+      `seed ${seed}: ${leaves} leaves (${(100 * leaves / n).toFixed(1)}%)`,
+    );
+
+    // Planarity: a subset of the Delaunay triangulation has no crossings.
+    assert.equal(
+      webCrossings(stars, lanes),
+      0,
+      `seed ${seed}: hyperlanes cross`,
+    );
+
+    // Locality: most lanes are short local hops in light-years.
+    const lengths = lanes.map((lane) => lane.distanceLY).sort((a, b) => a - b);
+    const percentile = (p: number) =>
+      lengths[Math.min(lengths.length - 1, Math.floor(lengths.length * p))];
+    const medianLY = percentile(0.5);
+    const p90LY = percentile(0.9);
+    const p95LY = percentile(0.95);
+    const p99LY = percentile(0.99);
+    const maxLY = lengths[lengths.length - 1];
+    assert.ok(
+      medianLY < GALAXY_RADIUS * LIGHT_YEARS_PER_UNIT * 0.02,
+      `seed ${seed}: median lane ${medianLY.toFixed(0)} ly is not local`,
+    );
+    assert.ok(p90LY < 2200, `seed ${seed}: p90 lane ${p90LY.toFixed(0)} ly too long`);
+    assert.ok(p95LY < 3000, `seed ${seed}: p95 lane ${p95LY.toFixed(0)} ly too long`);
+    assert.ok(p99LY < 7500, `seed ${seed}: p99 lane ${p99LY.toFixed(0)} ly too long`);
+    assert.ok(maxLY < 20000, `seed ${seed}: tangle lane ${maxLY.toFixed(0)} ly too long`);
+
+    // Nearest-neighbour locality: each star links to a close neighbour.
+    const laneKeys = new Set(lanes.map((lane) => lane.a * n + lane.b));
+    const laneKey = (i: number, j: number) =>
+      Math.min(i, j) * n + Math.max(i, j);
+    let topThreeLinked = 0;
+    let nearestLinked = 0;
+    for (let i = 0; i < n; i++) {
+      let best1 = -1;
+      let best2 = -1;
+      let best3 = -1;
+      let d1 = Infinity;
+      let d2 = Infinity;
+      let d3 = Infinity;
+      const xi = stars[i].x;
+      const yi = stars[i].y;
+      for (let j = 0; j < n; j++) {
+        if (j === i) continue;
+        const dx = xi - stars[j].x;
+        const dy = yi - stars[j].y;
+        const squared = dx * dx + dy * dy;
+        if (
+          squared < d1 ||
+          (squared === d1 && (best1 < 0 || j < best1))
+        ) {
+          best3 = best2;
+          d3 = d2;
+          best2 = best1;
+          d2 = d1;
+          best1 = j;
+          d1 = squared;
+        } else if (
+          squared < d2 ||
+          (squared === d2 && (best2 < 0 || j < best2))
+        ) {
+          best3 = best2;
+          d3 = d2;
+          best2 = j;
+          d2 = squared;
+        } else if (
+          squared < d3 ||
+          (squared === d3 && (best3 < 0 || j < best3))
+        ) {
+          best3 = j;
+          d3 = squared;
+        }
+      }
+      if (laneKeys.has(laneKey(i, best1))) nearestLinked++;
+      if (
+        laneKeys.has(laneKey(i, best1)) ||
+        (best2 >= 0 && laneKeys.has(laneKey(i, best2))) ||
+        (best3 >= 0 && laneKeys.has(laneKey(i, best3)))
+      )
+        topThreeLinked++;
+    }
+    assert.ok(
+      nearestLinked / n >= 0.9,
+      `seed ${seed}: only ${(100 * nearestLinked / n).toFixed(1)}% of stars link to their nearest neighbour`,
+    );
+    assert.ok(
+      topThreeLinked / n >= 0.95,
+      `seed ${seed}: only ${(100 * topThreeLinked / n).toFixed(1)}% of stars link to a top-3 neighbour`,
+    );
+
+    // The web always contains a Euclidean MST (MST weight equals the full
+    // complete-graph MST weight, so the cheapest bridges cannot be missing).
+    const fullMst = completeMstWeight(stars);
+    const webMst = webMstWeight(stars, lanes);
+    assert.ok(
+      Math.abs(webMst - fullMst) <= 1e-6 * Math.max(1, fullMst),
+      `seed ${seed}: web MST weight ${webMst.toFixed(3)} != complete MST ${fullMst.toFixed(3)}`,
+    );
+
+    t.diagnostic(
+      `seed ${seed}: N=${n} lanes=${lanes.length} (${edgeRatio.toFixed(3)}N) avgDeg=${averageDegree.toFixed(2)} deg[min=${minDegree},max=${maxDegree}] branches=${(100 * branchNodes / n).toFixed(1)}% cycles=${cycles} median=${medianLY.toFixed(0)}ly p95=${p95LY.toFixed(0)}ly max=${maxLY.toFixed(0)}ly NN=${(100 * nearestLinked / n).toFixed(0)}%`,
+    );
+  }
+});
+
+test("hopDistancesFrom walks the generated lane graph (BFS, cached)", () => {
+  const plan = generateChainGalaxy(7);
+  const neighbors = new Map<string, Array<{ to: string }>>();
+  for (const star of plan.stars) neighbors.set(star.id, []);
+  for (const lane of plan.lanes) {
+    const a = plan.stars[lane.a].id;
+    const b = plan.stars[lane.b].id;
+    neighbors.get(a)!.push({ to: b });
+    neighbors.get(b)!.push({ to: a });
+  }
+  const graph = { neighbors };
+  const solHops = hopDistancesFrom(graph, "sol");
+  assert.equal(solHops.size, plan.starCount);
+  assert.equal(solHops.get("sol"), 0);
+  for (const lane of plan.lanes) {
+    const a = plan.stars[lane.a].id;
+    const b = plan.stars[lane.b].id;
+    assert.ok(
+      Math.abs((solHops.get(a) ?? Infinity) - (solHops.get(b) ?? Infinity)) <= 1,
+      "adjacent stars must differ by at most one hop",
+    );
+  }
+  // Cached: repeated calls return the same map instance.
+  assert.equal(hopDistancesFrom(graph, "sol"), solHops);
+  const home = plan.homes[3].starId;
+  const homeHops = hopDistancesFrom(graph, home);
+  assert.equal(homeHops.get(home), 0);
+  assert.ok((homeHops.get("sol") ?? Infinity) >= 4);
+});
+
 test("generation stays fast for 1000-1400 stars", (t) => {
   const seeds = [7, 42, 1000, 2026, 500, 123456, 777777, 31337];
   const timings: number[] = [];
@@ -771,15 +1204,101 @@ test("generation stays fast for 1000-1400 stars", (t) => {
     timings.push(performance.now() - start);
   }
   const average = timings.reduce((sum, value) => sum + value, 0) / timings.length;
+  const plan = generateChainGalaxy(7);
+  const webTimings: number[] = [];
+  for (let k = 0; k < 3; k++) {
+    const start = performance.now();
+    buildHyperlaneWeb(plan.stars);
+    webTimings.push(performance.now() - start);
+  }
+  const webAverage =
+    webTimings.reduce((sum, value) => sum + value, 0) / webTimings.length;
   t.diagnostic(
-    `generateChainGalaxy timings (ms): ${timings.map((value) => value.toFixed(1)).join(", ")}; avg ${average.toFixed(1)}`,
+    `generateChainGalaxy timings (ms): ${timings.map((value) => value.toFixed(1)).join(", ")}; avg ${average.toFixed(1)}; buildHyperlaneWeb avg ${webAverage.toFixed(1)}ms`,
   );
-  assert.ok(average < 400, `average generation time ${average.toFixed(1)}ms exceeds 400ms`);
-  assert.ok(Math.max(...timings) < 2000);
+  // Generous sanity ceilings (typical: galaxy ~15ms, web ~10ms) so CI noise
+  // cannot fail the suite while a pathological slowdown still trips it.
+  assert.ok(average < 1500, `average generation time ${average.toFixed(1)}ms exceeds 1500ms`);
+  assert.ok(Math.max(...timings) < 4000);
+  assert.ok(webAverage < 1500, `average web build time ${webAverage.toFixed(1)}ms exceeds 1500ms`);
 });
 
 // ---------------------------------------------------------------------------
-// buildNearestNeighborChain
+// buildHyperlaneWeb unit fixtures
+// ---------------------------------------------------------------------------
+
+test("buildHyperlaneWeb handles empty, single, pair, triangle and collinear inputs", () => {
+  assert.deepEqual(buildHyperlaneWeb([]), []);
+  assert.deepEqual(buildHyperlaneWeb([{ x: 5, y: -2 }]), []);
+  assert.deepEqual(buildHyperlaneWeb([{ x: 0, y: 0 }, { x: 3, y: 4 }]), [
+    { a: 0, b: 1, distanceLY: 5 * LIGHT_YEARS_PER_UNIT },
+  ]);
+
+  const triangle: ChainPoint[] = [
+    { x: 0, y: 0 },
+    { x: 4, y: 0 },
+    { x: 0, y: 3 },
+  ];
+  const triangleLanes = assertFixtureProperties(triangle, "triangle");
+  assert.equal(triangleLanes.length, 3);
+
+  // Degenerate all-collinear cloud still yields a connected non-crossing web.
+  const collinear: ChainPoint[] = Array.from({ length: 12 }, (_, i) => ({
+    x: i * 5,
+    y: 2,
+  }));
+  const collinearLanes = assertFixtureProperties(collinear, "collinear");
+  assert.equal(collinearLanes.length, 11);
+});
+
+test("buildHyperlaneWeb fixture: 6x6 grid is connected, planar, capped and deterministic", () => {
+  const grid: ChainPoint[] = [];
+  for (let ix = 0; ix < 6; ix++)
+    for (let iy = 0; iy < 6; iy++) grid.push({ x: ix * 10, y: iy * 10 });
+  const lanes = assertFixtureProperties(grid, "grid");
+  const n = grid.length;
+  assert.ok(lanes.length / n >= 1.35 && lanes.length / n <= 1.45);
+  const degree = degreeCounts(n, lanes);
+  assert.ok(Math.max(...degree) <= 5);
+});
+
+test("buildHyperlaneWeb fixture: clustered points connect across gaps without crossings", () => {
+  const random = seededRandom(24680);
+  const clusters: ChainPoint[] = [];
+  const centers = [
+    { x: 0, y: 0 },
+    { x: 300, y: 0 },
+    { x: 0, y: 200 },
+    { x: 300, y: 200 },
+  ];
+  for (const center of centers) {
+    for (let k = 0; k < 12; k++) {
+      clusters.push({
+        x: center.x + random() * 40,
+        y: center.y + random() * 40,
+      });
+    }
+  }
+  const lanes = assertFixtureProperties(clusters, "clusters");
+  const n = clusters.length;
+  assert.ok(lanes.length / n >= 1.35 && lanes.length / n <= 1.45);
+});
+
+test("buildHyperlaneWeb fixture: 100 random points contain an MST, no crossings, degree cap", () => {
+  const random = seededRandom(13579);
+  const points: ChainPoint[] = [];
+  for (let k = 0; k < 100; k++)
+    points.push({ x: random() * 500, y: random() * 500 });
+  const lanes = assertFixtureProperties(points, "random100");
+  const n = points.length;
+  assert.equal(lanes.length, Math.round(1.38 * n));
+  const degree = degreeCounts(n, lanes);
+  assert.ok(Math.max(...degree) <= 5);
+  assert.equal(new Set(lanes.map((lane) => `${lane.a}-${lane.b}`)).size, lanes.length);
+});
+
+// ---------------------------------------------------------------------------
+// buildNearestNeighborChain (kept helper; no longer defines the galaxy)
 // ---------------------------------------------------------------------------
 
 test("buildNearestNeighborChain handles empty, single and pair inputs", () => {
