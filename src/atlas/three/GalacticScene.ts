@@ -27,7 +27,11 @@ import type { ChartLayer, GalaxyBand } from "../types";
 import { GalacticCatalog } from "./GalacticCatalog";
 import { galacticHaze } from "./galacticHaze";
 import { crossingPosition, starPosition } from "./galacticGeometry";
-import { chartSpans } from "./cameras";
+import {
+  chainBandThresholds,
+  chartBandThresholds,
+  chartSpans,
+} from "./cameras";
 
 let fullField: StellarField | undefined;
 const palette = pigments.map(([r, g, b]) =>
@@ -244,8 +248,13 @@ export class GalacticScene {
     const rise = Math.abs(frame.camera.position.y - frame.center.y);
     const vertical =
       rise / Math.max(1, frame.camera.position.distanceTo(frame.center));
-    const exposure =
-      (0.24 + 0.51 * vertical) * (frame.layer === "logistics" ? 0.54 : 1);
+    const logisticsScale =
+      frame.layer === "logistics"
+        ? frame.sim.galaxy === "chain"
+          ? 1.05
+          : 0.54
+        : 1;
+    const exposure = (0.24 + 0.51 * vertical) * logisticsScale;
     this.field.object.visible = this.haze.object.visible = visibility > 0;
     this.field.setPixelRatio(frame.density);
     this.field.object.material.uniforms.opacity.value = visibility * exposure;
@@ -548,8 +557,12 @@ export class GalacticScene {
     // Pad and contrast grow modestly toward galaxy span (above the galaxy
     // band threshold) so fronts read against the whole disk, while sector
     // and neighbourhood zooms keep the thinner original treatment.
+    const galaxyFloor =
+      frame.sim.galaxy === "chain"
+        ? chainBandThresholds.galaxy
+        : chartBandThresholds.galaxy;
     const galaxyZoom = clamp(
-      (frame.span - 14000) / (chartSpans.galaxy - 14000),
+      (frame.span - galaxyFloor) / (chartSpans.galaxy - galaxyFloor),
       0,
       1,
     );
@@ -903,11 +916,18 @@ export class GalacticScene {
       const color =
         frame.layer === "resources" ? "#e2be86" : (faction?.color ?? tint);
       const wideStarSize = this.chain && wide ? (owned ? 7 : 5.4) : wide ? 5 : 8;
+      const starAlpha = beacon
+        ? 0.75
+        : this.chain && wide
+          ? frame.layer === "logistics"
+            ? 1
+            : 0.95
+          : 0.87;
       this.markers.add(
         position,
         this.ink(tint),
         selected ? 26 : beacon ? 16 : wideStarSize,
-        beacon ? 0.75 : this.chain && wide ? 0.95 : 0.87,
+        starAlpha,
       );
       if (beacon) {
         const size =

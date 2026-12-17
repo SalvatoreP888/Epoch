@@ -4,8 +4,24 @@ import type { AtlasLevel, GalaxyBand, Point } from "../types";
 import { clamp } from "./rendering";
 
 export const chartSpans = { galaxy: 116000, sector: 2800, neighborhood: 30 };
-export function bandForSpan(span: number): GalaxyBand {
-  return span > 14000 ? "galaxy" : span > 125 ? "sector" : "neighborhood";
+/** Chain galaxies spread ~1400 real stars across the disk, so closer bands stay wide. */
+export const chainChartSpans = {
+  galaxy: 116000,
+  sector: 14000,
+  neighborhood: 4200,
+};
+export const chartBandThresholds = { galaxy: 14000, sector: 125 };
+export const chainBandThresholds = { galaxy: 45000, sector: 8000 };
+export function chartSpansFor(chain: boolean) {
+  return chain ? chainChartSpans : chartSpans;
+}
+export function bandForSpan(span: number, chain = false): GalaxyBand {
+  const thresholds = chain ? chainBandThresholds : chartBandThresholds;
+  return span > thresholds.galaxy
+    ? "galaxy"
+    : span > thresholds.sector
+      ? "sector"
+      : "neighborhood";
 }
 const fov = 44;
 const vertical = 2 * Math.tan(THREE.MathUtils.degToRad(fov / 2));

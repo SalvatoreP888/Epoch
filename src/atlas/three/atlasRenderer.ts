@@ -13,7 +13,12 @@ import { defaultChartInclination } from "../types";
 import { GalacticScene } from "./GalacticScene";
 import { SystemScene, WorldScene } from "./PlanetScenes";
 import { VesselScene } from "./VesselScene";
-import { ChartCamera, OrbitCamera, bandForSpan, chartSpans } from "./cameras";
+import {
+  ChartCamera,
+  OrbitCamera,
+  bandForSpan,
+  chartSpansFor,
+} from "./cameras";
 import { clamp, disposeScene, spaceBackdrop, type Contact } from "./rendering";
 
 interface NavigationCommand {
@@ -250,6 +255,7 @@ export function mountAtlas(
     starId = initial.starId,
     worldIndex = initial.worldIndex;
   let sim = props().simulation;
+  const chartSpans = () => chartSpansFor(sim.galaxy === "chain");
   let galaxy: GalacticScene | undefined,
     system: SystemScene | undefined,
     world: WorldScene | undefined,
@@ -285,7 +291,7 @@ export function mountAtlas(
     initial.center ??
     (initial.galaxyBand !== "galaxy" ? focusStar() : undefined);
   chart.moveTo(
-    initial.spanLY ?? chartSpans[initial.galaxyBand ?? "galaxy"],
+    initial.spanLY ?? chartSpans()[initial.galaxyBand ?? "galaxy"],
     location,
     true,
   );
@@ -384,7 +390,7 @@ export function mountAtlas(
     const gain = reduceMotion.matches;
     if (next === "galaxy")
       chart.moveTo(
-        chartSpans.neighborhood,
+        chartSpans().neighborhood,
         nextStar,
         before !== "galaxy" || gain,
       );
@@ -400,7 +406,7 @@ export function mountAtlas(
       starId = sim.stars[0].id;
       worldIndex = 2;
       chart.yaw = 0;
-      chart.moveTo(chartSpans.galaxy, undefined, true);
+      chart.moveTo(chartSpans().galaxy, undefined, true);
       resetScenes();
     }
     const command = p.navCommand;
@@ -420,7 +426,7 @@ export function mountAtlas(
           command.point ??
           (band === "galaxy" && !command.starId ? undefined : focusStar());
         chart.moveTo(
-          chartSpans[band],
+          chartSpans()[band],
           center,
           old !== level || reduceMotion.matches,
         );
@@ -725,7 +731,7 @@ export function mountAtlas(
         level = "galaxy";
         chart.yaw = 0;
         p.onInclination(defaultChartInclination);
-        chart.moveTo(chartSpans.galaxy, undefined, reduceMotion.matches);
+        chart.moveTo(chartSpans().galaxy, undefined, reduceMotion.matches);
       }
     } else if (!p.shipViewId && /^[1-5]$/.test(event.key)) {
       event.preventDefault();
@@ -738,7 +744,7 @@ export function mountAtlas(
         starId = p.selectedId;
         const band = (["galaxy", "sector", "neighborhood"] as const)[scale - 1];
         chart.moveTo(
-          chartSpans[band],
+          chartSpans()[band],
           band === "galaxy" ? undefined : focusStar(),
           old !== level || reduceMotion.matches,
         );
@@ -876,11 +882,12 @@ export function mountAtlas(
       }
       if (level === "world" && (!selectedWorld || star.destroyed))
         level = "system";
-      let band = bandForSpan(chart.span);
+      const chain = sim.galaxy === "chain";
+      let band = bandForSpan(chart.span, chain);
       if (level === "galaxy") {
         if (!galaxy) galaxy = new GalacticScene(sim);
         camera = chart.update(aspect, p.inclination, gain);
-        band = bandForSpan(chart.span);
+        band = bandForSpan(chart.span, chain);
         contacts = galaxy.update({
           sim,
           center: chart.center,
