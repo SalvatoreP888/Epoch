@@ -1,12 +1,19 @@
 /**
  * Chain-galaxy generation contract.
  *
- * A fresh EPOCH galaxy is a real spiral distribution of stars joined by ONE
- * connected nearest-neighbour hyperlane chain: every star has at most two
- * chain links (one incoming, one outgoing) and every star is reachable by
- * hopping from star to star along that single route.
+ * A fresh EPOCH galaxy is a real spiral distribution of stars joined by a
+ * deterministic, planar, sparse Stellaris-style hyperlane web: a Delaunay
+ * triangulation supplies non-crossing local candidate lanes, its Euclidean
+ * minimum spanning tree guarantees one connected network, and the shortest
+ * remaining candidate lanes are added up to ~1.38 lanes per star with a
+ * degree cap so the map has branches, junctions, loops and chokepoints.
  */
-import { diskArmPoint, diskPoint, morphology } from "./galacticSpace";
+import {
+  diskArmPoint,
+  diskPoint,
+  LIGHT_YEARS_PER_UNIT,
+  morphology,
+} from "./galacticSpace";
 
 export const CHAIN_GALAXY_MIN_STARS = 1000;
 export const CHAIN_GALAXY_MAX_STARS = 1400;
@@ -42,8 +49,8 @@ export interface ChainGalaxyPlan {
   starCount: number;
   stars: ChainStarSeed[];
   homes: ChainHomeSlot[];
-  /** Legacy chain order kept until the Stellaris-web generator replaces this module. */
-  chain: number[];
+  /** Planar hyperlane web over `stars` (input indices; a < b; sorted by a, b). */
+  lanes: HyperlaneLink[];
 }
 
 /** One hyperlane edge between two points (indices into the input array). */
@@ -53,69 +60,380 @@ export interface HyperlaneLink {
   distanceLY: number;
 }
 
+/** Lanes per star in the web (average degree = 2 * factor = 2.76). */
+const WEB_TARGET_FACTOR = 1.38;
+/** Maximum lanes incident to any star (MST bridges are always kept). */
+const WEB_MAX_DEGREE = 5;
+/** Relative tolerance for the in-circle predicate (cocircular = outside). */
+const INCIRCLE_EPSILON = 1e-12;
+
+interface WeightedEdge {
+  a: number;
+  b: number;
+  len2: number;
+}
+
 /**
- * Stellaris-style hyperlane web contract: a sparse, connected, deterministic
- * network of lanes between nearby stars. The generator workstream replaces
- * this placeholder with a Delaunay-based planar web; travel/render/UI import
- * this single function so topology lives in one place.
+ * True when point p lies strictly inside the circumcircle of the CCW triangle
+ * (a, b, c), using a relative tolerance so cocircular points count as outside.
+ */
+function pointInsideCircumcircle(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  px: number,
+  py: number,
+): boolean {
+  const adx = ax - px;
+  const ady = ay - py;
+  const bdx = bx - px;
+  const bdy = by - py;
+  const cdx = cx - px;
+  const cdy = cy - py;
+  const abdet = adx * bdy - bdx * ady;
+  const bcdet = bdx * cdy - cdx * bdy;
+  const cadet = cdx * ady - adx * cdy;
+  const alift = adx * adx + ady * ady;
+  const blift = bdx * bdx + bdy * bdy;
+  const clift = cdx * cdx + cdy * cdy;
+  const det = alift * bcdet + blift * cadet + clift * abdet;
+  const permanent =
+    alift * (Math.abs(bdx * cdy) + Math.abs(cdx * bdy)) +
+    blift * (Math.abs(cdx * ady) + Math.abs(adx * cdy)) +
+    clift * (Math.abs(adx * bdy) + Math.abs(bdx * ady));
+  return det > INCIRCLE_EPSILON * permanent;
+}
+
+/**
+ * Deterministic Bowyer-Watson Delaunay triangulation returning unique
+ * undirected edge pairs over the input indices. Points must be finite and
+ * distinct for a non-degenerate triangulation; duplicate or collinear inputs
+ * simply contribute fewer real triangles and are repaired by the MST fallback.
+ */
+function delaunayEdges(
+  xs: Float64Array,
+  ys: Float64Array,
+): Array<[number, number]> {
+  const n = xs.length;
+  if (n < 2) return [];
+  if (n === 2) return [[0, 1]];
+  let minX = xs[0];
+  let maxX = xs[0];
+  let minY = ys[0];
+  let maxY = ys[0];
+  for (let i = 1; i < n; i++) {
+    const x = xs[i];
+    const y = ys[i];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const span = Math.max(maxX - minX, maxY - minY, 1);
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const r = span * 64;
+  const total = n + 3;
+  const vx = new Float64Array(total);
+  const vy = new Float64Array(total);
+  vx.set(xs);
+  vy.set(ys);
+  // Super-triangle (CCW) enclosing the bounding box by a wide margin.
+  const s0 = n;
+  const s1 = n + 1;
+  const s2 = n + 2;
+  vx[s0] = cx - 2 * r;
+  vy[s0] = cy - r;
+  vx[s1] = cx + 2 * r;
+  vy[s1] = cy - r;
+  vx[s2] = cx;
+  vy[s2] = cy + 3 * r;
+
+  const capacity = 2 * n + 16;
+  const tris = new Int32Array(capacity * 3);
+  let triCount = 1;
+  tris[0] = s0;
+  tris[1] = s1;
+  tris[2] = s2;
+  // Directed cavity boundary edges keyed by undirected edge (min*total+max).
+  const boundary = new Map<number, number>();
+
+  const toggleBoundary = (u: number, v: number): void => {
+    const lo = u < v ? u : v;
+    const hi = u < v ? v : u;
+    const key = lo * total + hi;
+    if (boundary.has(key)) boundary.delete(key);
+    else boundary.set(key, u * total + v);
+  };
+
+  for (let i = 0; i < n; i++) {
+    const px = xs[i];
+    const py = ys[i];
+    boundary.clear();
+    let badCount = 0;
+    for (let t = 0; t < triCount; ) {
+      const base = t * 3;
+      const a = tris[base];
+      const b = tris[base + 1];
+      const c = tris[base + 2];
+      if (
+        pointInsideCircumcircle(
+          vx[a],
+          vy[a],
+          vx[b],
+          vy[b],
+          vx[c],
+          vy[c],
+          px,
+          py,
+        )
+      ) {
+        toggleBoundary(a, b);
+        toggleBoundary(b, c);
+        toggleBoundary(c, a);
+        const lastBase = (triCount - 1) * 3;
+        tris[base] = tris[lastBase];
+        tris[base + 1] = tris[lastBase + 1];
+        tris[base + 2] = tris[lastBase + 2];
+        triCount--;
+        badCount++;
+      } else {
+        t++;
+      }
+    }
+    if (badCount === 0) continue;
+    for (const directed of boundary.values()) {
+      const u = Math.floor(directed / total);
+      const v = directed % total;
+      const cross =
+        (vx[v] - vx[u]) * (py - vy[u]) - (vy[v] - vy[u]) * (px - vx[u]);
+      let triBase = triCount * 3;
+      if (cross > 0) {
+        tris[triBase++] = u;
+        tris[triBase++] = v;
+        tris[triBase] = i;
+        triCount++;
+      } else if (cross < 0) {
+        tris[triBase++] = v;
+        tris[triBase++] = u;
+        tris[triBase] = i;
+        triCount++;
+      }
+      // cross === 0: degenerate sliver, skip.
+    }
+  }
+
+  const seen = new Set<number>();
+  const pairs: Array<[number, number]> = [];
+  const addPair = (u: number, v: number): void => {
+    const a = u < v ? u : v;
+    const b = u < v ? v : u;
+    const key = a * n + b;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pairs.push([a, b]);
+  };
+  for (let t = 0; t < triCount; t++) {
+    const a = tris[t * 3];
+    const b = tris[t * 3 + 1];
+    const c = tris[t * 3 + 2];
+    if (a >= n || b >= n || c >= n) continue;
+    addPair(a, b);
+    addPair(b, c);
+    addPair(c, a);
+  }
+  return pairs;
+}
+
+/** Complete-graph Prim MST fallback for degenerate triangulations only. */
+function completeMstEdges(xs: Float64Array, ys: Float64Array): WeightedEdge[] {
+  const n = xs.length;
+  const edges: WeightedEdge[] = [];
+  if (n <= 1) return edges;
+  const inTree = new Uint8Array(n);
+  const best = new Float64Array(n).fill(Infinity);
+  const from = new Int32Array(n).fill(-1);
+  inTree[0] = 1;
+  for (let j = 1; j < n; j++) {
+    const dx = xs[j] - xs[0];
+    const dy = ys[j] - ys[0];
+    best[j] = dx * dx + dy * dy;
+    from[j] = 0;
+  }
+  for (let added = 1; added < n; added++) {
+    let pick = -1;
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      if (
+        pick < 0 ||
+        best[j] < best[pick] ||
+        (best[j] === best[pick] && j < pick)
+      )
+        pick = j;
+    }
+    if (pick < 0) break;
+    inTree[pick] = 1;
+    const source = from[pick];
+    edges.push({
+      a: Math.min(source, pick),
+      b: Math.max(source, pick),
+      len2: best[pick],
+    });
+    for (let j = 0; j < n; j++) {
+      if (inTree[j]) continue;
+      const dx = xs[pick] - xs[j];
+      const dy = ys[pick] - ys[j];
+      const d2 = dx * dx + dy * dy;
+      if (d2 < best[j]) {
+        best[j] = d2;
+        from[j] = pick;
+      }
+    }
+  }
+  return edges;
+}
+
+/**
+ * Stellaris-style hyperlane web: a sparse, planar, connected, deterministic
+ * network of lanes between nearby stars.
+ *
+ *  1. Bowyer-Watson Delaunay triangulation gives non-crossing local candidate
+ *     lanes between neighbouring stars.
+ *  2. Kruskal's Euclidean MST over those candidates is always kept, so every
+ *     star is reachable in one connected network (even sparse rim stars).
+ *  3. The shortest remaining Delaunay lanes are added up to
+ *     round(WEB_TARGET_FACTOR * N) total lanes, skipping any that would push a
+ *     star above WEB_MAX_DEGREE lanes. The result is a planar subset of the
+ *     triangulation with branches, junctions, loops and a few rim leaves.
+ *
+ * Output edges use input indices with a < b, sorted by (a, b), and distanceLY
+ * = Euclidean distance * LIGHT_YEARS_PER_UNIT. Topology depends only on point
+ * coordinates and indices (never ids or object identity).
  */
 export function buildHyperlaneWeb<T extends ChainPoint>(
   points: readonly T[],
 ): HyperlaneLink[] {
   const n = points.length;
   if (n <= 1) return [];
-  const distance = (i: number, j: number) =>
-    Math.hypot(points[i].x - points[j].x, points[i].y - points[j].y) * 50;
-  const edges = new Map<string, HyperlaneLink>();
-  const addEdge = (i: number, j: number) => {
-    if (i === j) return;
-    const a = Math.min(i, j);
-    const b = Math.max(i, j);
-    const key = `${a}|${b}`;
-    if (edges.has(key)) return;
-    edges.set(key, { a, b, distanceLY: distance(a, b) });
-  };
-  // Placeholder structure: two nearest neighbours per star + Prim MST.
+  const xs = new Float64Array(n);
+  const ys = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    const nearest: Array<{ j: number; d: number }> = [];
-    for (let j = 0; j < n; j++) {
-      if (j === i) continue;
-      nearest.push({ j, d: distance(i, j) });
-    }
-    nearest.sort(
-      (x, y) =>
-        x.d - y.d ||
-        (points[x.j].id ?? `${x.j}`).localeCompare(points[y.j].id ?? `${y.j}`),
-    );
-    for (let k = 0; k < Math.min(2, nearest.length); k++) addEdge(i, nearest[k].j);
+    xs[i] = points[i].x;
+    ys[i] = points[i].y;
   }
-  const inTree = new Array<boolean>(n).fill(false);
-  const bestDist = new Array<number>(n).fill(Infinity);
-  const bestFrom = new Array<number>(n).fill(-1);
-  inTree[0] = true;
-  for (let j = 1; j < n; j++) {
-    bestDist[j] = distance(0, j);
-    bestFrom[j] = 0;
+  const edgeKey = (a: number, b: number): number => a * n + b;
+  const candidates: WeightedEdge[] = [];
+  const seen = new Set<number>();
+  for (const [u, v] of delaunayEdges(xs, ys)) {
+    const a = u < v ? u : v;
+    const b = u < v ? v : u;
+    const dx = xs[a] - xs[b];
+    const dy = ys[a] - ys[b];
+    const len2 = dx * dx + dy * dy;
+    if (!(len2 > 0)) continue;
+    const key = edgeKey(a, b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ a, b, len2 });
   }
-  for (let added = 1; added < n; added++) {
-    let pick = -1;
-    for (let j = 0; j < n; j++) {
-      if (inTree[j]) continue;
-      if (pick < 0 || bestDist[j] < bestDist[pick]) pick = j;
+  candidates.sort((x, y) => x.len2 - y.len2 || x.a - y.a || x.b - y.b);
+
+  // Kruskal Euclidean MST over the Delaunay candidates.
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  const find = (node: number): number => {
+    let root = node;
+    while (parent[root] !== root) root = parent[root];
+    let at = node;
+    while (parent[at] !== root) {
+      const next = parent[at];
+      parent[at] = root;
+      at = next;
     }
-    if (pick < 0) break;
-    inTree[pick] = true;
-    if (bestFrom[pick] >= 0) addEdge(bestFrom[pick], pick);
-    for (let j = 0; j < n; j++) {
-      if (inTree[j]) continue;
-      const d = distance(pick, j);
-      if (d < bestDist[j]) {
-        bestDist[j] = d;
-        bestFrom[j] = pick;
+    return root;
+  };
+  const mstKeys = new Set<number>();
+  const mst: WeightedEdge[] = [];
+  for (const edge of candidates) {
+    const ra = find(edge.a);
+    const rb = find(edge.b);
+    if (ra === rb) continue;
+    parent[ra] = rb;
+    mst.push(edge);
+    mstKeys.add(edgeKey(edge.a, edge.b));
+    if (mst.length === n - 1) break;
+  }
+  // Safety net for degenerate inputs (collinear / duplicate coordinates) where
+  // the triangulation cannot span every star on its own: extend the forest to
+  // a spanning tree with the cheapest complete-graph edges that join separate
+  // components (never creates a cycle).
+  if (mst.length < n - 1) {
+    const fallbackParent = new Int32Array(n);
+    for (let i = 0; i < n; i++) fallbackParent[i] = i;
+    const fallbackFind = (node: number): number => {
+      let root = node;
+      while (fallbackParent[root] !== root) root = fallbackParent[root];
+      let at = node;
+      while (fallbackParent[at] !== root) {
+        const next = fallbackParent[at];
+        fallbackParent[at] = root;
+        at = next;
       }
+      return root;
+    };
+    for (const edge of mst) {
+      const ra = fallbackFind(edge.a);
+      const rb = fallbackFind(edge.b);
+      if (ra !== rb) fallbackParent[ra] = rb;
+    }
+    const fallback = completeMstEdges(xs, ys).sort(
+      (x, y) => x.len2 - y.len2 || x.a - y.a || x.b - y.b,
+    );
+    for (const edge of fallback) {
+      if (mst.length === n - 1) break;
+      const key = edgeKey(edge.a, edge.b);
+      if (mstKeys.has(key)) continue;
+      const ra = fallbackFind(edge.a);
+      const rb = fallbackFind(edge.b);
+      if (ra === rb) continue;
+      fallbackParent[ra] = rb;
+      mstKeys.add(key);
+      mst.push(edge);
     }
   }
-  return [...edges.values()].sort((x, y) => x.a - y.a || x.b - y.b);
+
+  const chosen: WeightedEdge[] = [];
+  const degree = new Int32Array(n);
+  for (const edge of mst) {
+    chosen.push(edge);
+    degree[edge.a]++;
+    degree[edge.b]++;
+  }
+  const target = Math.max(
+    chosen.length,
+    Math.round(WEB_TARGET_FACTOR * n),
+  );
+  for (const edge of candidates) {
+    if (chosen.length >= target) break;
+    if (mstKeys.has(edgeKey(edge.a, edge.b))) continue;
+    if (
+      degree[edge.a] >= WEB_MAX_DEGREE ||
+      degree[edge.b] >= WEB_MAX_DEGREE
+    )
+      continue;
+    chosen.push(edge);
+    degree[edge.a]++;
+    degree[edge.b]++;
+  }
+  chosen.sort((x, y) => x.a - y.a || x.b - y.b);
+  return chosen.map((edge) => ({
+    a: edge.a,
+    b: edge.b,
+    distanceLY: Math.sqrt(edge.len2) * LIGHT_YEARS_PER_UNIT,
+  }));
 }
 
 const hopCache = new WeakMap<object, Map<string, Map<string, number>>>();
@@ -993,71 +1311,107 @@ class SeparationGrid {
 
 // --- Home placement ---------------------------------------------------------
 
-/**
- * Pick one interior chain position per faction slot: ten shuffled windows
- * centred at (k + 0.5) * N / 10 with bounded seeded jitter (so neighbours stay
- * at least ~0.64 windows = 0.064N >= floor(N/18) apart), each window assigned
- * to a randomly shuffled factionSlot.
- */
-function chooseHomePositions(chainLength: number, random: Random): number[] {
-  const step = chainLength / HOME_SLOTS;
-  const margin = Math.max(2, Math.floor(chainLength * 0.02));
-  const minGap = Math.max(2, Math.floor(chainLength / 18));
-  const jitter = step * 0.18;
-  const windowToSlot = Array.from({ length: HOME_SLOTS }, (_, i) => i);
-  for (let i = HOME_SLOTS - 1; i > 0; i--) {
-    const j = Math.floor(random() * (i + 1));
-    const tmp = windowToSlot[i];
-    windowToSlot[i] = windowToSlot[j];
-    windowToSlot[j] = tmp;
+/** Undirected adjacency lists for the hyperlane web over `n` stars. */
+function webAdjacency(n: number, lanes: readonly HyperlaneLink[]): number[][] {
+  const adjacency = Array.from({ length: n }, () => [] as number[]);
+  for (const lane of lanes) {
+    adjacency[lane.a].push(lane.b);
+    adjacency[lane.b].push(lane.a);
   }
-  const windows = new Array<number>(HOME_SLOTS);
-  for (let window = 0; window < HOME_SLOTS; window++) {
-    const base = (window + 0.5) * step;
-    const offset = (random() * 2 - 1) * jitter;
-    const raw = Math.round(base + offset);
-    windows[window] = Math.min(chainLength - 1 - margin, Math.max(margin, raw));
-  }
-  const positionsBySlot = new Array<number>(HOME_SLOTS);
-  for (let window = 0; window < HOME_SLOTS; window++)
-    positionsBySlot[windowToSlot[window]] = windows[window];
-  if (positionsAreSpread(positionsBySlot, chainLength, minGap))
-    return positionsBySlot;
-  // Safety net only: jittered windows are spread by construction.
-  const fallback = new Array<number>(HOME_SLOTS);
-  for (let window = 0; window < HOME_SLOTS; window++) {
-    const position = Math.round((window + 0.5) * step);
-    fallback[windowToSlot[window]] = Math.min(
-      chainLength - 1 - margin,
-      Math.max(margin, position),
-    );
-  }
-  return fallback;
+  return adjacency;
 }
 
-function positionsAreSpread(
-  positionsBySlot: readonly number[],
-  chainLength: number,
-  minGap: number,
-): boolean {
-  const sorted = [...positionsBySlot].sort((a, b) => a - b);
-  if (sorted[0] <= 0 || sorted[sorted.length - 1] >= chainLength - 1)
-    return false;
-  for (let i = 1; i < sorted.length; i++)
-    if (sorted[i] - sorted[i - 1] < minGap) return false;
-  return true;
+/** Shortest unweighted hyperlane hop distance from `start` (BFS). */
+function bfsHops(adjacency: readonly number[][], start: number): Int32Array {
+  const n = adjacency.length;
+  const hops = new Int32Array(n).fill(-1);
+  hops[start] = 0;
+  const queue = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = start;
+  while (head < tail) {
+    const current = queue[head++];
+    const next = hops[current] + 1;
+    for (const neighbor of adjacency[current]) {
+      if (hops[neighbor] !== -1) continue;
+      hops[neighbor] = next;
+      queue[tail++] = neighbor;
+    }
+  }
+  return hops;
+}
+
+/**
+ * Graph-aware farthest-point sampling across the web: start from one seeded
+ * random star, then repeatedly add the star whose minimum shortest-path hop
+ * distance to every already chosen home is largest (ties broken with the
+ * seeded stream). Homes end up spread across the whole network rather than at
+ * chain deciles.
+ */
+function chooseHomesByWebSpread(
+  adjacency: readonly number[][],
+  random: Random,
+): number[] {
+  const n = adjacency.length;
+  const chosen: number[] = [];
+  if (n === 0) return chosen;
+  const chosenFlag = new Uint8Array(n);
+  const first = Math.min(n - 1, Math.floor(random() * n));
+  chosen.push(first);
+  chosenFlag[first] = 1;
+  let minHops = bfsHops(adjacency, first);
+  while (chosen.length < HOME_SLOTS && chosen.length < n) {
+    let bestHops = -1;
+    let connected = false;
+    for (let i = 0; i < n; i++) {
+      if (chosenFlag[i]) continue;
+      if (minHops[i] > bestHops) {
+        bestHops = minHops[i];
+        connected = true;
+      }
+    }
+    if (!connected) break;
+    const tied: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (!chosenFlag[i] && minHops[i] === bestHops) tied.push(i);
+    }
+    const pick = tied[Math.min(tied.length - 1, Math.floor(random() * tied.length))];
+    chosen.push(pick);
+    chosenFlag[pick] = 1;
+    const dist = bfsHops(adjacency, pick);
+    const nextMin = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = minHops[i];
+      const b = dist[i];
+      nextMin[i] = a < 0 ? b : b >= 0 && b < a ? b : a;
+    }
+    minHops = nextMin;
+  }
+  return chosen;
+}
+
+/** Seeded Fisher-Yates shuffle in place. */
+function shuffle<T>(items: T[], random: Random): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
+  return items;
 }
 
 function applyHomes(
   baseStars: readonly ChainStarSeed[],
-  chain: readonly number[],
-  positionsBySlot: readonly number[],
+  starIndicesBySlot: readonly number[],
   random: Random,
 ): { stars: ChainStarSeed[]; homes: ChainHomeSlot[] } {
   const stars = baseStars.map((star) => ({ ...star }));
   const homes: ChainHomeSlot[] = [];
-  for (let slot = 0; slot < HOME_SLOTS; slot++) {
-    const starIndex = chain[positionsBySlot[slot]];
+  const slots = Math.min(HOME_SLOTS, starIndicesBySlot.length);
+  for (let slot = 0; slot < slots; slot++) {
+    const starIndex = starIndicesBySlot[slot];
     const star = stars[starIndex];
     const name = RESERVED_HOME_NAMES[slot];
     star.name = name;
@@ -1070,12 +1424,6 @@ function applyHomes(
   return { stars, homes };
 }
 
-function sameOrder(a: readonly number[], b: readonly number[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 // --- Galaxy generator -------------------------------------------------------
 
 /**
@@ -1086,9 +1434,10 @@ function sameOrder(a: readonly number[], b: readonly number[]): boolean {
  *  - remaining ~21-27% smooth exponential inter-arm disk via `diskPoint`.
  * Every star respects a 6.5-8 unit minimum separation (spatial hash with mild
  * deterministic relaxation under crowding), receives one of 13 local sector
- * regions, a unique name and realistic stellar attributes. The single
- * nearest-neighbour chain then hosts ten randomly shuffled, well-spaced,
- * interior home systems (slot 0 = Sol, id "sol").
+ * regions, a unique name and realistic stellar attributes. A planar sparse
+ * hyperlane web is built over those stars, and ten shuffled home systems
+ * spread across the network by graph hop distance are chosen (slot 0 = Sol,
+ * id "sol").
  */
 export function generateChainGalaxy(seed: number): ChainGalaxyPlan {
   const count = chainGalaxyStarCount(seed);
@@ -1250,28 +1599,19 @@ export function generateChainGalaxy(seed: number): ChainGalaxyPlan {
     });
   }
 
-  // Build the chain, place homes, then confirm the Sol id rename leaves the
-  // physical chain order untouched (id tie-breaks only matter on exact ties).
-  let chain = buildNearestNeighborChain(stars);
-  let finalStars = stars;
-  let finalHomes: ChainHomeSlot[] = [];
-  let finalChain = chain;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const homeRandom = seedStream(seed, 0x51ed270b + attempt * 0x9e37);
-    const positionsBySlot = chooseHomePositions(count, homeRandom);
-    const applied = applyHomes(stars, chain, positionsBySlot, homeRandom);
-    const nextChain = buildNearestNeighborChain(applied.stars);
-    finalStars = applied.stars;
-    finalHomes = applied.homes;
-    finalChain = nextChain;
-    if (sameOrder(chain, nextChain)) break;
-    chain = nextChain;
-  }
+  // Build the hyperlane web over the generated stars, then place homes spread
+  // across the network by hop distance; slot 0 (Terran) becomes Sol ("sol").
+  const lanes = buildHyperlaneWeb(stars);
+  const adjacency = webAdjacency(count, lanes);
+  const homeRandom = seedStream(seed, 0x51ed270b);
+  const chosenHomes = chooseHomesByWebSpread(adjacency, homeRandom);
+  const shuffledHomes = shuffle(chosenHomes.slice(), homeRandom);
+  const applied = applyHomes(stars, shuffledHomes, homeRandom);
 
   return {
     starCount: count,
-    stars: finalStars,
-    homes: finalHomes,
-    chain: finalChain,
+    stars: applied.stars,
+    homes: applied.homes,
+    lanes,
   };
 }
