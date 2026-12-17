@@ -68,7 +68,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 5600,
     defense: 125,
     description:
-      "A martial star-power whose clan-fleets guard their stretch of the hyperlane chain.",
+      "A martial star-power whose clan-fleets guard their stretch of the hyperlane web.",
     tier: "major",
   },
   {
@@ -92,7 +92,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 5000,
     defense: 110,
     description:
-      "A close-knit federation of guilds and farms bound together by a single long lane.",
+      "A close-knit federation of guilds and farms bound together by a busy tangle of local lanes.",
     tier: "major",
   },
   {
@@ -116,7 +116,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 900,
     defense: 55,
     description:
-      "The last holdouts of a shattered armada, still guarding old arsenals along the chain.",
+      "The last holdouts of a shattered armada, still guarding old arsenals along the lanes.",
     tier: "minor",
   },
   {
@@ -152,7 +152,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 1300,
     defense: 60,
     description:
-      "Pearl-fleets and tide-guilds bound by charter across a chain of crowded ports.",
+      "Pearl-fleets and tide-guilds bound by charter across a web of crowded ports.",
     tier: "minor",
   },
   {
@@ -164,7 +164,7 @@ const ROSTER: readonly InitialAlienSeed[] = [
     population: 850,
     defense: 55,
     description:
-      "Wanderers following an ancestral beacon from star to star along the great chain.",
+      "Wanderers following an ancestral beacon from star to star along the great hyperlane web.",
     tier: "minor",
   },
 ];
