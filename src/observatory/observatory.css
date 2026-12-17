@@ -6246,3 +6246,9 @@
 .observatory .toast {
   z-index: 80;
 }
+
+.observatory .obs-dispatch-chain-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font: 500 12px/1.45 var(--hud);
+}

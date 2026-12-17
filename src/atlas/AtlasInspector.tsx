@@ -678,13 +678,15 @@ export default function AtlasInspector({
                               maximumFractionDigits:
                                 distanceLY(sol, star) < 100 ? 2 : 0,
                             })}{" "}
-                            ly
+                            ly{sim.galaxy === "chain" ? " straight-line" : ""}
                           </b>
                           <span>
                             {Math.ceil(
                               travelYears(sim, sol, star),
                             ).toLocaleString("en-US")}{" "}
-                            yr at Terran cruise speed
+                            {sim.galaxy === "chain"
+                              ? "years from Sol along the hyperlane chain"
+                              : "yr at Terran cruise speed"}
                           </span>
                         </p>
                       </section>

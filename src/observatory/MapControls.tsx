@@ -37,6 +37,53 @@ import type { Simulation } from "../sim";
 type Stop = AtlasLevel | GalaxyBand;
 export type MapMenu = "search" | "layers" | null;
 
+/**
+ * Search a chain galaxy's real stars by name or id (case-insensitive
+ * substring). Exact matches rank first, then prefix matches, then the rest
+ * alphabetically by name and id. Capped to the seven dropdown slots.
+ */
+export function searchChainStars(
+  stars: Simulation["stars"],
+  search: string,
+): Array<{ id: string; name: string; regionName: string }> {
+  const needle = search.trim().toLowerCase();
+  if (!needle) return [];
+  const ranked: Array<{
+    id: string;
+    name: string;
+    regionName: string;
+    rank: number;
+  }> = [];
+  for (const star of stars) {
+    const name = star.name.toLowerCase();
+    const id = star.id.toLowerCase();
+    if (!name.includes(needle) && !id.includes(needle)) continue;
+    const rank =
+      name === needle || id === needle
+        ? 0
+        : name.startsWith(needle) || id.startsWith(needle)
+          ? 1
+          : 2;
+    ranked.push({
+      id: star.id,
+      name: star.name,
+      regionName: star.regionName,
+      rank,
+    });
+  }
+  ranked.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+      a.id.localeCompare(b.id),
+  );
+  return ranked.slice(0, 7).map(({ id, name, regionName }) => ({
+    id,
+    name,
+    regionName,
+  }));
+}
+
 const stops = [
   { id: "galaxy", name: "Galaxy", icon: Orbit },
   { id: "sector", name: "Sector", icon: Scan },
@@ -177,21 +224,26 @@ export default function MapControls({
   const searchButton = useRef<HTMLButtonElement>(null);
   const layerButton = useRef<HTMLButtonElement>(null);
   const isChart = stop !== "system" && stop !== "world";
+  const isChain = sim.galaxy === "chain";
   const search = query.trim().toLowerCase();
   const known =
     search && menu === "search"
-      ? sim.stars
-          .filter((star) => star.name.toLowerCase().includes(search))
-          .slice(0, 7)
+      ? isChain
+        ? searchChainStars(sim.stars, search)
+        : sim.stars
+            .filter((star) => star.name.toLowerCase().includes(search))
+            .slice(0, 7)
       : [];
-  const matches = [
-    ...known,
-    ...(search && menu === "search" && known.length < 7
-      ? searchSurveySystems(sim.seed, search, 7)
-          .filter((star) => !known.some((item) => item.id === star.id))
-          .slice(0, 7 - known.length)
-      : []),
-  ];
+  const matches = isChain
+    ? known
+    : [
+        ...known,
+        ...(search && menu === "search" && known.length < 7
+          ? searchSurveySystems(sim.seed, search, 7)
+              .filter((star) => !known.some((item) => item.id === star.id))
+              .slice(0, 7 - known.length)
+          : []),
+      ];
   const active = matches[index];
 
   useEffect(() => {
@@ -300,8 +352,9 @@ export default function MapControls({
             ))}
             {isChart && layer === "logistics" && (
               <p className="obs-layer-note">
-                Follow the network and scroll in over a ship marker to inspect
-                its crossing.
+                {isChain
+                  ? "One single hyperlane chain links every star to its neighbours. Scroll in over a ship marker to inspect its crossing."
+                  : "Follow the network and scroll in over a ship marker to inspect its crossing."}
               </p>
             )}
             {(layer === "political" || layer === "diplomacy") && (
@@ -341,7 +394,9 @@ export default function MapControls({
                 aria-activedescendant={
                   active ? "atlas-result-" + active.id : undefined
                 }
-                placeholder="System name or survey code"
+                placeholder={
+                  isChain ? "System name" : "System name or survey code"
+                }
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -404,7 +459,13 @@ export default function MapControls({
                 </button>
               ))}
             </div>
-            {!search && <p>Try Proxima Centauri or EC-01917.</p>}
+            {!search && (
+              <p>
+                {isChain
+                  ? "Try Sol or part of a star name."
+                  : "Try Proxima Centauri or EC-01917."}
+              </p>
+            )}
             {search && !matches.length && (
               <p role="status">No matching systems.</p>
             )}
