@@ -34,7 +34,7 @@ import {
   previewVoyage,
   type LaneGraph,
 } from "./hyperlanes";
-import { startingAlienSpecies } from "./initialGalaxy";
+import { startingChainPowers } from "./initialGalaxy";
 import { generateChainGalaxy } from "./chainGalaxy";
 import { syncWorlds, type RouteHop } from "./worlds";
 
@@ -180,7 +180,7 @@ test("chainJumpYearsForSpeed follows the drive-based hop duration table", () => 
   approx(chainJumpYears(sim, 0), chainJumpYearsForSpeed(0.2), 1e-12);
   approx(
     chainJumpYears(sim, 1),
-    chainJumpYearsForSpeed(startingAlienSpecies()[0].drive),
+    chainJumpYearsForSpeed(startingChainPowers()[0].drive),
     1e-12,
   );
 });
@@ -575,24 +575,25 @@ test("web dispatch traverses hops, burns and refills jump fuel, and settles the 
   assert.equal(target.settlement?.factionId, 0);
 });
 
-test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and opening state", () => {
+test("createNewGalaxy builds the three-power hyperlane galaxy with homes and opening state", () => {
   const sim = createNewGalaxy(7);
   assert.equal(sim.galaxy, "chain");
   assert.equal(sim.seed, 7);
   assert.equal(sim.rng, 7, "chain generation consumes no RNG");
   assert.equal(sim.year, 2200);
   assert.ok(sim.stars.length >= 1000 && sim.stars.length <= 1400);
-  assert.equal(sim.factions.length, 10);
-  assert.equal(sim.relations.length, 45);
-  const pairs = new Set<string>();
+  assert.equal(sim.factions.length, 3);
+  assert.equal(sim.relations.length, 3);
+  const pairs = new Map<string, string>();
   for (const relation of sim.relations) {
-    assert.equal(relation.status, "neutral");
     assert.equal(relation.sinceYear, 2200);
     const [a, b] = relation.factions;
-    assert.ok(a >= 0 && b < 10 && a < b);
-    pairs.add(`${a}-${b}`);
+    assert.ok(a >= 0 && b < 3 && a < b);
+    pairs.set(`${a}-${b}`, relation.status);
   }
-  assert.equal(pairs.size, 45);
+  assert.equal(pairs.get("0-1"), "neutral");
+  assert.equal(pairs.get("0-2"), "war");
+  assert.equal(pairs.get("1-2"), "war");
 
   const numericFields = [
     "x",
@@ -626,6 +627,7 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
   assert.equal(terran.name, "Terran Union");
   assert.equal(terran.color, "#8bc5b1");
   assert.equal(terran.lineage, "human");
+  assert.equal(terran.archetype, "human");
   assert.equal(terran.home, "sol");
   assert.equal(sim.leaders[0].factionId, 0);
   assert.equal(sim.leaders[0].role, "ruler");
@@ -641,11 +643,11 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
   assert.deepEqual(sol.stocks, getInventory(sol));
   assert.equal(sol.haulers.length, 3);
 
-  const species = startingAlienSpecies();
-  assert.equal(species.length, 9);
+  const powers = startingChainPowers();
+  assert.equal(powers.length, 2);
   let previousPopulation = 0;
-  for (let slot = 1; slot <= 9; slot++) {
-    const entry = species[slot - 1];
+  for (let slot = 1; slot <= 2; slot++) {
+    const entry = powers[slot - 1];
     const faction = sim.factions[slot];
     assert.equal(faction.id, slot);
     assert.equal(faction.name, entry.name);
@@ -654,6 +656,7 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
     assert.equal(faction.disposition, entry.disposition);
     assert.equal(faction.drive, entry.drive);
     assert.equal(faction.lineage, "alien");
+    assert.equal(faction.archetype, entry.archetype);
     assert.equal(faction.warSupport, 60);
     assert.deepEqual(faction.homeFront, { battles: 0, systems: 0 });
     const star = sim.stars.find((candidate) => candidate.id === faction.home)!;
@@ -675,20 +678,24 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
     );
     assert.ok(sim.leaders.some((leader) => leader.factionId === slot && leader.role === "ruler"));
     assert.ok(faction.identity);
+    assert.equal(
+      faction.identity!.origin,
+      slot === 1 ? "Machine Collective" : "Hive Ascendancy",
+    );
     assert.ok(faction.founding);
     assert.equal(
       faction.founding.event.message,
-      `${entry.name} holds ${star.name}, an old power in ${star.regionName}.`,
+      `${entry.name} ${entry.archetype === "hive" ? "stirs" : "wakes"} in ${star.name}, an old power in ${star.regionName}.`,
     );
     previousPopulation += star.population;
   }
   assert.ok(previousPopulation > 0);
   const homes = sim.factions.map((faction) => faction.home);
-  assert.equal(new Set(homes).size, 10);
+  assert.equal(new Set(homes).size, 3);
   const plan = generateChainGalaxy(7);
   assert.equal(plan.stars.length, sim.stars.length);
-  assert.equal(plan.homes.length, 10);
-  assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 10);
+  assert.equal(plan.homes.length, 3);
+  assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 3);
   for (const home of plan.homes) {
     assert.equal(sim.factions[home.factionSlot].home, home.starId);
     assert.equal(sim.stars[home.starIndex].id, home.starId);
@@ -697,7 +704,7 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
   }
 
   // Opening events and almanac.
-  assert.equal(sim.events.length, 12);
+  assert.equal(sim.events.length, 7);
   assert.equal(sim.events[0].type, "logistics");
   assert.ok(sim.events[0].message.includes("departed Sol"));
   assert.ok(sim.events[0].message.includes("first colony voyage"));
@@ -705,16 +712,22 @@ test("createNewGalaxy builds the hyperlane galaxy with ten factions, homes and o
   assert.equal(sim.events[2].type, "founding");
   assert.ok(sim.events[2].message.startsWith("The Long Dawn begins in Sol"));
   assert.equal(terran.founding?.event.message, sim.events[2].message);
-  const alienFoundingMessages = new Set(
-    sim.events.slice(3).map((event) => event.message),
+  const conflictMessages = new Set(
+    sim.events.slice(3, 5).map((event) => event.message),
+  );
+  assert.equal(conflictMessages.size, 2);
+  for (const message of conflictMessages)
+    assert.ok(message.includes("The Great Hive falls upon"));
+  const rivalFoundingMessages = new Set(
+    sim.events.slice(5).map((event) => event.message),
   );
   assert.deepEqual(
-    alienFoundingMessages,
+    rivalFoundingMessages,
     new Set(sim.factions.slice(1).map((faction) => faction.founding!.event.message)),
   );
   assert.equal(
     sim.almanac.filter((entry) => entry.kind === "founding").length,
-    10,
+    3,
   );
 
   // Humanity's first colony ship is already in transit along a web neighbor.

@@ -271,6 +271,8 @@ export interface CivicDef {
   name: string;
   blurb: string;
   effects: IdentityEffect;
+  /** Closed-card part: registered for card/modifier use, never randomly rolled. */
+  exclusive?: boolean;
 }
 
 export const CIVICS: readonly CivicDef[] = [
@@ -354,6 +356,18 @@ export const CIVICS: readonly CivicDef[] = [
     blurb: "Hull keels laid by the dozen on public slipways.",
     effects: { fleetCap: 1.1, fortBuild: 1.05 },
   },
+  {
+    name: "Endless Broods",
+    blurb: "Every spawning pool is a factory and every factory is a womb.",
+    effects: { growth: 1.2, garrisonCap: 1.08 },
+    exclusive: true,
+  },
+  {
+    name: "Synapse Choir",
+    blurb: "A billion lesser minds sing obedience to one hunger.",
+    effects: { aggression: 1.14, expansion: 1.14 },
+    exclusive: true,
+  },
 ];
 
 export interface TraitDef {
@@ -362,6 +376,8 @@ export interface TraitDef {
   effects: IdentityEffect;
   /** Traits that cannot appear together (checked both ways). */
   excludes?: string[];
+  /** Closed-card part: registered for card/modifier use, never randomly rolled. */
+  exclusive?: boolean;
 }
 
 export const TRAITS: readonly TraitDef[] = [
@@ -441,12 +457,20 @@ export const TRAITS: readonly TraitDef[] = [
     blurb: "Bounce back from calamity and fill the ranks again.",
     effects: { growth: 1.06, garrisonCap: 1.05 },
   },
+  {
+    name: "Hive Tyrant",
+    blurb: "A brooding apex-predator whose will drives the swarm outward.",
+    effects: { growth: 1.05, aggression: 1.1, expansion: 1.15 },
+    exclusive: true,
+  },
 ];
 
 export interface TechDef {
   name: string;
   blurb: string;
   effects: IdentityEffect;
+  /** Closed-card part: registered for card/modifier use, never randomly rolled. */
+  exclusive?: boolean;
 }
 
 export const TECH_LEANINGS: readonly TechDef[] = [
@@ -500,6 +524,12 @@ export const TECH_LEANINGS: readonly TechDef[] = [
     blurb: "Navigation beacons that chart safe routes outward.",
     effects: { expansion: 1.05, garrisonCap: 1.03 },
   },
+  {
+    name: "Swarm Migrations",
+    blurb: "Bio-ships riding instinct alone hurl whole broods at new stars.",
+    effects: { expansion: 1.2, aggression: 1.05 },
+    exclusive: true,
+  },
 ];
 
 const CIVIC_BY_NAME = new Map(CIVICS.map((civic) => [civic.name, civic]));
@@ -507,6 +537,12 @@ const TRAIT_BY_NAME = new Map(TRAITS.map((trait) => [trait.name, trait]));
 const TECH_BY_NAME = new Map(
   TECH_LEANINGS.map((tech) => [tech.name, tech]),
 );
+// Closed-card parts are registered in the lookups above for modifier and
+// Almanac display, but random legacy/founder rolls only draw from the pools
+// below so every existing seed's identity card stays bit-for-bit unchanged.
+const RANDOM_CIVICS = CIVICS.filter((civic) => !civic.exclusive);
+const RANDOM_TRAITS = TRAITS.filter((trait) => !trait.exclusive);
+const RANDOM_TECH_LEANINGS = TECH_LEANINGS.filter((tech) => !tech.exclusive);
 
 /**
  * Terran Union card: a mercantile frontier people.
@@ -530,6 +566,26 @@ export const TERRAN_IDENTITY: FactionIdentity = {
 /** Terran modifiers via the standard derivation (not hand-tuned). */
 export const TERRAN_MODIFIERS: IdentityModifiers =
   modifiersForIdentity(TERRAN_IDENTITY);
+
+/** Closed card for the Cogitum machine intelligence. */
+export const MACHINE_IDENTITY: FactionIdentity = {
+  originId: "machine-collective",
+  origin: "Machine Collective",
+  civics: ["Meritocracy", "State Shipyards"],
+  traits: ["Inventive", "Industrious", "Patient"],
+  doctrine: "elite",
+  techDeck: ["Gifted Cryptography", "Modular Shipyards"],
+};
+
+/** Closed card for the ravenous Great Hive (max growth/garrison/aggression/expansion). */
+export const HIVE_IDENTITY: FactionIdentity = {
+  originId: "hive-ascendancy",
+  origin: "Hive Ascendancy",
+  civics: ["Endless Broods", "Synapse Choir"],
+  traits: ["Fertile", "Zealous", "Hive Tyrant"],
+  doctrine: "swarm",
+  techDeck: ["Hydroponic Vaults", "Swarm Migrations"],
+};
 
 const cloneIdentity = (identity: FactionIdentity): FactionIdentity => ({
   originId: identity.originId,
@@ -664,7 +720,7 @@ function pickTraits(origin: OriginDef, stream: number): string[] {
   const count = 2 + hashInt(stream, 2, HASH_PART.TRAIT_COUNT);
   const chosen: TraitDef[] = [];
   while (chosen.length < count) {
-    const candidates = TRAITS.filter(
+    const candidates = RANDOM_TRAITS.filter(
       (trait) =>
         !chosen.includes(trait) &&
         chosen.every((existing) => !traitsConflict(existing, trait)),
@@ -712,6 +768,9 @@ function buildIdentity(
   forcedId?: number,
 ): FactionIdentity {
   if (isTerran(faction)) return cloneIdentity(TERRAN_IDENTITY);
+  if (faction.archetype === "machine")
+    return cloneIdentity(MACHINE_IDENTITY);
+  if (faction.archetype === "hive") return cloneIdentity(HIVE_IDENTITY);
   const factionId = Number.isFinite(forcedId)
     ? (forcedId as number)
     : Number.isFinite(faction.id)
@@ -725,13 +784,15 @@ function buildIdentity(
   );
   const origin = pickOrigin(humanDescended ? HUMAN_ORIGINS : ORIGINS, stream);
   const doctrine = pickDoctrine(origin, stream);
-  const civics = pickTwoDistinct(CIVICS, stream, HASH_PART.CIVIC).map(
+  const civics = pickTwoDistinct(RANDOM_CIVICS, stream, HASH_PART.CIVIC).map(
     (civic) => civic.name,
   );
   const traits = pickTraits(origin, stream);
-  const techDeck = pickTwoDistinct(TECH_LEANINGS, stream, HASH_PART.TECH).map(
-    (tech) => tech.name,
-  );
+  const techDeck = pickTwoDistinct(
+    RANDOM_TECH_LEANINGS,
+    stream,
+    HASH_PART.TECH,
+  ).map((tech) => tech.name);
   return {
     originId: origin.id,
     origin: origin.name,

@@ -244,6 +244,10 @@ const godTools = {
   Tool,
   { name: string; description: string; prompt: string; icon: typeof Crosshair }
 >;
+const godToolOrder = Object.keys(godTools) as Tool[];
+// Chain (three-power) galaxies never gain a fourth power, so founding tools
+// are hidden there; legacy galaxies keep them.
+const chainHiddenTools: ReadonlySet<Tool> = new Set(["seed", "independence"]);
 const resourceIcon = {
   ore: Box,
   metal: Layers3,
@@ -302,6 +306,14 @@ export default function App() {
   const [inclination, setInclination] = useState(defaultChartInclination);
   const [tool, setTool] = useState<Tool>("observe");
   const [toolsOpen, setToolsOpen] = useState(false);
+  const chainGalaxy = sim.galaxy === "chain";
+  const hiddenTool = chainGalaxy && chainHiddenTools.has(tool);
+  // Never act on a tool hidden in the current galaxy, even for one render
+  // before the reset effect runs or on a freshly loaded chain save.
+  const activeTool: Tool = hiddenTool ? "observe" : tool;
+  const godToolIds = chainGalaxy
+    ? godToolOrder.filter((id) => !chainHiddenTools.has(id))
+    : godToolOrder;
   const [focusKey, setFocusKey] = useState(0);
   const [zoomCommand, setZoomCommand] = useState({ delta: 0, key: 0 });
   const [exploration, setExploration] = useState<AtlasNavigation>({
@@ -405,6 +417,12 @@ export default function App() {
   const sheetOpen = view === "Galaxy" && compact && mobileInspector;
 
   useEffect(() => {
+    if (!hiddenTool) return;
+    setTool("observe");
+    setToolsOpen(false);
+  }, [hiddenTool]);
+
+  useEffect(() => {
     const query = matchMedia(compactLayout);
     const update = () => {
       setCompact(query.matches);
@@ -464,7 +482,7 @@ export default function App() {
       visualClockRef.current.extraYears,
     );
   const atlas = atlasCacheRef.current ?? { sim, star: selected };
-  const warRoomVisible = view === "Galaxy" && !viewedShip && tool === "observe";
+  const warRoomVisible = view === "Galaxy" && !viewedShip && activeTool === "observe";
   const stats =
     warRoomVisible || modal === "settings" ? getStats(sim) : null;
   const worlds = getWorlds(sim, selected);
@@ -969,9 +987,9 @@ export default function App() {
     setMobileInspector(false);
   };
   const godAction = (id: string) => {
-    if (!sandbox || tool === "observe") return;
+    if (!sandbox || activeTool === "observe") return;
     chooseStar(id);
-    const r = intervene(sim, id, tool);
+    const r = intervene(sim, id, activeTool);
     notice(r.message);
     force();
     if (r.ok) setTool("observe");
@@ -1022,6 +1040,8 @@ export default function App() {
     setNewSeed("");
     setView("Galaxy");
     setPaused(false);
+    setToolsOpen(false);
+    setTool("observe");
     setFocusKey((k) => k + 1);
     setNavCommand(undefined);
     setFollowId(null);
@@ -1063,8 +1083,8 @@ export default function App() {
         )
       : [];
   const canApplyToolHere =
-    (tool === "seed" && selected.owner < 0 && !selected.destroyed) ||
-    (tool === "independence" &&
+    (activeTool === "seed" && selected.owner < 0 && !selected.destroyed) ||
+    (activeTool === "independence" &&
       selected.owner >= 0 &&
       !sim.factions.some((faction) => faction.home === selectedId));
   const yearsLabel = (n: number) =>
@@ -1571,7 +1591,7 @@ export default function App() {
                     <button
                       ref={godButton}
                       className={"god-trigger " + (toolsOpen ? "active" : "")}
-                      aria-label={tool === "observe" ? "God tools" : godTools[tool].name}
+                      aria-label={activeTool === "observe" ? "God tools" : godTools[activeTool].name}
                       aria-expanded={toolsOpen}
                       onClick={() => {
                         setMapMenu(null);
@@ -1580,13 +1600,13 @@ export default function App() {
                     >
                       <Sparkles size={15} aria-hidden="true" />
                       <span>
-                        {tool === "observe" ? "God tools" : godTools[tool].name}
+                        {activeTool === "observe" ? "God tools" : godTools[activeTool].name}
                       </span>
                       <ChevronDown size={12} aria-hidden="true" />
                     </button>
                     {toolsOpen && (
                       <div className="god-menu" data-atlas-obstacle>
-                        {(Object.keys(godTools) as Tool[]).map((id) => {
+                        {godToolIds.map((id) => {
                           const { name, description, icon: Icon } = godTools[id];
                           return (
                             <button
@@ -1601,7 +1621,7 @@ export default function App() {
                                 <b>{name}</b>
                                 <small>{description}</small>
                               </span>
-                              {tool === id && <Check size={14} aria-hidden="true" />}
+                              {activeTool === id && <Check size={14} aria-hidden="true" />}
                             </button>
                           );
                         })}
@@ -1609,18 +1629,18 @@ export default function App() {
                     )}
                   </div>
                 )}
-                {!viewedShip && sandbox && !toolsOpen && tool !== "observe" && (
+                {!viewedShip && sandbox && !toolsOpen && activeTool !== "observe" && (
                   <div
                     data-atlas-obstacle
                     className={
-                      "tool-banner " + (tool === "supernova" ? "danger" : "")
+                      "tool-banner " + (activeTool === "supernova" ? "danger" : "")
                     }
                   >
                     <Sparkles size={14} aria-hidden="true" />
-                    <span>{godTools[tool].prompt}.</span>
+                    <span>{godTools[activeTool].prompt}.</span>
                     {canApplyToolHere && (
                       <button
-                        aria-label={`${godTools[tool].name} in ${selected.name}`}
+                        aria-label={`${godTools[activeTool].name} in ${selected.name}`}
                         onClick={() => godAction(selectedId)}
                       >
                         Use here
@@ -1842,10 +1862,28 @@ export default function App() {
                     </p>
                   </span>
                 </div>
+                {chainGalaxy && (
+                  <div>
+                    <Globe2 />
+                    <span>
+                      <b>Three powers, no rebellions</b>
+                      <p>
+                        Every new galaxy is a random spiral of roughly a
+                        thousand stars joined by a hyperlane network where only
+                        three powers wake: the Terran Union of humanity in Sol,
+                        the Cogitum Collective machine intelligence, and The
+                        Great Hive. No rebellions, splinter empires or crises
+                        can found a fourth power. The Great Hive is a ravenous
+                        swarm that starts at war with both other powers, cannot
+                        trade or make peace, and devours civilians on capture.
+                      </p>
+                    </span>
+                  </div>
+                )}
                 <div>
                   <Users />
                   <span>
-                    <b>Watch a civilization</b>
+                    <b>{chainGalaxy ? "Watch a power" : "Watch a civilization"}</b>
                     <p>
                       Choose a name on the observation deck to find its home,
                       population and inhabited systems.
@@ -1856,22 +1894,21 @@ export default function App() {
                   <Rocket />
                   <span>
                     <b>Follow a crossing</b>
-                    {sim.galaxy === "chain" ? (
+                    {chainGalaxy ? (
                       <p>
-                        Every new galaxy is a random spiral of roughly a
-                        thousand stars joined by a hyperlane network: lanes
-                        connect nearby stars into one connected web with
-                        branches, junctions, loops and chokepoints. Ships jump
-                        only from one star to an adjacent star along a lane — no
-                        direct cross-galaxy shortcuts; crossing the galaxy means
-                        many hops and a very long voyage. Each jump burns one
-                        jump charge of fuel (colony and transport ships 3
-                        jumps; freighters and warships 4), refilled
-                        automatically at your ports or accord partners' ports; a
-                        waypoint that changes hands grants one emergency jump
-                        charge. Choose Hyperlanes in Map layers to see the
-                        network. Scroll in over a ship marker or choose Inspect
-                        ship in Fleets to orbit its hull in deep space.
+                        In a new galaxy, lanes connect nearby stars into one
+                        connected hyperlane web with branches, junctions, loops
+                        and chokepoints. Ships jump only from one star to an
+                        adjacent star along a lane — no direct cross-galaxy
+                        shortcuts; crossing the galaxy means many hops and a
+                        very long voyage. Each jump burns one jump charge of
+                        fuel (colony and transport ships 3 jumps; freighters
+                        and warships 4), refilled automatically at your ports or
+                        accord partners' ports; a waypoint that changes hands
+                        grants one emergency jump charge. Choose Hyperlanes in
+                        Map layers to see the network. Scroll in over a ship
+                        marker or choose Inspect ship in Fleets to orbit its
+                        hull in deep space.
                       </p>
                     ) : (
                       <p>
@@ -1906,8 +1943,10 @@ export default function App() {
                     <b>Observer and sandbox</b>
                     <p>
                       In Observer mode, Sol develops faster drives
-                      automatically. Enable sandbox controls in Settings to
-                      grant independence, spawn alien empires or dispatch fleets.
+                      automatically.{" "}
+                      {chainGalaxy
+                        ? "Enable sandbox controls in Settings to dispatch fleets or use god tools such as Enrich world, Send omen and Trigger supernova."
+                        : "Enable sandbox controls in Settings to grant independence, spawn alien empires or dispatch fleets."}
                     </p>
                   </span>
                 </div>
@@ -2120,11 +2159,11 @@ export default function App() {
               <div className="settings-block">
                 <h3>Generate a new galaxy</h3>
                 <p>
-                  Every new galaxy is randomly generated as a spiral of over a
-                  thousand stars joined by a connected hyperlane web, with
-                  humanity in Sol and nine alien civilizations scattered across
-                  the stars. Leave the seed blank for a new history, or enter a
-                  seed to replay it.
+                  Every new galaxy is a random spiral joined by a connected
+                  hyperlane web, with humanity in Sol, the Cogitum machine
+                  intelligence and the Great Hive — three powers and no
+                  rebellions or new civilizations. Leave the seed blank for a
+                  new history, or enter a seed to replay it.
                 </p>
                 <label htmlFor="seed-input">PROCEDURAL SEED</label>
                 <input

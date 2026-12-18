@@ -72,7 +72,7 @@ export default function ObservationDeck({
         </section>
       )}
       <section className="obs-deck-section">
-        <h3>Civilizations</h3>
+        <h3>{sim.galaxy === "chain" ? "Powers" : "Civilizations"}</h3>
         <FactionList sim={sim} onSelect={onFaction} />
       </section>
       <section className="obs-deck-section">

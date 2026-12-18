@@ -5,7 +5,9 @@ import {
   CIVICS,
   DOCTRINES,
   DOCTRINE_MODIFIERS,
+  HIVE_IDENTITY,
   HUMAN_ORIGINS,
+  MACHINE_IDENTITY,
   MODIFIER_CLAMPS,
   ORIGINS,
   TECH_LEANINGS,
@@ -775,6 +777,49 @@ test("modifiersForIdentity clamps over-stacked cards and ignores unknown pool na
     techDeck: ["Phantom Tech"],
   };
   assert.deepEqual(modifiersForIdentity(unknownNames), DOCTRINE_MODIFIERS.swarm);
+});
+
+test("machine and Hive use fixed closed cards; legacy random cards never draw closed parts", () => {
+  const hive = modifiersForIdentity(HIVE_IDENTITY);
+  assert.equal(hive.growth, 1.5);
+  assert.equal(hive.garrisonCap, 1.4);
+  assert.equal(hive.aggression, 1.5);
+  assert.equal(hive.expansion, 1.5);
+  assert.equal(hive.shipStrength, 0.9);
+  const machine = modifiersForIdentity(MACHINE_IDENTITY);
+  assert.equal(machine.shipStrength, 1.35);
+  assert.equal(MACHINE_IDENTITY.origin, "Machine Collective");
+  assert.equal(MACHINE_IDENTITY.doctrine, "elite");
+  assert.equal(HIVE_IDENTITY.origin, "Hive Ascendancy");
+  assert.equal(HIVE_IDENTITY.doctrine, "swarm");
+
+  // Closed Hive parts are registered for card display/modifiers only.
+  const exclusive = new Set(
+    [
+      ...CIVICS.filter((c) => c.exclusive).map((c) => c.name),
+      ...TRAITS.filter((t) => t.exclusive).map((t) => t.name),
+      ...TECH_LEANINGS.filter((t) => t.exclusive).map((t) => t.name),
+    ],
+  );
+  assert.ok(exclusive.has("Endless Broods"));
+  assert.ok(exclusive.has("Synapse Choir"));
+  assert.ok(exclusive.has("Hive Tyrant"));
+  assert.ok(exclusive.has("Swarm Migrations"));
+  // Legacy rolls across many seeds never pick an exclusive part, while the
+  // random pools still exist and fill two civics / 2-3 traits / two techs.
+  for (const seed of [7, 42, 2026, 1000, 31337, 424242, 555555]) {
+    const sim = createSimulation(seed, { initialAliens: true });
+    assert.equal(sim.factions.length, 10);
+    for (const faction of sim.factions.slice(1)) {
+      assert.ok(faction.identity);
+      for (const part of [
+        ...faction.identity!.civics,
+        ...faction.identity!.traits,
+        ...faction.identity!.techDeck,
+      ])
+        assert.ok(!exclusive.has(part), `legacy faction rolled closed part ${part}`);
+    }
+  }
 });
 
 test("placeholder identities are upgraded to real cards and mods", () => {

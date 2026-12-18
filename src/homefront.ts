@@ -360,6 +360,7 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
   const decadeSlot = calendarYear - decade * 10;
   for (const info of infos) {
     if (info.systems === 0) continue;
+    if (info.faction.archetype === "hive") continue;
     if (info.support > MUTINY_SUPPORT_CEILING) continue;
     if ((warCountByFaction.get(info.faction.id) ?? 0) <= 0) continue;
     if (info.systemsLost < 2 && !info.homeInvaded) continue;
@@ -404,6 +405,8 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
     const first = sim.factions[firstId];
     const second = sim.factions[secondId];
     if (!first || !second) continue;
+    // The Great Hive never signs an armistice; its wars run to the end.
+    if (first.archetype === "hive" || second.archetype === "hive") continue;
     const age = Math.max(0, calendarYear - relation.sinceYear);
     if (!Number.isFinite(age) || age < ARMISTICE_MIN_AGE) continue;
     const firstExhaustion = warExhaustion(sim, firstId);
@@ -504,6 +507,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
       continue;
     }
     if (resistance < REVOLT_RESISTANCE) continue;
+    // Three-power chain galaxies have no rebellions at all: occupied worlds
+    // may integrate or stay restless, but never revolt or change hands.
+    if (sim.galaxy === "chain") continue;
     const distracted =
       supportOf(owner) < DISTRACTED_SUPPORT ||
       (warCountAfterArmistices.get(owner.id) ?? 0) >= 2;
@@ -531,15 +537,6 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
         former.id !== capturer.id &&
         ownsAnyStar(sim, former.id),
     );
-    // A revolt that would found a brand-new polity respects the crowding cap
-    // on chain galaxies: if the former owner is gone, the review simply fails
-    // like a missed roll and the occupation continues.
-    if (
-      !returnsToFormer &&
-      sim.galaxy === "chain" &&
-      sim.factions.length >= FACTION_CROWDING_CAP
-    )
-      continue;
     revoltTouchedStars.add(star.id);
     delete star.occupation;
     const overrun = Number.isFinite(star.troops)
@@ -584,9 +581,9 @@ export function reviewHomeFront(sim: Simulation, api: SimApi): void {
 
   // Breaking Away: one periphery system galaxy-wide per review may leave a
   // distracted metropole (>= 2 wars, low war support or a home invasion).
-  // Once the galaxy already holds a healthy crowd of powers, stop founding
-  // more: every new faction adds a relation with every other one, which makes
-  // late-game saves grow quadratically.
+  // Three-power chain galaxies never break away (their roster is fixed at
+  // exactly three powers).
+  if (sim.galaxy === "chain") return;
   const ownedNowByFaction = new Map<number, Star[]>();
   for (const star of sim.stars) {
     if (star.owner < 0 || star.destroyed) continue;

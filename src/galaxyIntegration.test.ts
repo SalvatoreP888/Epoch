@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createNewGalaxy,
+  devourCapturedSystem,
   dispatchShip,
   emptyCargo,
   getInventory,
+  intervene,
+  isHiveFaction,
   loadSimulation,
   materialTotals,
   PortDistanceTable,
@@ -199,22 +202,20 @@ function newGalaxyChain(waypointFuel: number) {
   return { sim, waypoint, destination, origin, path };
 }
 
-test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual and conserved", () => {
+test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual and conserved with only three powers", () => {
   const baseline = createNewGalaxy(7);
   assert.equal(baseline.galaxy, "chain");
-  assert.equal(baseline.factions.length, 10);
+  assert.equal(baseline.factions.length, 3);
   const startingHomes = baseline.stars
     .filter((star) => star.owner >= 0)
     .map((star) => ({ id: star.id, owner: star.owner }));
-  assert.equal(startingHomes.length, 10);
+  assert.equal(startingHomes.length, 3);
 
   const sim = createNewGalaxy(7);
   tick(sim, 60, observer);
   assert.equal(sim.year, 2260);
   const ownedAt2260 = sim.stars.filter((star) => star.owner >= 0);
-  // Modest growth by 2260 (measured 16 owned systems), nowhere near instant
-  // galaxy-wide colonization.
-  assert.ok(ownedAt2260.length > 10, "new colonies are founded by 2260");
+  assert.ok(ownedAt2260.length > 3, "new colonies are founded by 2260");
   assert.ok(
     ownedAt2260.length <= 30,
     `early expansion should stay bounded, got ${ownedAt2260.length}`,
@@ -245,17 +246,23 @@ test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual 
 
   tick(sim, 190, observer); // 250 years total
   assert.equal(sim.year, 2450);
-  // Initial ten civilizations still exist (homes held) while colonial
-  // independence has evolved the roster with new factions (measured 13).
-  assert.ok(
-    sim.factions.length > 10,
-    "long-running colonies should found new civilizations",
+  // The three-power roster is fixed forever: no rebellions, independence or
+  // splinter civilizations ever appear.
+  assert.equal(sim.factions.length, 3, "no fourth civilization can appear");
+  assert.deepEqual(
+    sim.factions.map((faction) => faction.id),
+    [0, 1, 2],
   );
-  for (let id = 0; id < 10; id++)
-    assert.ok(
-      sim.factions.some((faction) => faction.id === id),
-      `initial faction ${id} still exists`,
+  for (const star of sim.stars.filter((candidate) => candidate.owner >= 0))
+    assert.ok(star.owner >= 0 && star.owner < 3);
+  assert.equal(sim.relations.length, 3);
+  for (const relation of sim.relations) {
+    const hiveInvolved = relation.factions.some((id) =>
+      isHiveFaction(sim.factions[id]),
     );
+    if (hiveInvolved)
+      assert.equal(relation.status, "war", "Hive relations are always war");
+  }
   for (const home of startingHomes) {
     const star = sim.stars.find((candidate) => candidate.id === home.id)!;
     assert.equal(
@@ -352,14 +359,14 @@ test("new chain galaxy: save/load round-trips an active multi-hop refuelling sta
   );
 });
 
-test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach and return reserve", () => {
+test("new chain galaxy defaults: 3 powers, fuelled dispatch, preview reach and return reserve", () => {
   const sim = createNewGalaxy(7);
   assert.equal(sim.galaxy, "chain");
-  assert.equal(sim.factions.length, 10);
-  assert.equal(sim.relations.length, 45);
+  assert.equal(sim.factions.length, 3);
+  assert.equal(sim.relations.length, 3);
   assert.equal(sim.factions[0].name, "Terran Union");
   assert.equal(sim.factions[0].home, "sol");
-  assert.equal(sim.stars.filter((star) => star.owner >= 0).length, 10);
+  assert.equal(sim.stars.filter((star) => star.owner >= 0).length, 3);
 
   // Pick unclaimed web targets relative to Sol: one hop (accepted) and four
   // hops away (outside the 3-jump colony tank's reach).
@@ -457,28 +464,116 @@ test("new chain galaxy defaults: 10 factions, fuelled dispatch, preview reach an
   assert.ok(Math.abs(table.yearsBetween(0, 1) - expectedYears) < 1e-6);
 });
 
-test("new chain galaxy: automatic foundings stop at the shared crowding cap (one web, bounded relations)", () => {
+test("new chain galaxy: no rebellions, new factions or crisis ever; Hive wars never end", () => {
   const sim = createNewGalaxy(7);
-  tick(sim, 1200, observer); // 2200 -> 3400: uncapped run reached 72+ factions here
-  assert.ok(
-    sim.factions.length <= 72,
-    `factions ${sim.factions.length} must respect the crowding cap`,
-  );
-  assert.ok(
-    sim.factions.length >= 60,
-    "early history still founds a healthy crowd of civilizations",
+  assert.equal(sim.factions.map((f) => f.archetype).join(","), "human,machine,hive");
+  assert.equal(
+    sim.relations.find((r) => r.factions.join("-") === "0-2")!.status,
+    "war",
   );
   assert.equal(
-    sim.relations.length,
-    (sim.factions.length * (sim.factions.length - 1)) / 2,
-    "one diplomacy relation per faction pair",
+    sim.relations.find((r) => r.factions.join("-") === "1-2")!.status,
+    "war",
   );
-  const homeOwners = new Set(
-    sim.factions
-      .filter((faction) => faction.id < 10)
-      .map((faction) => faction.id),
+  // The Hive's wars never flip to armistice even after a huge quiet streak.
+  const hiveWar = sim.relations.find((r) => r.factions.join("-") === "0-2")!;
+  hiveWar.quietReviews = 999;
+  hiveWar.stalemateReviews = 0;
+  hiveWar.battles = 0;
+  hiveWar.battlesAtReview = 0;
+  tick(sim, 2, observer);
+  assert.equal(hiveWar.status, "war");
+  // Any non-war Hive relation is forced back to war by diplomacy review.
+  for (const relation of sim.relations)
+    if (relation.factions.includes(2)) relation.status = "accord";
+  tick(sim, 12, observer);
+  for (const relation of sim.relations)
+    if (relation.factions.includes(2))
+      assert.equal(relation.status, "war", "Hive never holds an accord or truce");
+  // No foundings, revolts, breakaways, crisis or god-sponsored fourth power.
+  tick(sim, 1186, observer); // 2200 -> 3400
+  assert.equal(sim.factions.length, 3);
+  assert.equal(sim.relations.length, 3);
+  assert.equal(sim.crisis, undefined, "no endgame crisis faction spawns");
+  assert.ok(
+    !intervene(sim, "sol", "seed").ok,
+    "god seed is disabled in three-power galaxies",
   );
-  assert.equal(homeOwners.size, 10);
+  assert.ok(
+    !intervene(sim, "sol", "independence").ok,
+    "god independence is disabled in three-power galaxies",
+  );
+  for (const relation of sim.relations)
+    if (relation.factions.includes(2))
+      assert.equal(relation.status, "war");
+});
+
+test("Hive capture devours civilians, counts civilian deaths and converts biomass to food with ledger balance", () => {
+  const sim = createNewGalaxy(7);
+  const hiveHome = sim.stars.find((star) => star.owner === 2)!;
+  assert.ok(hiveHome);
+  const port = hiveHome.facilities.find((facility) => facility.kind === "port")!;
+  assert.ok(port);
+  const foodBefore = port.inventory.food;
+  const producedBefore = sim.ledger.produced.food;
+  const deathsBefore = sim.civilianWarDeaths;
+  hiveHome.population = 1000;
+  hiveHome.troops = 100;
+  devourCapturedSystem(sim, hiveHome);
+  const devoured = 225; // 25% of (1000 - 100) civilians
+  assert.ok(Math.abs(hiveHome.population - (1000 - devoured)) < 1e-9);
+  assert.ok(Math.abs(sim.civilianWarDeaths - deathsBefore - devoured) < 1e-9);
+  assert.ok(
+    Math.abs(port.inventory.food - foodBefore - devoured * 0.25) < 1e-9,
+    "a quarter of devoured biomass becomes port food",
+  );
+  assert.ok(
+    Math.abs(sim.ledger.produced.food - producedBefore - devoured * 0.25) < 1e-9,
+    "food enters through the production ledger",
+  );
+  assert.ok(
+    sim.events.some((event) => event.message.includes("devours")),
+    "devouring is chronicled",
+  );
+  assertGalaxyHealthy(sim);
+
+  // No port: population is still devoured and counted, with no food created.
+  const noPort = createNewGalaxy(7);
+  const template = noPort.stars.find((star) => star.owner === 2)!;
+  const portless = {
+    ...template,
+    id: "star-portless-test",
+    name: "Portless Test",
+    facilities: [],
+    haulers: [],
+    worlds: [],
+    population: 200,
+    troops: 0,
+  };
+  const deaths = noPort.civilianWarDeaths;
+  const produced = noPort.ledger.produced.food;
+  devourCapturedSystem(noPort, portless);
+  assert.ok(Math.abs(portless.population - 150) < 1e-9);
+  assert.ok(Math.abs(noPort.civilianWarDeaths - deaths - 50) < 1e-9);
+  assert.equal(noPort.ledger.produced.food, produced);
+  assertGalaxyHealthy(noPort);
+
+  // Troops at least equal to population: nothing civilian to devour.
+  const garrison = createNewGalaxy(7);
+  const armored = {
+    ...garrison.stars.find((star) => star.owner === 2)!,
+    id: "star-garrison-test",
+    name: "Garrison Test",
+    facilities: [],
+    haulers: [],
+    worlds: [],
+    population: 50,
+    troops: 50,
+  };
+  const deaths3 = garrison.civilianWarDeaths;
+  devourCapturedSystem(garrison, armored);
+  assert.equal(armored.population, 50);
+  assert.equal(garrison.civilianWarDeaths, deaths3);
 });
 
 test("chain browser saves compact worlds/mantles, facilities, haulers and hop routes losslessly", () => {
@@ -557,6 +652,12 @@ test("chain browser saves compact worlds/mantles, facilities, haulers and hop ro
     assert.equal("hopYears" in loadedShip.route, false);
     assert.equal(loaded.factions.length, sim.factions.length);
     assert.equal(loaded.relations.length, sim.relations.length);
+    assert.deepEqual(
+      loaded.factions.map((faction) => faction.archetype),
+      ["human", "machine", "hive"],
+      "archetypes survive compact save/load",
+    );
+    assert.equal(loaded.factions[2].identity?.origin, "Hive Ascendancy");
   } finally {
     if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
     else Reflect.deleteProperty(globalThis, "localStorage");
