@@ -24,6 +24,15 @@ const sinceYearFormat = new Intl.NumberFormat("en-US", {
   useGrouping: false,
 });
 
+/** Kind label for a faction; new chain powers use archetype, legacy uses lineage. */
+export function factionKindLabel(faction: Faction): string {
+  const archetype = (faction as Faction & { archetype?: string }).archetype;
+  if (archetype === "human") return "Human";
+  if (archetype === "machine") return "Machine intelligence";
+  if (archetype === "hive") return "Hive mind";
+  return faction.lineage === "human" ? "Human" : "Alien";
+}
+
 export function FactionCrest({ faction }: { faction: Faction }) {
   const Mark = faction.lineage === "alien" ? Aperture : crests[faction.id % crests.length];
   return (
@@ -154,18 +163,23 @@ export default function Civilizations({
     (requested ? aliveById.get(requested.id) : undefined) ?? alive[0] ?? null;
   const aliveCount = alive.length;
   const extinctCount = sim.factions.length - aliveCount;
+  const chainGalaxy = sim.galaxy === "chain";
   if (!faction) {
     return (
       <section className="obs-records">
         <div className="obs-page-heading">
           <div>
             <h1>Civilizations</h1>
-            <p>No living civilizations remain under observation.</p>
+            <p>
+              No living {chainGalaxy ? "powers remain" : "civilizations remain"}{" "}
+              under observation.
+            </p>
           </div>
         </div>
         <p className="obs-empty" role="status">
-          Every empire in this galaxy has gone quiet. Begin a new epoch to
-          watch new civilizations rise.
+          {chainGalaxy
+            ? "Every power in this galaxy has gone quiet. Begin a new epoch to watch the three powers rise."
+            : "Every empire in this galaxy has gone quiet. Begin a new epoch to watch new civilizations rise."}
         </p>
       </section>
     );
@@ -193,7 +207,17 @@ export default function Civilizations({
       <div className="obs-page-heading">
         <div>
           <h1>Civilizations</h1>
-          <p>{aliveCount} civilizations under observation</p>
+          <p>
+            {aliveCount}{" "}
+            {chainGalaxy
+              ? aliveCount === 1
+                ? "power"
+                : "powers"
+              : aliveCount === 1
+                ? "civilization"
+                : "civilizations"}{" "}
+            under observation
+          </p>
           {extinctCount > 0 && (
             <p>
               {extinctCount} extinct{" "}
@@ -218,7 +242,7 @@ export default function Civilizations({
             <div className="obs-profile-title">
               <FactionCrest faction={faction} />
               <div>
-                <p>{faction.lineage === "human" ? "Human" : "Alien"} · {faction.disposition}</p>
+                <p>{factionKindLabel(faction)} · {faction.disposition}</p>
                 <h2>{faction.name}</h2>
               </div>
             </div>
@@ -385,7 +409,13 @@ export default function Civilizations({
                 <Waypoints size={15} aria-hidden="true" /> Diplomacy map
               </button>
             </div>
-            {relations.length === 0 && <p className="obs-empty">Relations will appear as new civilizations emerge.</p>}
+            {relations.length === 0 && (
+              <p className="obs-empty">
+                {chainGalaxy
+                  ? "Relations between the surviving powers will be recorded here."
+                  : "Relations will appear as new civilizations emerge."}
+              </p>
+            )}
             {relations.length > 0 && <ul>
               {relations.map((relation) => {
                 const otherId = relation.factions.find(
