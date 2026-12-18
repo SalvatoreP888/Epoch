@@ -15,8 +15,15 @@ import {
   initialAlienRoster,
   primaryStarId,
   startingAlienSpecies,
+  startingChainPowers,
 } from "./initialGalaxy";
-import { HUMAN_ORIGINS, ORIGINS, TERRAN_IDENTITY } from "./identity";
+import {
+  HIVE_IDENTITY,
+  HUMAN_ORIGINS,
+  MACHINE_IDENTITY,
+  ORIGINS,
+  TERRAN_IDENTITY,
+} from "./identity";
 import { leaderOf } from "./leaders";
 import { loadGame } from "./persistence";
 import {
@@ -112,8 +119,8 @@ test("starting alien species roster is fixed, well formed and returns copies", (
   assert.equal(startingAlienSpecies()[0].name, "Ithari Dominion");
 });
 
-test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple seeds", () => {
-  const species = startingAlienSpecies();
+test("createNewGalaxy seeds 3 powers with chain homes and claims for multiple seeds", () => {
+  const powers = startingChainPowers();
   const humanIds = new Set(HUMAN_ORIGINS.map((origin) => origin.id));
   const humanNames = new Set(HUMAN_ORIGINS.map((origin) => origin.name));
   const alienIds = new Set(ORIGINS.map((origin) => origin.id));
@@ -135,8 +142,8 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
     );
     assert.equal(sim.stars.length, expectedStars);
     assert.equal(plan.starCount, expectedStars);
-    assert.equal(sim.factions.length, 10);
-    assert.equal(sim.relations.length, 45);
+    assert.equal(sim.factions.length, 3);
+    assert.equal(sim.relations.length, 3);
 
     // Every star matches the generator seed, with finite fields and unique
     // ids/names; every unclaimed star stays lightweight (lazy worlds).
@@ -174,16 +181,16 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
       }
     }
 
-    // Ten shuffled home slots; slot 0 is Sol, alien slots 1..9 follow the
-    // fixed species roster in order.
-    assert.equal(plan.homes.length, 10);
+    // Three shuffled home slots; slot 0 is Sol, slots 1..2 are the machine
+    // intelligence and the Great Hive.
+    assert.equal(plan.homes.length, 3);
     assert.deepEqual(
       plan.homes.map((home) => home.factionSlot),
-      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [0, 1, 2],
     );
     const homeBySlot = new Map(plan.homes.map((home) => [home.factionSlot, home]));
     const owned = sim.stars.filter((star) => star.owner >= 0);
-    assert.equal(owned.length, 10);
+    assert.equal(owned.length, 3);
 
     const terran = sim.factions[0];
     assert.equal(terran.id, 0);
@@ -252,9 +259,9 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
     assert.ok(terranFounding.message.startsWith("The Long Dawn begins in Sol"));
     assert.ok(sim.events.includes(terranFounding));
 
-    assert.equal(species.length, 9);
-    for (let slot = 1; slot <= 9; slot++) {
-      const entry = species[slot - 1];
+    assert.equal(powers.length, 2);
+    for (let slot = 1; slot <= 2; slot++) {
+      const entry = powers[slot - 1];
       const home = homeBySlot.get(slot)!;
       const faction = sim.factions[slot];
       const star = sim.stars[home.starIndex];
@@ -265,6 +272,7 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
       assert.equal(faction.home, home.starId);
       assert.equal(faction.disposition, entry.disposition);
       assert.equal(faction.lineage, "alien");
+      assert.equal(faction.archetype, entry.archetype);
       assert.equal(faction.drive, entry.drive);
       assert.equal(faction.warSupport, 60);
       assert.deepEqual(faction.homeFront, { battles: 0, systems: 0 });
@@ -342,12 +350,16 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
       assert.ok(event.message.includes(star.regionName));
       assert.ok(sim.events.includes(event));
 
-      // Identity is drawn from the alien origin pool, never human origins.
+      // Identity is the forced closed card for each rival power, never human.
       assert.ok(faction.identity, `${entry.name} identity`);
-      assert.ok(alienIds.has(faction.identity!.originId));
+      assert.ok(alienIds.has(faction.identity!.originId) || faction.identity!.originId === "hive-ascendancy" || faction.identity!.originId === "machine-collective");
       assert.ok(alienNames.has(faction.identity!.origin));
       assert.ok(!humanIds.has(faction.identity!.originId));
       assert.ok(!humanNames.has(faction.identity!.origin));
+      assert.deepEqual(
+        faction.identity,
+        slot === 1 ? MACHINE_IDENTITY : HIVE_IDENTITY,
+      );
       assert.ok(faction.mods, `${entry.name} identity mods`);
 
       // A living ruler exists for every alien faction.
@@ -358,7 +370,7 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
       assert.equal(ruler!.role, "ruler");
     }
 
-    // Every owned star is exactly one of the ten home slots.
+    // Every owned star is exactly one of the three home slots.
     assert.deepEqual(
       owned.map((star) => [star.id, star.owner]).sort(),
       plan.homes.map((home) => [home.starId, home.factionSlot]).sort(),
@@ -366,37 +378,43 @@ test("createNewGalaxy seeds 10 factions with chain homes and claims for multiple
   }
 });
 
-test("relations are 45 unique neutral pairs and opening events keep Terran top 3", () => {
+test("relations are 3 pairs (one neutral, two Hive wars) and opening events keep Terran top 3", () => {
   const sim = createNewGalaxy(7);
-  assert.equal(sim.relations.length, 45);
-  const pairs = new Set<string>();
+  assert.equal(sim.relations.length, 3);
+  const pairs = new Map<string, string>();
   for (const relation of sim.relations) {
-    assert.equal(relation.status, "neutral");
     assert.equal(relation.sinceYear, 2200);
     assert.equal(relation.pressure, 0);
     assert.equal(relation.grievance, 0);
     const [a, b] = relation.factions;
-    assert.ok(a >= 0 && a < 10 && b >= 0 && b < 10 && a !== b);
+    assert.ok(a >= 0 && a < 3 && b >= 0 && b < 3 && a !== b);
     const key = a < b ? `${a}-${b}` : `${b}-${a}`;
-    pairs.add(key);
+    pairs.set(key, relation.status);
   }
-  assert.equal(pairs.size, 45);
-  for (let a = 0; a < 10; a++)
-    for (let b = a + 1; b < 10; b++) assert.ok(pairs.has(`${a}-${b}`));
+  assert.equal(pairs.size, 3);
+  assert.equal(pairs.get("0-1"), "neutral");
+  assert.equal(pairs.get("0-2"), "war");
+  assert.equal(pairs.get("1-2"), "war");
 
-  assert.equal(sim.events.length, 12);
+  assert.equal(sim.events.length, 7);
   assert.equal(sim.events[0].type, "logistics");
   assert.ok(sim.events[0].message.includes("departed Sol"));
   assert.equal(sim.events[1].type, "research");
   assert.equal(sim.events[2].type, "founding");
   assert.ok(sim.events[2].message.startsWith("The Long Dawn begins in Sol"));
+  const warEvents = sim.events.slice(3, 5);
+  assert.equal(warEvents.length, 2);
+  for (const event of warEvents) {
+    assert.equal(event.type, "diplomacy");
+    assert.ok(event.message.includes("The Great Hive falls upon"));
+  }
   assert.deepEqual(
-    new Set(sim.events.slice(3).map((event) => event.message)),
+    new Set(sim.events.slice(5).map((event) => event.message)),
     new Set(sim.factions.slice(1).map((faction) => faction.founding!.event.message)),
   );
-  // Structured almanac records the Long Dawn and all nine alien foundings.
+  // Structured almanac records the Long Dawn and both rival foundings.
   const foundingAlmanac = sim.almanac.filter((entry) => entry.kind === "founding");
-  assert.equal(foundingAlmanac.length, 10);
+  assert.equal(foundingAlmanac.length, 3);
   for (const faction of sim.factions.slice(1)) {
     assert.ok(
       foundingAlmanac.some(
@@ -508,7 +526,7 @@ test("saveSimulation/loadSimulation round-trips createNewGalaxy(7)", () => {
   assert.deepEqual(loaded, sim);
 });
 
-test("loadGame fresh fallback starts a new chain galaxy with the nine aliens", () => {
+test("loadGame fresh fallback starts a new three-power chain galaxy", () => {
   const storage = new Map<string, string>();
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", {
@@ -522,20 +540,20 @@ test("loadGame fresh fallback starts a new chain galaxy with the nine aliens", (
     const fresh = loadGame();
     assert.equal(fresh.galaxy, "chain");
     assert.equal(fresh.year, 2200);
-    assert.equal(fresh.factions.length, 10);
+    assert.equal(fresh.factions.length, 3);
     assert.equal(fresh.factions[0].name, "Terran Union");
     assert.deepEqual(
       fresh.factions.slice(1).map((faction) => faction.name),
-      startingAlienSpecies().map((entry) => entry.name),
+      startingChainPowers().map((entry) => entry.name),
     );
-    assert.equal(fresh.relations.length, 45);
+    assert.equal(fresh.relations.length, 3);
     assert.ok(
       fresh.stars.length >= CHAIN_GALAXY_MIN_STARS &&
         fresh.stars.length <= CHAIN_GALAXY_MAX_STARS,
       `fallback star count ${fresh.stars.length} in range`,
     );
     assert.equal(fresh.stars.length, chainGalaxyStarCount(fresh.seed));
-    assert.equal(fresh.stars.filter((star) => star.owner >= 0).length, 10);
+    assert.equal(fresh.stars.filter((star) => star.owner >= 0).length, 3);
   } finally {
     if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
     else Reflect.deleteProperty(globalThis, "localStorage");
@@ -543,5 +561,5 @@ test("loadGame fresh fallback starts a new chain galaxy with the nine aliens", (
 });
 
 console.log(
-  "Initial chain galaxy checks passed: 9 fixed alien civilizations, generated chain homes, 45 neutral relations, ledger totals, tick and save round-trip.",
+  "Initial three-power galaxy checks passed: 1 human + 2 rival powers, generated homes, opening diplomacy, ledger totals, tick and save round-trip.",
 );

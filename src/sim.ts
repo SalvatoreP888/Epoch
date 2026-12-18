@@ -34,7 +34,7 @@ export {
 } from "./galacticSpace";
 import { generateChainGalaxy, type ChainHomeSlot, type ChainStarSeed } from "./chainGalaxy";
 import { initIdentity } from "./identity";
-import { initialAlienRoster, startingAlienSpecies } from "./initialGalaxy";
+import { initialAlienRoster, startingChainPowers } from "./initialGalaxy";
 import { initLeaders, onLeaderCapture, reviewLeaders } from "./leaders";
 import {
   noteEvent,
@@ -340,6 +340,16 @@ export interface Star {
   /** 0..100 fleet experience level accumulated from battles. */
   fleetVeterancy?: number;
 }
+/** Chain galaxies use the three-power rules (no new factions, no crisis spawns). */
+export function isThreePowerGalaxy(sim: Simulation): boolean {
+  return sim.galaxy === "chain";
+}
+
+/** True for the Great Hive (ravenous Tyranid-style swarm) in a three-power galaxy. */
+export function isHiveFaction(faction: Faction | undefined): boolean {
+  return faction?.archetype === "hive";
+}
+
 export interface Faction {
   id: number;
   name: string;
@@ -350,6 +360,8 @@ export interface Faction {
   /** Militarization in [0,1]: ratchets up with fighting, decays slowly in peace to the disposition floor. */
   militarization: number;
   lineage: "human" | "alien";
+  /** Starting archetype in the three-power chain galaxy; legacy factions leave it unset. */
+  archetype?: "human" | "machine" | "hive";
   drive?: number;
   founding?: { parentId?: number; event: SimEvent };
   /** Empire identity card (origin, civics, traits, doctrine, tech deck). */
@@ -1472,8 +1484,9 @@ function chainStarFromSeed(seedStar: ChainStarSeed): Star {
 
 /**
  * Fresh hyperlane-web spiral galaxy: every star sits on a sparse Stellaris-style
- * hyperlane web, with the Terran Union plus the nine starting alien
- * civilizations on generator-placed homes. Never draws from `sim.rng`.
+ * hyperlane web, with exactly three powers on generator-placed homes — the
+ * Terran Union, the Cogitum machine intelligence, and the ravenous Great Hive.
+ * Never draws from `sim.rng`.
  */
 function createChainSimulation(seed = 7): Simulation {
   const plan = generateChainGalaxy(seed);
@@ -1521,6 +1534,7 @@ function createChainSimulation(seed = 7): Simulation {
     disposition: "Expansionist",
     militarization: dispositionMilitarizationFloor("Expansionist"),
     lineage: "human",
+    archetype: "human",
     homeFront: { battles: 0, systems: 0 },
   };
   sim.factions.push(terran);
@@ -1556,15 +1570,16 @@ function createChainSimulation(seed = 7): Simulation {
   syncWorlds(sol);
   sol.stocks = getInventory(sol);
 
-  const species = startingAlienSpecies();
-  const alienHomes: Array<{ faction: Faction; star: Star }> = [];
-  for (let slot = 1; slot <= 9; slot++) {
-    const entry = species[slot - 1];
+  const powers = startingChainPowers();
+  const rivalHomes: Array<{ faction: Faction; star: Star }> = [];
+  for (let slot = 1; slot <= powers.length; slot++) {
+    const entry = powers[slot - 1];
     const home = homeBySlot.get(slot);
     if (!entry || !home) continue;
     const star = sim.stars[home.starIndex];
     if (!star) continue;
     const id = sim.factions.length;
+    const hive = entry.archetype === "hive";
     star.owner = id;
     star.population = entry.population;
     star.troops = 0;
@@ -1593,16 +1608,21 @@ function createChainSimulation(seed = 7): Simulation {
       disposition: entry.disposition,
       militarization: dispositionMilitarizationFloor(entry.disposition),
       lineage: "alien",
+      archetype: entry.archetype,
       drive: entry.drive,
       warSupport: 60,
       homeFront: { battles: 0, systems: 0 },
     };
-    for (const existing of sim.factions)
-      sim.relations.push(newRelation(existing.id, id, sim.year));
+    for (const existing of sim.factions) {
+      const relation = newRelation(existing.id, id, sim.year);
+      // The Great Hive starts at war with both other powers and never negotiates.
+      if (hive) relation.status = "war";
+      sim.relations.push(relation);
+    }
     sim.factions.push(faction);
     initIdentity(sim, faction);
     initLeaders(sim, faction);
-    alienHomes.push({ faction, star });
+    rivalHomes.push({ faction, star });
   }
 
   // Humanity's first colony voyage: an unclaimed web neighbour of Sol (prefer
@@ -1663,16 +1683,28 @@ function createChainSimulation(seed = 7): Simulation {
   // cargo, so a fresh hyperlane galaxy round-trips through saves.
   syncWorlds(sol);
   sim.events = [];
-  for (const { faction, star } of alienHomes) {
+  for (const { faction, star } of rivalHomes) {
     const event = log(
       sim,
       "founding",
-      `${faction.name} holds ${star.name}, an old power in ${star.regionName}.`,
+      `${faction.name} ${faction.archetype === "hive" ? "stirs" : "wakes"} in ${star.name}, an old power in ${star.regionName}.`,
       star.id,
       "settlement",
     );
     faction.founding = { event };
     onFactionFounded(sim, faction, star);
+  }
+  const hive = sim.factions.find((faction) => faction.archetype === "hive");
+  if (hive) {
+    for (const other of sim.factions) {
+      if (other.id === hive.id) continue;
+      log(
+        sim,
+        "diplomacy",
+        `${hive.name} falls upon ${other.name} without warning or terms.`,
+        other.home,
+      );
+    }
   }
   const beginning = log(
     sim,
@@ -1701,7 +1733,7 @@ function createChainSimulation(seed = 7): Simulation {
   return sim;
 }
 
-/** Fresh game galaxy: hyperlane-web spiral with the Terran Union and nine alien powers. */
+/** Fresh game galaxy: hyperlane-web spiral with the Terran Union, Cogitum machine intelligence and the Great Hive. */
 export function createNewGalaxy(seed = 7): Simulation {
   return createChainSimulation(seed);
 }
@@ -4266,6 +4298,22 @@ function reviewDiplomacy(
   }
   for (const relation of sim.relations) {
     const [firstId, secondId] = relation.factions;
+    const hive =
+      isHiveFaction(sim.factions[firstId]) ? sim.factions[firstId] :
+      isHiveFaction(sim.factions[secondId]) ? sim.factions[secondId] : undefined;
+    if (hive) {
+      // The Great Hive never negotiates: no accords, trade, rivalry, truce or
+      // lapse to neutrality. Any Hive relation remains a permanent war.
+      if (relation.status !== "war")
+        changeRelation(
+          sim,
+          relation,
+          "war",
+          `${hive.name} acknowledges no treaty and falls upon ${sim.factions[firstId === hive.id ? secondId : firstId].name}.`,
+          hive.home,
+        );
+      continue;
+    }
     const first = ports.get(firstId);
     const second = ports.get(secondId);
     const pair = `${sim.factions[firstId].name} and ${sim.factions[secondId].name}`;
@@ -4495,16 +4543,10 @@ function foundCivilization(
 }
 
 function reviewIndependence(sim: Simulation, ports: Map<number, PortSite[]>) {
-  // Hyperlane-web galaxies hold 1,000-1,400 stars, so uncapped independence
-  // reviews would mint hundreds of splinter civilizations and quadratically
-  // explode diplomacy relations/saves (and review CPU) long before year 40k.
-  // Stop automatic foundings at the shared crowding cap; explicit god actions
-  // and crises remain available.
-  if (
-    sim.galaxy === "chain" &&
-    sim.factions.length >= FACTION_CROWDING_CAP
-  )
-    return false;
+  // Every new EPOCH galaxy is a fixed three-power struggle (Terran, machine
+  // intelligence, Hive): colonies never declare independence and no fourth
+  // civilization can ever appear. Legacy galaxies keep their old review.
+  if (isThreePowerGalaxy(sim)) return false;
   const seats = new Set(sim.factions.map((faction) => faction.home));
   for (const [owner, sites] of ports) {
     if (sites.length < 3) continue;
@@ -4985,6 +5027,44 @@ function chainNeighboursByStar(
  * militarization in genuine peace; then launch invasions and supply
  * convoys under the statuses judged above.
  */
+/**
+ * Hive devouring: on capturing a world, the Great Hive consumes a quarter of
+ * the surviving civilians (never the newly landed troops). Devoured people
+ * count as civilian war deaths, and a quarter of their number (kt) becomes
+ * food in the captured port through the normal production ledger.
+ */
+export function devourCapturedSystem(sim: Simulation, star: Star): void {
+  const population = Number.isFinite(star.population)
+    ? Math.max(0, star.population)
+    : 0;
+  const troops = Math.min(
+    population,
+    Number.isFinite(star.troops) ? Math.max(0, star.troops) : 0,
+  );
+  const civilians = Math.max(0, population - troops);
+  const devoured = civilians * 0.25;
+  if (!(devoured > 1e-9)) return;
+  star.population = Math.max(0, population - devoured);
+  sim.civilianWarDeaths = (Number.isFinite(sim.civilianWarDeaths)
+    ? sim.civilianWarDeaths
+    : 0) + devoured;
+  const port = star.facilities.find((facility) => facility.kind === "port");
+  const food = devoured * 0.25;
+  if (port && Number.isFinite(food) && food > 0)
+    produce(sim, port.inventory, "food", food);
+  const faction = sim.factions[star.owner];
+  const people = Number(devoured.toFixed(2));
+  const kt = Number(food.toFixed(2));
+  log(
+    sim,
+    "conflict",
+    port && kt > 0
+      ? `${faction?.name ?? "The Hive"} devours ${people} million civilians at ${star.name}; ${kt} kt of biomass becomes food in the captured port.`
+      : `${faction?.name ?? "The Hive"} devours ${people} million civilians at ${star.name}.`,
+    star.id,
+  );
+}
+
 export function reviewWar(sim: Simulation) {
   const ports = portsByFaction(sim);
   const portStars = portStarsFrom(ports);
@@ -5213,6 +5293,9 @@ export function reviewWar(sim: Simulation) {
     const first = sim.factions[firstId];
     const second = sim.factions[secondId];
     if (!first || !second) continue;
+    // Wars with the Great Hive never end in armistice, stalemate peace or
+    // truce; the swarm fights until one side is gone.
+    if (isHiveFaction(first) || isHiveFaction(second)) continue;
     const pair = `${first.name} and ${second.name}`;
     if (relation.status === "war") {
       const firstForce = fieldableCached(firstId);
@@ -5608,6 +5691,8 @@ export function tick(
           salvageMetal: (siegeBefore?.salvageRecovered ?? 0) + summary.salvageMetal,
           siegeYears,
         });
+        if (isHiveFaction(sim.factions[star.owner]))
+          devourCapturedSystem(sim, star);
         onLeaderCapture(sim, star.owner, ownerBefore, star.id);
       }
     }
@@ -5753,6 +5838,15 @@ export function intervene(
 ): ActionResult {
   const star = sim.stars.find((s) => s.id === starId);
   if (!star) return { ok: false, message: "Select a star system first." };
+  if (
+    (action === "seed" || action === "independence") &&
+    isThreePowerGalaxy(sim)
+  )
+    return {
+      ok: false,
+      message:
+        "This galaxy is a fixed three-power struggle — no new civilization can be founded.",
+    };
   if (star.destroyed)
     return { ok: false, message: "Only the remnants of this system remain." };
   if (
@@ -6447,6 +6541,12 @@ export function migrateSimulation(value: unknown): Simulation | null {
     }
   }
   for (const faction of sim.factions) {
+    if (
+      faction.archetype !== "human" &&
+      faction.archetype !== "machine" &&
+      faction.archetype !== "hive"
+    )
+      delete faction.archetype;
     faction.lineage ??= "human";
     // Militarization: older saves start at their disposition floor — no invented history.
     faction.militarization = Number.isFinite(faction.militarization)

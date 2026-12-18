@@ -874,7 +874,7 @@ const BULGE_MAX_RADIUS = 170;
 const CORE_RADIUS = 180;
 const INNER_BAND_END = 540;
 const SECTOR_COUNT = 6;
-const HOME_SLOTS = 10;
+const HOME_SLOTS = 3;
 /**
  * Home-world quality floor: a starting capital must sit on a well-connected
  * local web star (at least two short lanes), never on a sparse leaf behind a
@@ -997,13 +997,6 @@ const RESERVED_HOME_NAMES: readonly string[] = [
   "Sol",
   "Arcturus",
   "Vega",
-  "Tau Ceti",
-  "Mizar",
-  "Alcor",
-  "Cursa",
-  "Nashira",
-  "Denebola",
-  "Zosma",
 ];
 
 /**

@@ -17,7 +17,6 @@ import {
   GALAXY_RADIUS,
   LIGHT_YEARS_PER_UNIT,
 } from "./galacticSpace";
-import { startingAlienSpecies } from "./initialGalaxy";
 
 const ALLOWED_TYPES = [
   "G-type main sequence",
@@ -38,18 +37,7 @@ const EXPECTED_TYPE_SHARES: Record<string, number> = {
   "B-type blue giant": 0.04,
 };
 
-const RESERVED_HOME_NAMES = [
-  "Sol",
-  "Arcturus",
-  "Vega",
-  "Tau Ceti",
-  "Mizar",
-  "Alcor",
-  "Cursa",
-  "Nashira",
-  "Denebola",
-  "Zosma",
-];
+const RESERVED_HOME_NAMES = ["Sol", "Arcturus", "Vega"];
 
 const INNER_SECTOR_NAMES = [
   "Orion Reach",
@@ -857,25 +845,23 @@ test("fully random every time: many seeds give distinct layouts, orientations an
 // Homes
 // ---------------------------------------------------------------------------
 
-test("homes: ten well-spread web stars with reserved names; Sol is Terran", () => {
+test("homes: three well-spread web stars with reserved names; Sol is Terran", () => {
   const reserved = new Set(RESERVED_HOME_NAMES);
   for (const seed of [7, 42, 2026, 1000, 555555, 31337]) {
     const plan = generateChainGalaxy(seed);
     const n = plan.starCount;
-    assert.equal(plan.homes.length, 10);
+    assert.equal(plan.homes.length, 3);
     assert.deepEqual(
       plan.homes.map((home) => home.factionSlot),
-      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+      [0, 1, 2],
     );
     assert.deepEqual(
       plan.homes.map((home) => home.name),
       RESERVED_HOME_NAMES,
     );
-    // Nine alien slots + Terran slot 0.
-    assert.equal(startingAlienSpecies().length, 9);
 
-    assert.equal(new Set(plan.homes.map((home) => home.starIndex)).size, 10);
-    assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 10);
+    assert.equal(new Set(plan.homes.map((home) => home.starIndex)).size, 3);
+    assert.equal(new Set(plan.homes.map((home) => home.starId)).size, 3);
     const homeIndices = plan.homes.map((home) => home.starIndex);
     const homeIndexSet = new Set(homeIndices);
 
@@ -906,18 +892,18 @@ test("homes: ten well-spread web stars with reserved names; Sol is Terran", () =
       `seed ${seed}: homes never reach the outer galaxy (max radius ${maxRadius.toFixed(0)})`,
     );
     assert.ok(
-      minRadius <= 650,
+      minRadius <= 720,
       `seed ${seed}: homes all hug the rim (min radius ${minRadius.toFixed(0)})`,
     );
     assert.ok(
-      maxRadius - minRadius >= 250,
+      maxRadius - minRadius >= 200,
       `seed ${seed}: home radii barely spread (${minRadius.toFixed(0)}..${maxRadius.toFixed(0)})`,
     );
     const homeQuadrants = new Set(
       homeIndices.map((index) => quadrantOf(plan.stars[index])),
     );
     assert.ok(
-      homeQuadrants.size >= 3,
+      homeQuadrants.size >= 2,
       `seed ${seed}: homes cover only ${homeQuadrants.size} quadrants`,
     );
 
@@ -958,7 +944,7 @@ test("homes: ten well-spread web stars with reserved names; Sol is Terran", () =
     }
     // Reserved names belong only to home stars and never repeat elsewhere.
     const reservedStars = plan.stars.filter((star) => reserved.has(star.name));
-    assert.equal(reservedStars.length, 10);
+    assert.equal(reservedStars.length, 3);
     for (let i = 0; i < plan.stars.length; i++) {
       if (!homeIndexSet.has(i)) assert.ok(!reserved.has(plan.stars[i].name));
     }
@@ -994,14 +980,13 @@ test("home slots are shuffled and Terran lands at varied spots across the web", 
     `Terran radius barely moved: ${Math.min(...solRadii).toFixed(0)}..${Math.max(...solRadii).toFixed(0)}`,
   );
   assert.ok(
-    solStars.size >= 20,
+    solStars.size >= 15,
     `expected Terran to land on different stars, saw ${solStars.size} of 25`,
   );
   assert.ok(
-    homeOrders.size >= 20,
+    homeOrders.size >= 4,
     `expected shuffled faction assignments, got ${homeOrders.size} of 25`,
   );
-  assert.ok(!homeOrders.has("0,1,2,3,4,5,6,7,8,9"));
 });
 
 // ---------------------------------------------------------------------------
@@ -1203,7 +1188,7 @@ test("hopDistancesFrom walks the generated lane graph (BFS, cached)", () => {
   }
   // Cached: repeated calls return the same map instance.
   assert.equal(hopDistancesFrom(graph, "sol"), solHops);
-  const home = plan.homes[3].starId;
+  const home = plan.homes[1].starId;
   const homeHops = hopDistancesFrom(graph, home);
   assert.equal(homeHops.get(home), 0);
   assert.ok((homeHops.get("sol") ?? Infinity) >= 4);

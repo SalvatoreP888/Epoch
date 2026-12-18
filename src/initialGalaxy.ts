@@ -22,6 +22,13 @@ export interface AlienSpeciesSeed {
   readonly developed: boolean;
 }
 
+export type ChainPowerArchetype = "machine" | "hive";
+
+/** Starting non-human power in a three-power hyperlane-web galaxy. */
+export interface ChainPowerSeed extends AlienSpeciesSeed {
+  readonly archetype: ChainPowerArchetype;
+}
+
 export interface InitialAlienEntry {
   /** Index into `sim.stars` / `PRIMARY_SYSTEM_COUNT` primary systems. */
   readonly starIndex: number;
@@ -197,4 +204,43 @@ export function initialAlienRoster(seed: number): InitialAlienEntry[] {
     starId: primaryStarId(entry.starIndex),
     developed: entry.tier === "major",
   }));
+}
+
+const CHAIN_POWERS: readonly ChainPowerSeed[] = [
+  {
+    archetype: "machine",
+    name: "Cogitum Collective",
+    color: "#7dd3fc",
+    disposition: "Scientific",
+    drive: 0.26,
+    population: 5200,
+    defense: 115,
+    description:
+      "A single machine intelligence that thinks in shipyards and treats the galaxy as an engineering problem.",
+    tier: "major",
+    developed: true,
+  },
+  {
+    archetype: "hive",
+    name: "The Great Hive",
+    color: "#c084fc",
+    disposition: "Militarist",
+    drive: 0.25,
+    population: 6000,
+    defense: 125,
+    description:
+      "A ravenous hive-mind of bio-ships and broods that exists only to consume.",
+    tier: "major",
+    developed: true,
+  },
+];
+
+/**
+ * The two non-human starting powers of a fresh three-power chain galaxy:
+ * the Cogitum machine intelligence and the Great Hive. Fresh copies so
+ * callers cannot mutate the shared rows. The nine-alien legacy roster above
+ * stays untouched for `createSimulation` and old saves.
+ */
+export function startingChainPowers(): ChainPowerSeed[] {
+  return CHAIN_POWERS.map((entry) => ({ ...entry }));
 }

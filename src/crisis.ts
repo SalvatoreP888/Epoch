@@ -638,6 +638,9 @@ function spawnCrisis(sim: Simulation, api: SimApi, crisis: CrisisState): void {
 }
 
 function reviewEndgame(sim: Simulation, api: SimApi): void {
+  // The three-power hyperlane galaxy has no endgame crisis faction: its
+  // roster is permanently the Terran Union, Cogitum and the Great Hive.
+  if (sim.galaxy === "chain") return;
   const counts = ownedCounts(sim);
   let crisis = sim.crisis;
 
