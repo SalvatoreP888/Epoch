@@ -1579,7 +1579,6 @@ function createChainSimulation(seed = 7): Simulation {
     const star = sim.stars[home.starIndex];
     if (!star) continue;
     const id = sim.factions.length;
-    const hive = entry.archetype === "hive";
     star.owner = id;
     star.population = entry.population;
     star.troops = 0;
@@ -1613,12 +1612,8 @@ function createChainSimulation(seed = 7): Simulation {
       warSupport: 60,
       homeFront: { battles: 0, systems: 0 },
     };
-    for (const existing of sim.factions) {
-      const relation = newRelation(existing.id, id, sim.year);
-      // The Great Hive starts at war with both other powers and never negotiates.
-      if (hive) relation.status = "war";
-      sim.relations.push(relation);
-    }
+    for (const existing of sim.factions)
+      sim.relations.push(newRelation(existing.id, id, sim.year));
     sim.factions.push(faction);
     initIdentity(sim, faction);
     initLeaders(sim, faction);
@@ -1696,13 +1691,21 @@ function createChainSimulation(seed = 7): Simulation {
   }
   const hive = sim.factions.find((faction) => faction.archetype === "hive");
   if (hive) {
-    for (const other of sim.factions) {
-      if (other.id === hive.id) continue;
-      log(
+    // Open through the normal diplomacy path so war records, aims and
+    // Almanac declarations exist from year 2200 (War Board reads them).
+    for (const relation of sim.relations) {
+      if (!relation.factions.includes(hive.id)) continue;
+      if (relation.status === "war") continue;
+      const otherId =
+        relation.factions[0] === hive.id
+          ? relation.factions[1]
+          : relation.factions[0];
+      changeRelation(
         sim,
-        "diplomacy",
-        `${hive.name} falls upon ${other.name} without warning or terms.`,
-        other.home,
+        relation,
+        "war",
+        `${hive.name} falls upon ${sim.factions[otherId].name} without warning or terms.`,
+        hive.home,
       );
     }
   }

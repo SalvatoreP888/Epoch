@@ -395,6 +395,8 @@ test("relations are 3 pairs (one neutral, two Hive wars) and opening events keep
   assert.equal(pairs.get("0-1"), "neutral");
   assert.equal(pairs.get("0-2"), "war");
   assert.equal(pairs.get("1-2"), "war");
+  assert.equal(sim.wars.length, 2, "two active Hive wars exist as war records");
+  assert.ok(sim.wars.every((war) => war.endYear === undefined && war.startYear === 2200));
 
   assert.equal(sim.events.length, 7);
   assert.equal(sim.events[0].type, "logistics");
