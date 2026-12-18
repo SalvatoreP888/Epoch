@@ -11,7 +11,12 @@ import type { AlmanacEntry } from "../simApi";
 import { identityOf, modifiersForIdentity } from "../identity";
 import { currentLeaders } from "../leaders";
 import { factionTimeline } from "../story";
-import { FactionCrest, aliveFactions, factionPresence } from "./Civilizations";
+import {
+  FactionCrest,
+  aliveFactions,
+  factionKindLabel,
+  factionPresence,
+} from "./Civilizations";
 import {
   Meter,
   civicEntry,
@@ -194,6 +199,8 @@ export default function AlmanacEmpires({
   const timeline = factionTimeline(sim, faction.id, 30);
   const isChampion = championId === faction.id;
   const isTerran = faction.id === 0 || faction.name === "Terran Union";
+  const chainGalaxy = sim.galaxy === "chain";
+  const rosterCount = alive.length || roster.length;
 
   return (
     <div className="obs-almanac-empires">
@@ -201,10 +208,14 @@ export default function AlmanacEmpires({
         <div className="obs-almanac-section-head">
           <h2>Empires</h2>
           <small>
-            {alive.length || roster.length}{" "}
-            {(alive.length || roster.length) === 1
-              ? "civilization"
-              : "civilizations"}
+            {rosterCount}{" "}
+            {chainGalaxy
+              ? rosterCount === 1
+                ? "power"
+                : "powers"
+              : rosterCount === 1
+                ? "civilization"
+                : "civilizations"}
           </small>
         </div>
         <div className="obs-almanac-factions">
@@ -269,7 +280,7 @@ export default function AlmanacEmpires({
             <FactionCrest faction={faction} />
             <div>
               <p>
-                {faction.lineage === "human" ? "Human" : "Alien"} ·{" "}
+                {factionKindLabel(faction)} ·{" "}
                 {faction.disposition}
                 {isTerran ? " · Your home empire" : ""}
               </p>
