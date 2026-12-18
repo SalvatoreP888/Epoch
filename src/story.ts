@@ -644,7 +644,9 @@ function detectAggressor(sim: Simulation, relation: FactionRelation): [number, n
         message.startsWith(`${name} declares war`) ||
         message.startsWith(`${name} renewed war`) ||
         message.startsWith(`${name} renews war`) ||
-        message.startsWith(`${name} opened hostilities`)
+        message.startsWith(`${name} opened hostilities`) ||
+        message.startsWith(`${name} falls upon`) ||
+        message.startsWith(`${name} acknowledges no treaty and falls upon`)
       ) {
         return [candidate, other];
       }
@@ -804,6 +806,30 @@ export function onRelationChange(
       importance: 6,
     });
   }
+}
+
+/** Record the first meeting of two non-Hive powers in the Almanac. */
+export function onFirstContact(
+  sim: Simulation,
+  relation: FactionRelation,
+): void {
+  if (!sim || !relation || !Array.isArray(relation.factions)) return;
+  ensureStoryState(sim);
+  const [firstId, secondId] = relation.factions;
+  const first = factionName(sim, firstId);
+  const second = factionName(sim, secondId);
+  const message =
+    relation.lastChange?.message ?? `${first} and ${second} made first contact.`;
+  const starId = relation.lastChange?.starId ?? relation.ports?.[0];
+  addAlmanac(sim, {
+    year: sim.year,
+    kind: "diplomacy",
+    headline: `First contact: ${first} and ${second}`,
+    text: message,
+    factionIds: [firstId, secondId],
+    ...(starId ? { starId } : {}),
+    importance: 7,
+  });
 }
 
 export function onFactionFounded(

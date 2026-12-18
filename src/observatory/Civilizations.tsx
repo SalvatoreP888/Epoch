@@ -412,7 +412,7 @@ export default function Civilizations({
             {relations.length === 0 && (
               <p className="obs-empty">
                 {chainGalaxy
-                  ? "Relations between the surviving powers will be recorded here."
+                  ? "No first contact yet. The powers do not know the others exist; relations begin when their ports meet."
                   : "Relations will appear as new civilizations emerge."}
               </p>
             )}

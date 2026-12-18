@@ -143,7 +143,8 @@ test("createNewGalaxy seeds 3 powers with chain homes and claims for multiple se
     assert.equal(sim.stars.length, expectedStars);
     assert.equal(plan.starCount, expectedStars);
     assert.equal(sim.factions.length, 3);
-    assert.equal(sim.relations.length, 3);
+    assert.equal(sim.relations.length, 0);
+    assert.equal(sim.wars.length, 0);
 
     // Every star matches the generator seed, with finite fields and unique
     // ids/names; every unclaimed star stays lightweight (lazy worlds).
@@ -378,45 +379,33 @@ test("createNewGalaxy seeds 3 powers with chain homes and claims for multiple se
   }
 });
 
-test("relations are 3 pairs (one neutral, two Hive wars) and opening events keep Terran top 3", () => {
+test("powers begin unaware: no relations, wars or contact events at 2200", () => {
   const sim = createNewGalaxy(7);
-  assert.equal(sim.relations.length, 3);
-  const pairs = new Map<string, string>();
-  for (const relation of sim.relations) {
-    assert.equal(relation.sinceYear, 2200);
-    assert.equal(relation.pressure, 0);
-    assert.equal(relation.grievance, 0);
-    const [a, b] = relation.factions;
-    assert.ok(a >= 0 && a < 3 && b >= 0 && b < 3 && a !== b);
-    const key = a < b ? `${a}-${b}` : `${b}-${a}`;
-    pairs.set(key, relation.status);
-  }
-  assert.equal(pairs.size, 3);
-  assert.equal(pairs.get("0-1"), "neutral");
-  assert.equal(pairs.get("0-2"), "war");
-  assert.equal(pairs.get("1-2"), "war");
-  assert.equal(sim.wars.length, 2, "two active Hive wars exist as war records");
-  assert.ok(sim.wars.every((war) => war.endYear === undefined && war.startYear === 2200));
+  assert.equal(sim.factions.length, 3);
+  assert.equal(sim.relations.length, 0);
+  assert.equal(sim.wars.length, 0);
+  assert.equal(sim.crisis, undefined);
 
-  assert.equal(sim.events.length, 7);
+  assert.equal(sim.events.length, 5);
   assert.equal(sim.events[0].type, "logistics");
   assert.ok(sim.events[0].message.includes("departed Sol"));
   assert.equal(sim.events[1].type, "research");
   assert.equal(sim.events[2].type, "founding");
   assert.ok(sim.events[2].message.startsWith("The Long Dawn begins in Sol"));
-  const warEvents = sim.events.slice(3, 5);
-  assert.equal(warEvents.length, 2);
-  for (const event of warEvents) {
-    assert.equal(event.type, "diplomacy");
-    assert.ok(event.message.includes("The Great Hive falls upon"));
-  }
+  assert.ok(
+    sim.events.every(
+      (event) => event.type !== "diplomacy" && !event.message.includes("falls upon"),
+    ),
+    "no opening Hive war or first-contact event exists before meeting",
+  );
   assert.deepEqual(
-    new Set(sim.events.slice(5).map((event) => event.message)),
+    new Set(sim.events.slice(3).map((event) => event.message)),
     new Set(sim.factions.slice(1).map((faction) => faction.founding!.event.message)),
   );
-  // Structured almanac records the Long Dawn and both rival foundings.
+  // Structured almanac records the Long Dawn and both rival foundings only.
   const foundingAlmanac = sim.almanac.filter((entry) => entry.kind === "founding");
   assert.equal(foundingAlmanac.length, 3);
+  assert.equal(sim.almanac.filter((entry) => entry.kind === "diplomacy").length, 0);
   for (const faction of sim.factions.slice(1)) {
     assert.ok(
       foundingAlmanac.some(
@@ -508,6 +497,8 @@ test("tick(12) runs cleanly on a chain galaxy with every faction alive and holdi
   assert.equal(sim.galaxy, "chain");
   tick(sim, 12);
   assert.equal(sim.year, 2212);
+  assert.equal(sim.relations.length, 0, "distant homes have not met by 2212");
+  assert.equal(sim.wars.length, 0);
   for (const faction of sim.factions) {
     const systems = sim.stars.filter(
       (star) => star.owner === faction.id && !star.destroyed,
@@ -548,7 +539,8 @@ test("loadGame fresh fallback starts a new three-power chain galaxy", () => {
       fresh.factions.slice(1).map((faction) => faction.name),
       startingChainPowers().map((entry) => entry.name),
     );
-    assert.equal(fresh.relations.length, 3);
+    assert.equal(fresh.relations.length, 0);
+    assert.equal(fresh.wars.length, 0);
     assert.ok(
       fresh.stars.length >= CHAIN_GALAXY_MIN_STARS &&
         fresh.stars.length <= CHAIN_GALAXY_MAX_STARS,

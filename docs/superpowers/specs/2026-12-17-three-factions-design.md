@@ -1,7 +1,7 @@
 # Three Powers — Human, Machine Intelligence and Tyranid Hive — Design
 
 Date: 2026-12-17
-Status: awaiting human approval
+Status: implemented; updated for first-contact requirement ("none should know about each other until meeting")
 
 ## Intent
 
@@ -18,8 +18,17 @@ is a full Tyranid-style threat, not just flavor.
   0 Terran Union (human), 1 Machine Intelligence, 2 The Great Hive.
 - Three widely separated home star systems chosen by the existing graph-aware
   home sampler, using reserved names Sol, Arcturus and Vega.
-- Initial diplomacy: Terran ↔ Machine neutral; Terran ↔ Hive war;
-  Machine ↔ Hive war. Event log records the two opening Hive wars.
+- Initial diplomacy (first-contact requirement): all three powers begin
+  unaware of one another in 2200. There are no relations, war records or
+  opening Hive wars. A chain-only first-contact review creates a pair's
+  relation once operating ports of both powers come within diplomatic range:
+  Terran ↔ Machine start neutral with a recorded "First contact" event and can
+  later open normal accords/rivalries; any first contact involving the Hive
+  immediately opens war ("falls upon ... without warning or terms") with a
+  WarRecord and Almanac entry. Until that meeting there is no trade,
+  hostility, mobilization, relation display or War Room war between them.
+  Pairwise contacts are independent: one pair may meet while another remains
+  unaware.
 - No new civilizations can ever appear in a chain galaxy: automatic
   independence foundings, occupation revolts, periphery breakaways, endgame
   crisis faction spawns, and the god tools "Spawn alien empire" / "Grant
@@ -37,10 +46,11 @@ is a full Tyranid-style threat, not just flavor.
     modifiers hit the clamp caps for growth (1.5), garrison cap (1.4),
     aggression (1.5) and expansion (1.5), while keeping the Swarm doctrine's
     cheaper-but-weaker swarm trade-off.
-  - Starts at war with both other powers and can never leave war with them:
-    no truce, armistice, accord, trade, rivalry or neutrality involving the
-    Hive. War exhaustion/stalemate reviews never end a war that includes the
-    Hive; the Hive cannot receive or open trade.
+  - Begins unaware like the other powers; on its first contact with a power
+    it immediately falls upon them without warning. Once at war with a power
+    it can never leave war: no truce, armistice, accord, trade, rivalry or
+    neutrality involving the Hive. War exhaustion/stalemate reviews never end
+    a war that includes the Hive; the Hive cannot receive or open trade.
   - **Devouring**: whenever the Hive captures an enemy system through ground
     battle, it devours 25% of the remaining **civilian** population (excluding
     the newly landed Hive garrison); the devoured population is added to
@@ -117,8 +127,10 @@ is a full Tyranid-style threat, not just flavor.
   - `intervene("seed" | "independence")` rejects chain galaxies with a plain
     message; App God tools menu hides those two options in chain games.
 - Hive rules (`isHiveFaction`):
-  - `reviewDiplomacy`: relations involving the Hive are skipped except for
-    keeping the war status (no accord/rivalry/trade/neutral transitions).
+  - `reviewDiplomacy`: existing relations involving the Hive are skipped
+    except for keeping the war status (no accord/rivalry/trade/neutral
+    transitions); absent relations are not created here (first contact owns
+    creation).
   - `reviewWar`: war termination/truce logic skips any relation involving the
     Hive (no armistice exhaustion/stalemate truce).
   - Devouring on Hive capture in the ground-battle capture path: 25% of
@@ -145,11 +157,16 @@ is a full Tyranid-style threat, not just flavor.
 
 - Update chain-specific tests (`initialGalaxy`, `chainGalaxy`,
   `chainTravel`, `galaxyIntegration`, persistence) to expect 3 factions,
-  3 homes, 3 relations (1 neutral + 2 wars), machine/hive cards, initial wars,
-  no factions added over long runs, Hive relations never truce/accord, god
-  founding rejected, and Hive devour-on-capture behavior with ledger check.
+  3 homes, zero initial relations/wars/contact events, machine/hive cards,
+  first-contact neutral relations + Almanac entry for Terran/Machine,
+  immediate Hive war with WarRecord/Almanac on meeting, the unmet third power
+  staying relationless, no factions added over long runs, Hive relations
+  never truce/accord, god founding rejected, and Hive devour-on-capture
+  behavior with ledger check.
 - Keep all legacy tests for `createSimulation`, old v5/v6 saves, and 10-civ
   legacy behavior green (update only tests that intentionally pinned the old
   chain starting roster).
 - Full suite + production build + live preview browser check (fresh seed
-  shows 3 powers, 2 wars, no new factions; save/load round-trip).
+  shows 3 powers, 0 wars / peaceful War Room, no first-contact relations at
+  2200; forced nearby port triggers first contact; no new factions;
+  save/load round-trip).

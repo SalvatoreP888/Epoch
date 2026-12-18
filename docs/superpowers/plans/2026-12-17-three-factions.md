@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Legacy `createSimulation`/`initialAlienRoster`/`startingAlienSpecies` nine-alien behavior stays unchanged; old v5/v6 saves load.
-- New chain galaxy: exactly 3 factions, 3 homes (`HOME_SLOTS=3`, reserved names `Sol`, `Arcturus`, `Vega`), 3 relations: 0–1 neutral, 0–2 war, 1–2 war.
+- New chain galaxy: exactly 3 factions, 3 homes (`HOME_SLOTS=3`, reserved names `Sol`, `Arcturus`, `Vega`), and **zero initial relations/wars** until first contact. First-contact review creates 0-1 as neutral (Almanac "First contact") or any Hive pair as immediate permanent war; unmet pairs remain relationless. (Superseded the original 2200 neutral/two-war opening.)
 - No new factions in chain galaxies from independence, revolts, breakaways, crisis, or god seed/independence actions.
 - Hive identity: exclusive closed-card parts, modifiers clamp to growth 1.5 / garrisonCap 1.4 / aggression 1.5 / expansion 1.5; old identity pools unchanged.
 - Hive never truce/accord/trade/rivalry/neutral with anyone: wars involving Hive never end; reviewDiplomacy skips Hive relations.
@@ -62,7 +62,7 @@
 - `createChainSimulation` builds Terran (archetype `"human"`), machine and hive via `startingChainPowers()`; assigns forced identities:
   - machine: `MACHINE_IDENTITY` + `faction.mods = modifiersForIdentity(MACHINE_IDENTITY)`
   - hive: `HIVE_IDENTITY` + `faction.mods = modifiersForIdentity(HIVE_IDENTITY)`
-- Relations: newRelation(0,1) neutral; newRelation(0,2) war; newRelation(1,2) war; log two opening war events. Terran and machine/hive `lineage`: machine/hive `"alien"`; `faction.archetype` set. `humanShare=0` for machine/hive.
+- Relations: none pushed at creation; all 3 powers start unaware. First-contact helpers create relations only when ports meet (neutral first contact for 0-1, immediate Hive war for Hive pairs); no opening war events. Terran and machine/hive `lineage`: machine/hive `"alien"`; `faction.archetype` set. `humanShare=0` for machine/hive.
 - `migrateSimulation` validates/preserves optional archetype (`human`/`machine`/`hive` only; delete invalid), legacy saves unchanged.
 - Existing chain initial Peregrine voyage/events/ledger structure adjusted for 3 powers (tests rewritten).
 
@@ -108,5 +108,5 @@
 - [ ] **Step 1:** Update copy to 3 powers (human/machine/hive), no rebellions, Hive devouring; keep dynamic counts where available.
 - [ ] **Step 2:** Rewrite chain-specific expectations/tests; add full coverage for new rules.
 - [ ] **Step 3:** `npm.cmd test`, `npm.cmd run build`.
-- [ ] **Step 4:** Browser smoke local preview: fresh seed shows 3 factions, 2 active wars, no new factions after 1000× run, save/load, god buttons hidden.
+- [ ] **Step 4:** Browser smoke local preview: fresh seed shows 3 factions, 0 active wars before first contact, no new factions after 1000x run, save/load, god buttons hidden.
 - [ ] **Step 5:** Commit docs/tests; summary report.

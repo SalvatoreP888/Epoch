@@ -36,6 +36,7 @@ import {
 } from "./hyperlanes";
 import { startingChainPowers } from "./initialGalaxy";
 import { generateChainGalaxy } from "./chainGalaxy";
+import { newRelation } from "./diplomacy";
 import { syncWorlds, type RouteHop } from "./worlds";
 
 const approx = (actual: number, expected: number, tolerance = 1e-9, label = "") =>
@@ -363,13 +364,9 @@ test("hyperlane web planning enforces fuel limits and return reserves, and allow
   approx(refuelled.totalYears, 4 * jump, 1e-9);
 
   waypoint.owner = 1;
-  const relation = sim.relations.find(
-    (candidate) =>
-      (candidate.factions[0] === 0 && candidate.factions[1] === 1) ||
-      (candidate.factions[0] === 1 && candidate.factions[1] === 0),
-  );
-  assert.ok(relation);
+  const relation = newRelation(0, 1, sim.year);
   relation.status = "accord";
+  sim.relations.push(relation);
   const accordPlan = planVoyage(sim, sol, target, 0, "colony");
   assert.ok(accordPlan.ok, accordPlan.reason);
   assert.equal(accordPlan.hops.length, 4);
@@ -397,13 +394,9 @@ test("long web voyage crosses the galaxy hop by hop, refuels at owned/accord por
   );
   const path = pathIds.map((id) => byId.get(id)!);
   for (const star of sim.stars) clearStar(star);
-  const relation = sim.relations.find(
-    (candidate) =>
-      (candidate.factions[0] === 0 && candidate.factions[1] === 1) ||
-      (candidate.factions[0] === 1 && candidate.factions[1] === 0),
-  );
-  assert.ok(relation);
+  const relation = newRelation(0, 1, sim.year);
   relation.status = "accord";
+  sim.relations.push(relation);
   const portEvery = 3;
   const portIds = new Set<string>();
   for (let offset = 0; offset < hopsTarget; offset++) {
@@ -583,17 +576,8 @@ test("createNewGalaxy builds the three-power hyperlane galaxy with homes and ope
   assert.equal(sim.year, 2200);
   assert.ok(sim.stars.length >= 1000 && sim.stars.length <= 1400);
   assert.equal(sim.factions.length, 3);
-  assert.equal(sim.relations.length, 3);
-  const pairs = new Map<string, string>();
-  for (const relation of sim.relations) {
-    assert.equal(relation.sinceYear, 2200);
-    const [a, b] = relation.factions;
-    assert.ok(a >= 0 && b < 3 && a < b);
-    pairs.set(`${a}-${b}`, relation.status);
-  }
-  assert.equal(pairs.get("0-1"), "neutral");
-  assert.equal(pairs.get("0-2"), "war");
-  assert.equal(pairs.get("1-2"), "war");
+  assert.equal(sim.relations.length, 0, "the powers begin unaware of one another");
+  assert.equal(sim.wars.length, 0, "no war exists before first contact");
 
   const numericFields = [
     "x",
@@ -703,8 +687,8 @@ test("createNewGalaxy builds the three-power hyperlane galaxy with homes and ope
     assert.equal(sim.stars[home.starIndex].owner, home.factionSlot);
   }
 
-  // Opening events and almanac.
-  assert.equal(sim.events.length, 7);
+  // Opening events and almanac: no war or contact events before meeting.
+  assert.equal(sim.events.length, 5);
   assert.equal(sim.events[0].type, "logistics");
   assert.ok(sim.events[0].message.includes("departed Sol"));
   assert.ok(sim.events[0].message.includes("first colony voyage"));
@@ -712,22 +696,22 @@ test("createNewGalaxy builds the three-power hyperlane galaxy with homes and ope
   assert.equal(sim.events[2].type, "founding");
   assert.ok(sim.events[2].message.startsWith("The Long Dawn begins in Sol"));
   assert.equal(terran.founding?.event.message, sim.events[2].message);
-  const conflictMessages = new Set(
-    sim.events.slice(3, 5).map((event) => event.message),
-  );
-  assert.equal(conflictMessages.size, 2);
-  for (const message of conflictMessages)
-    assert.ok(message.includes("The Great Hive falls upon"));
-  const rivalFoundingMessages = new Set(
-    sim.events.slice(5).map((event) => event.message),
+  assert.ok(
+    sim.events.every(
+      (event) => !event.message.includes("falls upon") && event.type !== "diplomacy",
+    ),
   );
   assert.deepEqual(
-    rivalFoundingMessages,
+    new Set(sim.events.slice(3).map((event) => event.message)),
     new Set(sim.factions.slice(1).map((faction) => faction.founding!.event.message)),
   );
   assert.equal(
     sim.almanac.filter((entry) => entry.kind === "founding").length,
     3,
+  );
+  assert.equal(
+    sim.almanac.filter((entry) => entry.kind === "diplomacy").length,
+    0,
   );
 
   // Humanity's first colony ship is already in transit along a web neighbor.

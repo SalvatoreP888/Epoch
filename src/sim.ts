@@ -40,6 +40,7 @@ import {
   noteEvent,
   onCapture,
   onFactionFounded,
+  onFirstContact,
   onRelationChange,
   onWorldConsumed,
 } from "./story";
@@ -1612,8 +1613,8 @@ function createChainSimulation(seed = 7): Simulation {
       warSupport: 60,
       homeFront: { battles: 0, systems: 0 },
     };
-    for (const existing of sim.factions)
-      sim.relations.push(newRelation(existing.id, id, sim.year));
+    // The three powers begin unaware of one another: no diplomacy relations
+    // exist until a first-contact review establishes them on meeting.
     sim.factions.push(faction);
     initIdentity(sim, faction);
     initLeaders(sim, faction);
@@ -1688,26 +1689,6 @@ function createChainSimulation(seed = 7): Simulation {
     );
     faction.founding = { event };
     onFactionFounded(sim, faction, star);
-  }
-  const hive = sim.factions.find((faction) => faction.archetype === "hive");
-  if (hive) {
-    // Open through the normal diplomacy path so war records, aims and
-    // Almanac declarations exist from year 2200 (War Board reads them).
-    for (const relation of sim.relations) {
-      if (!relation.factions.includes(hive.id)) continue;
-      if (relation.status === "war") continue;
-      const otherId =
-        relation.factions[0] === hive.id
-          ? relation.factions[1]
-          : relation.factions[0];
-      changeRelation(
-        sim,
-        relation,
-        "war",
-        `${hive.name} falls upon ${sim.factions[otherId].name} without warning or terms.`,
-        hive.home,
-      );
-    }
   }
   const beginning = log(
     sim,
@@ -4283,6 +4264,87 @@ function announceAccord(
   );
 }
 
+/**
+ * Establish the first diplomatic relation for a pair that has just met.
+ * Non-Hive powers begin neutral and learn of one another through a first
+ * contact event; the Great Hive immediately falls upon the other power and
+ * opens a permanent war. `rememberPorts` runs first so the contact location
+ * feeds war aims, events and the Relations panel.
+ */
+function establishFirstContact(
+  sim: Simulation,
+  relation: FactionRelation,
+  route: ForeignRoute,
+) {
+  const [firstId, secondId] = relation.factions;
+  const first = sim.factions[firstId];
+  const second = sim.factions[secondId];
+  if (!first || !second) return;
+  const origin = route.origin.star;
+  const destination = route.destination.star;
+  const hive = isHiveFaction(first)
+    ? first
+    : isHiveFaction(second)
+      ? second
+      : undefined;
+  if (hive) {
+    const other = hive.id === firstId ? second : first;
+    const hivePort = origin.owner === hive.id ? origin : destination;
+    const otherPort = origin.owner === other.id ? origin : destination;
+    rememberPorts(relation, hivePort, otherPort);
+    changeRelation(
+      sim,
+      relation,
+      "war",
+      `${hive.name} falls upon ${other.name} without warning or terms.`,
+      otherPort.id,
+    );
+    return;
+  }
+  rememberPorts(relation, origin, destination);
+  changeRelation(
+    sim,
+    relation,
+    "neutral",
+    `${first.name} and ${second.name} made first contact between ${origin.name} and ${destination.name}.`,
+    origin.id,
+  );
+  onFirstContact(sim, relation);
+}
+
+/**
+ * First-contact review for the three-power galaxy: a pair with no relation
+ * has not met yet, and meets once operating ports of both powers come within
+ * diplomatic range. Relations are created only here (never at galaxy start),
+ * so unmet powers never trade, fight, mobilize against or know one another.
+ * Newly established pairs wait for the next diplomacy review to negotiate.
+ */
+function establishFirstContacts(
+  sim: Simulation,
+  ports: Map<number, PortSite[]>,
+  spatial?: PortDistanceTable,
+) {
+  if (!isThreePowerGalaxy(sim)) return;
+  const count = sim.factions.length;
+  for (let firstId = 0; firstId < count; firstId++) {
+    if (!sim.factions[firstId]) continue;
+    for (let secondId = firstId + 1; secondId < count; secondId++) {
+      if (!sim.factions[secondId]) continue;
+      if (relationFor(sim, firstId, secondId)) continue;
+      const firstPorts = ports.get(firstId);
+      const secondPorts = ports.get(secondId);
+      if (!firstPorts?.length || !secondPorts?.length) continue;
+      const route = minRoute(
+        routesBetween(sim, firstPorts, secondPorts, spatial),
+      );
+      if (!route) continue;
+      const relation = newRelation(firstId, secondId, sim.year);
+      sim.relations.push(relation);
+      establishFirstContact(sim, relation, route);
+    }
+  }
+}
+
 function reviewDiplomacy(
   sim: Simulation,
   ports: Map<number, PortSite[]>,
@@ -5455,8 +5517,14 @@ function autonomy(sim: Simulation) {
   const spatial = new PortDistanceTable(sim, portStars);
   // Built after independence review (which may found a civilization and push
   // relations) and shared with diplomacy + the war-dispatch enemy scan below.
-  const index = buildRelationIndex(sim.relations, sim.factions.length);
+  const relationCountBefore = sim.relations.length;
+  let index = buildRelationIndex(sim.relations, sim.factions.length);
   reviewDiplomacy(sim, ports, index, spatial);
+  establishFirstContacts(sim, ports, spatial);
+  // First contacts can establish new relations (and Hive wars); rebuild the
+  // index so same-review war dispatch sees them.
+  if (sim.relations.length !== relationCountBefore)
+    index = buildRelationIndex(sim.relations, sim.factions.length);
   // Browsing the catalogue should never change the simulation's decisions.
   const free = sim.stars.filter((star) =>
     star.owner < 0 && !star.destroyed && !star.id.startsWith("survey-")

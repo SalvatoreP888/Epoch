@@ -348,8 +348,11 @@ export default function WarBoard({
           <ShieldCheck size={34} strokeWidth={1.3} aria-hidden="true" />
           <h3>The galaxy is at peace — for now.</h3>
           <p>
-            No empires are at war. When the drums start, war aims and war
-            weariness will appear here.
+            {sim.galaxy === "chain"
+              ? sim.relations.length === 0
+                ? "No powers are at war. Until first contact, the three powers do not know the others exist."
+                : "No powers are at war. The powers that have met are trading and watching their borders."
+              : "No empires are at war. When the drums start, war aims and war weariness will appear here."}
           </p>
         </div>
       )}

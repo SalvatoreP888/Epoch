@@ -202,6 +202,130 @@ function newGalaxyChain(waypointFuel: number) {
   return { sim, waypoint, destination, origin, path };
 }
 
+/** Place a zero-inventory operating port on an unclaimed star next to Sol. */
+function placePortNearSol(sim: Simulation, owner: number): Star {
+  const hops = hopDistancesFrom(sim, "sol");
+  const star = sim.stars
+    .filter(
+      (candidate) =>
+        candidate.owner < 0 &&
+        !candidate.destroyed &&
+        (hops.get(candidate.id) ?? Infinity) <= 1,
+    )
+    .sort((a, b) => a.id.localeCompare(b.id))[0];
+  assert.ok(star, "an unclaimed star within one hop of Sol exists");
+  star.owner = owner;
+  getWorlds(sim, star);
+  star.facilities = [
+    {
+      id: `${star.id}-contact-port`,
+      kind: "port",
+      name: "Contact relay",
+      inventory: emptyCargo(),
+      production: 0,
+      worldIndex: 0,
+      location: "orbit",
+    },
+  ];
+  star.haulers = [];
+  star.stocks = getInventory(star);
+  syncWorlds(star);
+  return star;
+}
+
+test("first contact: Terran and machine remain unaware until meeting, then open neutral relations", () => {
+  const sim = createNewGalaxy(7);
+  assert.equal(sim.relations.length, 0);
+  assert.equal(sim.wars.length, 0);
+  const contactStar = placePortNearSol(sim, 1);
+
+  tick(sim, 12, observer);
+  assert.equal(sim.year, 2212);
+  assert.equal(sim.relations.length, 1, "only the pair that met has a relation");
+  const relation = sim.relations[0];
+  assert.deepEqual(relation.factions, [0, 1]);
+  assert.equal(relation.status, "neutral");
+  assert.equal(relation.sinceYear, 2212);
+  assert.equal(sim.wars.length, 0, "human-machine first contact is peaceful");
+  assert.ok(relation.ports?.includes("sol"));
+  assert.ok(relation.ports?.includes(contactStar.id));
+  assert.equal(relation.lastChange?.type, "diplomacy");
+  assert.equal(relation.lastChange?.diplomacy?.kind, "neutral");
+  const contactMessage = relation.lastChange?.message ?? "";
+  assert.ok(
+    contactMessage.startsWith(
+      "Terran Union and Cogitum Collective made first contact between ",
+    ),
+  );
+  assert.ok(
+    contactMessage.includes("Sol") && contactMessage.includes(contactStar.name),
+  );
+  const firstContact = sim.almanac.find(
+    (entry) =>
+      entry.kind === "diplomacy" &&
+      entry.headline === "First contact: Terran Union and Cogitum Collective",
+  );
+  assert.ok(firstContact, "first contact is recorded in the Almanac");
+  assert.equal(firstContact?.text, relation.lastChange?.message);
+  assert.deepEqual(firstContact?.factionIds, [0, 1]);
+  assert.ok(!sim.relations.some((entry) => entry.factions.includes(2)));
+  assert.ok(
+    !sim.events.some((event) => event.message.includes("falls upon")),
+    "the unmet Hive has not fallen upon anyone",
+  );
+
+  // Subsequent diplomacy works normally: the next review opens a trade accord.
+  tick(sim, 12, observer);
+  assert.equal(sim.year, 2224);
+  assert.equal(relation.status, "accord");
+  assert.equal(sim.relations.length, 1);
+  assert.equal(sim.wars.length, 0);
+});
+
+test("first contact: the Hive stays peaceful until meeting, then immediately falls upon the power it meets", () => {
+  const sim = createNewGalaxy(7);
+  assert.equal(sim.relations.length, 0);
+  assert.equal(sim.wars.length, 0);
+  const hiveContactStar = placePortNearSol(sim, 2);
+
+  tick(sim, 12, observer);
+  assert.equal(sim.year, 2212);
+  assert.equal(sim.relations.length, 1, "only the Terran-Hive pair has met");
+  const relation = sim.relations[0];
+  assert.deepEqual(relation.factions, [0, 2]);
+  assert.equal(relation.status, "war");
+  assert.equal(relation.sinceYear, 2212);
+  assert.ok(relation.ports?.includes("sol"));
+  assert.ok(relation.ports?.includes(hiveContactStar.id));
+  assert.equal(relation.lastChange?.diplomacy?.kind, "war");
+  assert.equal(
+    relation.lastChange?.message,
+    "The Great Hive falls upon Terran Union without warning or terms.",
+  );
+  assert.equal(relation.lastChange?.starId, "sol");
+  assert.equal(sim.wars.length, 1, "the first-contact war has a WarRecord");
+  const war = sim.wars[0];
+  assert.equal(war.startYear, 2212);
+  assert.equal(war.attackerId, 2);
+  assert.equal(war.defenderId, 0);
+  assert.equal(war.endYear, undefined);
+  assert.ok(war.aims.includes("sol"));
+  const warEntry = sim.almanac.find((entry) => entry.kind === "diplomacy");
+  assert.ok(warEntry, "the Hive war declaration is recorded in the Almanac");
+  assert.equal(warEntry?.headline, "The Great Hive declares war on Terran Union");
+  assert.equal(warEntry?.text, relation.lastChange?.message);
+  assert.equal(warEntry?.starId, "sol");
+  // The machine intelligence remains unmet and at peace with both powers.
+  assert.ok(!sim.relations.some((entry) => entry.factions.includes(1)));
+  assert.ok(
+    sim.events.every(
+      (event) =>
+        !event.message.includes("Machine Collective") ||
+        event.type !== "diplomacy",
+    ),
+  );
+});
+
 test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual and conserved with only three powers", () => {
   const baseline = createNewGalaxy(7);
   assert.equal(baseline.galaxy, "chain");
@@ -255,8 +379,12 @@ test("new chain galaxy: 250 years of lane-bound expansion stays finite, gradual 
   );
   for (const star of sim.stars.filter((candidate) => candidate.owner >= 0))
     assert.ok(star.owner >= 0 && star.owner < 3);
-  assert.equal(sim.relations.length, 3);
+  assert.ok(sim.relations.length <= 3, "at most one relation per faction pair");
+  const relationPairs = new Set<string>();
   for (const relation of sim.relations) {
+    const pairKey = [...relation.factions].sort((a, b) => a - b).join("-");
+    assert.ok(!relationPairs.has(pairKey), `duplicate relation ${pairKey}`);
+    relationPairs.add(pairKey);
     const hiveInvolved = relation.factions.some((id) =>
       isHiveFaction(sim.factions[id]),
     );
@@ -363,7 +491,8 @@ test("new chain galaxy defaults: 3 powers, fuelled dispatch, preview reach and r
   const sim = createNewGalaxy(7);
   assert.equal(sim.galaxy, "chain");
   assert.equal(sim.factions.length, 3);
-  assert.equal(sim.relations.length, 3);
+  assert.equal(sim.relations.length, 0);
+  assert.equal(sim.wars.length, 0);
   assert.equal(sim.factions[0].name, "Terran Union");
   assert.equal(sim.factions[0].home, "sol");
   assert.equal(sim.stars.filter((star) => star.owner >= 0).length, 3);
@@ -464,25 +593,29 @@ test("new chain galaxy defaults: 3 powers, fuelled dispatch, preview reach and r
   assert.ok(Math.abs(table.yearsBetween(0, 1) - expectedYears) < 1e-6);
 });
 
-test("new chain galaxy: no rebellions, new factions or crisis ever; Hive wars never end", () => {
+test("new chain galaxy: no rebellions, new factions or crisis ever; Hive wars begin on contact and never end", () => {
   const sim = createNewGalaxy(7);
   assert.equal(sim.factions.map((f) => f.archetype).join(","), "human,machine,hive");
-  assert.equal(
-    sim.relations.find((r) => r.factions.join("-") === "0-2")!.status,
-    "war",
-  );
-  assert.equal(
-    sim.relations.find((r) => r.factions.join("-") === "1-2")!.status,
-    "war",
+  assert.equal(sim.relations.length, 0, "no power knows another at the start");
+  assert.equal(sim.wars.length, 0, "the Hive is not at war before meeting");
+  placePortNearSol(sim, 2);
+  tick(sim, 12, observer); // 2212: the Hive meets the Terran Union
+  const hiveWar = sim.relations.find((r) => r.factions.join("-") === "0-2");
+  assert.ok(hiveWar, "Terran-Hive relation exists after first contact");
+  assert.equal(hiveWar!.status, "war", "the Hive falls upon the power it meets");
+  assert.ok(
+    sim.wars.some(
+      (war) => war.attackerId === 2 && war.defenderId === 0 && war.endYear === undefined,
+    ),
+    "a Hive war record starts at first contact",
   );
   // The Hive's wars never flip to armistice even after a huge quiet streak.
-  const hiveWar = sim.relations.find((r) => r.factions.join("-") === "0-2")!;
-  hiveWar.quietReviews = 999;
-  hiveWar.stalemateReviews = 0;
-  hiveWar.battles = 0;
-  hiveWar.battlesAtReview = 0;
+  hiveWar!.quietReviews = 999;
+  hiveWar!.stalemateReviews = 0;
+  hiveWar!.battles = 52;
+  hiveWar!.battlesAtReview = 52;
   tick(sim, 2, observer);
-  assert.equal(hiveWar.status, "war");
+  assert.equal(hiveWar!.status, "war");
   // Any non-war Hive relation is forced back to war by diplomacy review.
   for (const relation of sim.relations)
     if (relation.factions.includes(2)) relation.status = "accord";
@@ -491,9 +624,10 @@ test("new chain galaxy: no rebellions, new factions or crisis ever; Hive wars ne
     if (relation.factions.includes(2))
       assert.equal(relation.status, "war", "Hive never holds an accord or truce");
   // No foundings, revolts, breakaways, crisis or god-sponsored fourth power.
-  tick(sim, 1186, observer); // 2200 -> 3400
+  tick(sim, 3400 - sim.year, observer);
+  assert.equal(sim.year, 3400);
   assert.equal(sim.factions.length, 3);
-  assert.equal(sim.relations.length, 3);
+  assert.ok(sim.relations.length <= 3);
   assert.equal(sim.crisis, undefined, "no endgame crisis faction spawns");
   assert.ok(
     !intervene(sim, "sol", "seed").ok,
@@ -503,9 +637,12 @@ test("new chain galaxy: no rebellions, new factions or crisis ever; Hive wars ne
     !intervene(sim, "sol", "independence").ok,
     "god independence is disabled in three-power galaxies",
   );
-  for (const relation of sim.relations)
-    if (relation.factions.includes(2))
-      assert.equal(relation.status, "war");
+  for (const relation of sim.relations) {
+    const hiveInvolved = relation.factions.some((id) =>
+      isHiveFaction(sim.factions[id]),
+    );
+    if (hiveInvolved) assert.equal(relation.status, "war");
+  }
 });
 
 test("Hive capture devours civilians, counts civilian deaths and converts biomass to food with ledger balance", () => {

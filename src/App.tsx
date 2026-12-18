@@ -1873,9 +1873,11 @@ export default function App() {
                         three powers wake: the Terran Union of humanity in Sol,
                         the Cogitum Collective machine intelligence, and The
                         Great Hive. No rebellions, splinter empires or crises
-                        can found a fourth power. The Great Hive is a ravenous
-                        swarm that starts at war with both other powers, cannot
-                        trade or make peace, and devours civilians on capture.
+                        can found a fourth power. All three start unaware of
+                        one another; first contact opens relations, and the
+                        ravenous Great Hive falls immediately into war with
+                        any power it meets. It cannot trade or make peace, and
+                        devours civilians on capture.
                       </p>
                     </span>
                   </div>

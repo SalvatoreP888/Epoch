@@ -183,7 +183,11 @@ export default function WarRoomCard({
           <p className="obs-warroom-empty">
             {everAtWar
               ? "No wars right now — old grudges are still simmering."
-              : "No wars yet. Empires are still expanding and trading."}
+              : sim.galaxy === "chain"
+                ? sim.relations.length === 0
+                  ? "No wars yet. The powers have not met; first contact begins diplomacy."
+                  : "No wars yet. The powers that have met are trading and watching their borders."
+                : "No wars yet. Empires are still expanding and trading."}
           </p>
         )}
       </div>
